@@ -1,6 +1,18 @@
-# erisinky (`inkling`)
+# erisinky (`inkling`) — `djkz` Fork
 
-A Rust + hand-fused Metal 4 inference engine for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`, 26.4B total / 3.4B active MoE) on Apple Silicon, reading GGUF weights directly via zero-copy `mmap`.
+A fork of [`Eriskii/erisinky`](https://github.com/Eriskii/erisinky) — a Rust + hand-fused Metal 4 inference engine for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`, 26.4B total / 3.4B active MoE) on Apple Silicon, reading GGUF weights directly via zero-copy `mmap`.
+
+## Fork Extensions (`djkz/erisinky`)
+
+Built to power the looped-transformer experiments in [`djkz/inkling-ikv`](https://github.com/djkz/inkling-ikv) with **zero overhead when disabled**:
+
+- **Counterfactual MoE Router Kernel (`k_topk_skip1` in `src/kernels.metal`):** Suppresses the #1 winning MoE expert on demand and selects experts `#2..(TOPK+1)` with renormalized sigmoid weights — enabling zero-retraining counterfactual uncertainty probes. (Empirically, dropping the #1 expert across all 12 Pass-2 layers still preserves `9/10` accuracy at `55.5 tok/s` due to Inkling's high sigmoid-MoE ensemble redundancy.)
+- **3 µs GPU Conv-State Snapshot/Restore (`k_copy_cs` in `src/kernels.metal`):** Snapshots and restores Pass-2's 12 conv-state slots directly on GPU so read-only 4th recurrent pass probes (`N_PASS: 3 → 4`) never double-shift conv history or corrupt live KV.
+- **Per-Token MoE & Loop Introspection (`route_trace()`, `snapshot_cs()`, `restore_cs()`, `step_custom()` in `src/engine.rs`):** Reads all 48 virtual layers' top-8 expert IDs and normalized weights from `ar.sel_log` in `~5 µs`, and exposes `extra_passes` + `skip_top1_mode` to downstream harnesses like [`djkz/inkling-ikv`](https://github.com/djkz/inkling-ikv).
+
+See [`djkz/inkling-ikv`](https://github.com/djkz/inkling-ikv) for the full 5-capability showcase (mid-loop Rust `calc` & `<4 ms` code-graph/LSP tools, zero-prefill `.ikv` KV stitching, read-only Pass-4 & MoE probe benchmarks, 3-tier biological memory + Postgres `pgvector`, atomic `~90 ms` per-request `.ilora` swapping, and logit-margin uncertainty cascades).
+
+---
 
 Beyond stock dense inference (**63 tok/s** decode, **2,200 tok/s** prefill on M5 Pro), `erisinky` implements **Zero-RoPE KV caching & sparse long-context infrastructure** (`Kv256kPool`, TokenDance/KVCOMM multi-agent KV sharing, and the companion [`inkling-ikv`](https://github.com/Eriskii/inkling-ikv) pre-compiled `.ikv` cartridge harness):
 

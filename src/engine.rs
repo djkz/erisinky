@@ -82,7 +82,7 @@ pub(crate) const C_OMIX: u32 = 12; pub(crate) const C_LMHEAD: u32 = 13; pub(crat
 pub const KERNELS: &[&str] = &[
     "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
-    "k_topk", "k_norm",
+    "k_topk", "k_topk_skip1", "k_copy_cs", "k_norm",
     "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
     "k_touch",
     "k_moe_route4", "k_moe_dir_gu1", "k_moe_dir_gu2", "k_moe_dir_dn1", "k_moe_dir_dn2",
@@ -365,7 +365,7 @@ impl Arena {
         let ssp = [take(128), take(128), take(128), take(128)];
         let cat = [take(2 * E), take(2 * E), take(2 * E), take(2 * E)];
         let fin = take(E); let finc = take(E); let fout = take(E);
-        let rlog = take(NEXP); let sel = take(2 * TOPK); let sel_log = take(64 * 16); let act = take(TOPK * FF);
+        let rlog = take(NEXP); let sel = take(2 * TOPK); let sel_log = take(96 * 16); let act = take(TOPK * FF);
         let part = take(NH * max_split * (HD + 2));
         let logits = take(vocab_pad);
         let amax = take(2 * 256);
@@ -392,7 +392,7 @@ impl VecAlloc {
 pub struct Engine {
     pub g: Gguf,
     pub gpu: Gpu,
-    pub(crate) w: Buf, pub pb: Buf, pub cs: Buf, pub toks: Buf, pub(crate) ctr: Buf,
+    pub(crate) w: Buf, pub pb: Buf, pub cs: Buf, cs_bak: Buf, pub toks: Buf, pub(crate) ctr: Buf,
     /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
     act: std::cell::RefCell<Buf>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
@@ -414,6 +414,9 @@ pub struct Engine {
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
     pub stop: std::cell::Cell<usize>, done: std::cell::Cell<usize>, pub last_out: std::cell::Cell<usize>, pub last_mid: std::cell::Cell<usize>,
+    extra_passes: std::cell::Cell<usize>,
+    skip_top1_mode: std::cell::Cell<u8>,
+    cur_pass: std::cell::Cell<usize>,
     pub max_ctx: usize,
     pub n_vocab: usize,
     pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub(crate) situ_beta: f32, pub(crate) situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
@@ -538,6 +541,7 @@ impl Engine {
         let kv_swa = gpu.buffer(n_swa * 2 * NKV * cap0 * HD * kvb);
         let kv_full = gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb);
         let cs = gpu.buffer(N_SLOT * NCH * 3 * 4);
+        let cs_bak = gpu.buffer((LOOP_END - LOOP_START) * NCH * 3 * 4);
         let toks = gpu.buffer((max_ctx + 8) * 4);
         let ctr = gpu.buffer(4096 * 4);
         eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
@@ -564,13 +568,16 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, cs_bak, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
+            extra_passes: std::cell::Cell::new(0),
+            skip_top1_mode: std::cell::Cell::new(0),
+            cur_pass: std::cell::Cell::new(0),
             max_ctx, n_vocab,
         };
         let mut eng = eng;
@@ -1217,10 +1224,53 @@ impl Engine {
     pub fn arena(&self, off: u32, n: usize) -> Vec<f32> {
         unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(off as usize), n).to_vec() }
     }
+    /// Snapshot the full conv-state buffer (`~4.7 MB`, ~15 us memcpy) for safe zero-corruption counterfactual probing.
+    pub fn snapshot_cs(&self) -> Vec<u8> {
+        let n = self.cs.length();
+        let mut out = vec![0u8; n];
+        unsafe { std::ptr::copy_nonoverlapping(self.cs.contents().as_ptr() as *const u8, out.as_mut_ptr(), n); }
+        out
+    }
+    /// Restore a previously snapshotted conv-state buffer.
+    pub fn restore_cs(&self, snap: &[u8]) {
+        assert_eq!(snap.len(), self.cs.length());
+        unsafe { std::ptr::copy_nonoverlapping(snap.as_ptr(), self.cs.contents().as_ptr() as *mut u8, snap.len()); }
+    }
+    /// Custom decode step supporting extra recurrent loop passes (`extra_passes`: 0..=3) and/or
+    /// counterfactual top-1 expert suppression (`skip_top1_mode`: 0=off, 1=all layers, 2=pass 2+ only).
+    /// Requires dense in-memory KV (`!self.tier_on()`).
+    pub fn step_custom(&self, pos: usize, logits: bool, extra_passes: usize, skip_top1_mode: u8) -> CmdBuf {
+        assert!(!self.tier_on(), "step_custom requires dense in-memory KV");
+        self.extra_passes.set(extra_passes.min(3));
+        self.skip_top1_mode.set(skip_top1_mode);
+        let cb = self.gpu.cmd();
+        self.encode_step(&cb, pos, logits, false);
+        cb.commit();
+        self.extra_passes.set(0);
+        self.skip_top1_mode.set(0);
+        cb
+    }
     /// expert ids chosen by each of the 48 layer executions of the last decode step
     pub fn routes(&self) -> Vec<[u8; TOPK]> {
         let v = self.arena(self.ar.sel_log, 48 * 16);
         (0..48).map(|l| { let mut r = [0u8; TOPK]; for k in 0..TOPK { r[k] = v[l * 16 + k] as u8; } r }).collect()
+    }
+    /// expert ids AND normalized router weights (with wscale removed) for each of the 48 standard layer executions
+    /// of the last decode step: 0..6 prelude, 6..18 Pass 0, 18..30 Pass 1, 30..42 Pass 2, 42..48 postlude.
+    pub fn route_trace(&self) -> Vec<([u8; TOPK], [f32; TOPK])> {
+        let v = self.arena(self.ar.sel_log, 48 * 16);
+        let inv_ws = if self.wscale.abs() > 1e-9 { 1.0 / self.wscale } else { 1.0 };
+        (0..48)
+            .map(|l| {
+                let mut ids = [0u8; TOPK];
+                let mut ws = [0.0f32; TOPK];
+                for k in 0..TOPK {
+                    ids[k] = v[l * 16 + k] as u8;
+                    ws[k] = (v[l * 16 + TOPK + k] * inv_ws).max(0.0);
+                }
+                (ids, ws)
+            })
+            .collect()
     }
     /// dev: MoE tiles of the last prefilled layer: per width class (128, 64, 32) the per-tile token counts
     pub fn moe_tiles(&self) -> [Vec<u32>; NTC] {
@@ -1853,6 +1903,7 @@ impl Engine {
         self.go(e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
 
         self.done.set(0);
+        self.cur_pass.set(0);
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
@@ -1860,15 +1911,40 @@ impl Engine {
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        let extra = self.extra_passes.get();
+        let total_passes = N_PASS + extra;
+        #[repr(C)]
+        struct CopyCsArgs { cs_off: u32, n: u32, dir: u32, pad: u32 }
+        let p2_slot0 = slot_of(N_PASS - 1, LOOP_START);
+        let p2_cs_off = (p2_slot0 * NCH * 3) as u32;
+        let p2_cs_n = ((LOOP_END - LOOP_START) * NCH * 3) as u32;
+        for pass in 0..total_passes {
+            self.cur_pass.set(pass);
+            if extra > 0 && pass == N_PASS - 1 {
+                let e = &cx.e;
+                e.buf(&self.cs_bak, 0, 8);
+                let ca = CopyCsArgs { cs_off: p2_cs_off, n: p2_cs_n, dir: 0, pad: 0 };
+                e.pso(&self.gpu.pso("k_copy_cs")); e.bytes(&ca, 5);
+                e.dispatch(((p2_cs_n as usize).div_ceil(256), 1, 1), 256);
+                e.barrier();
+            } else if extra > 0 && pass >= N_PASS {
+                let e = &cx.e;
+                e.buf(&self.cs_bak, 0, 8);
+                let ca = CopyCsArgs { cs_off: p2_cs_off, n: p2_cs_n, dir: 1, pad: 0 };
+                e.pso(&self.gpu.pso("k_copy_cs")); e.bytes(&ca, 5);
+                e.dispatch(((p2_cs_n as usize).div_ceil(256), 1, 1), 256);
+                e.barrier();
+            }
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
+            let kv_pass = pass.min(N_PASS - 1);
             for ip in LOOP_START..LOOP_END {
-                cur = self.layer(cx, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
+                cur = self.layer(cx, pos, slot_of(kv_pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
         }
+        self.cur_pass.set(total_passes);
         for ip in LOOP_END..N_PHYS { cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
 
         let e = &cx.e;
@@ -2052,12 +2128,19 @@ impl Engine {
         };
         // ---- router with fused top-k (last threadgroup)
         let sel = ar.sel_log + ((self.done.get() - 1) * 16) as u32;
-        let rpost = MvArgs { post: (!self.sep_topk) as u32, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
+        let sm = self.skip_top1_mode.get();
+        let do_skip_top1 = sm == 1 || (sm == 2 && self.cur_pass.get() >= N_PASS - 1);
+        let use_sep_topk = self.sep_topk || do_skip_top1;
+        let rpost = MvArgs { post: (!use_sep_topk) as u32, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
         self.mv_post(e, C_ROUTER, &[Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, ar.rlog)], rpost);
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
         let topk_args = MoeArgs { logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
-        if self.sep_topk { self.go(e, C_ROUTER, "k_topk", &topk_args, (1, 1, 1), 32); }
+        if do_skip_top1 {
+            self.go(e, C_ROUTER, "k_topk_skip1", &topk_args, (1, 1, 1), 32);
+        } else if self.sep_topk {
+            self.go(e, C_ROUTER, "k_topk", &topk_args, (1, 1, 1), 32);
+        }
         let ma = MoeArgs {
             logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, x_off,
             norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eps,

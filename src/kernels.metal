@@ -760,6 +760,47 @@ kernel void k_topk(device const uchar * PB [[buffer(1)]], device float * A [[buf
     }
 }
 
+// Counterfactual MoE router: suppresses the #1 winning expert and selects experts #2..(TOPK+1)
+// with renormalized sigmoid weights. Used for zero-retraining epistemic uncertainty probing.
+kernel void k_topk_skip1(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant MoeArgs & a [[buffer(5)]],
+                         ushort lane [[thread_index_in_simdgroup]]) {
+    device const float * lg = A + a.logits_off;
+    device const float * bias = (device const float *) (PB + a.bias_off);
+    float pr[4], sel[4];
+    for (int i = 0; i < 4; i++) { const int e = lane * 4 + i; pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
+    // Suppress the #1 expert before picking TOPK
+    {
+        float bv = sel[0]; int bi = 0;
+        for (int i = 1; i < 4; i++) if (sel[i] > bv) { bv = sel[i]; bi = i; }
+        const float mv = simd_max(bv);
+        const int win = simd_min((bv == mv) ? (int) (lane * 4 + bi) : 1 << 20);
+        if ((int) (lane * 4 + bi) == win) sel[bi] = -INFINITY;
+    }
+    float wsum = 0, myw = 0; int myid = 0;
+    for (int k = 0; k < TOPK; k++) {
+        float bv = sel[0]; int bi = 0;
+        for (int i = 1; i < 4; i++) if (sel[i] > bv) { bv = sel[i]; bi = i; }
+        const float mv = simd_max(bv);
+        const int win = simd_min((bv == mv) ? (int) (lane * 4 + bi) : 1 << 20);
+        const float pw = simd_shuffle(pr[win % 4], (ushort) (win / 4));
+        if ((int) (lane * 4 + bi) == win) sel[bi] = -INFINITY;
+        if (lane == (ushort) k) { myid = win; myw = pw; }
+        wsum += pw;
+    }
+    if (lane < TOPK) {
+        A[a.sel_off + lane] = (float) myid;
+        A[a.sel_off + TOPK + lane] = myw / (wsum + 1e-20f) * a.wscale;
+    }
+}
+
+struct LoopCsBakArgs { uint cs_off, n, dir, pad; };
+kernel void k_copy_cs(device float * CS [[buffer(4)]], device float * BAK [[buffer(8)]], constant LoopCsBakArgs & a [[buffer(5)]],
+                      uint gid [[thread_position_in_grid]]) {
+    if (gid >= a.n) return;
+    if (a.dir == 0) BAK[gid] = CS[a.cs_off + gid];
+    else            CS[a.cs_off + gid] = BAK[gid];
+}
+
 // grid: (FF / GU_NSG, TOPK); each simdgroup computes gate row i and up row i of one expert -> SiTU
 kernel void k_moe_gu(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                      constant MoeArgs & a [[buffer(5)]],
