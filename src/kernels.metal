@@ -179,6 +179,22 @@ inline void dot_q6k(device const uchar * const * w, int nb, device const float *
 }
 
 template <int NR>
+inline void dot_q8_0(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf) {
+    for (int ib = lane; ib < nb; ib += 32) {
+        device const float4 * xp = (device const float4 *) (x + ib * 32);
+        float4 xv[8];
+        for (int i = 0; i < 8; i++) xv[i] = xp[i];
+        for (short row = 0; row < NR; ++row) {
+            device const block_q8_0 * b = (device const block_q8_0 *) w[row] + ib;
+            device const packed_char4 * q = (device const packed_char4 *) b->qs;
+            float s = 0.0f;
+            for (int i = 0; i < 8; i++) s += dot(xv[i], float4(char4(q[i])));
+            sumf[row] += s * float(b->d);
+        }
+    }
+}
+
+template <int NR>
 inline void dot_bf16(device const uchar * const * w, int K, device const float * x, ushort lane, thread float * sumf) {
     for (int i = lane * 8; i < K; i += 256) {
         const float4 xa = *(device const float4 *) (x + i), xb = *(device const float4 *) (x + i + 4);
@@ -202,19 +218,29 @@ kernel void k_embed(device const uchar * W [[buffer(0)]], device const uchar * P
     threadgroup float sh[32];
     const int t = toks[a.tok_index + tok];
     const ulong off = (ulong(a.emb_hi) << 32 | a.emb_lo) + (ulong) t * a.row_bytes;
-    device const block_q4_K * row = (device const block_q4_K *) (W + off);
     float v[9];
     float ss = 0.0f;
-    for (int k = 0; k < 9; k++) {
-        const int j = tid, pair = j / 64, l = j % 64;
-        device const block_q4_K & b = row[k];
-        const int sub = pair * 2 + (l >= 32 ? 1 : 0);
-        const uchar q = b.qs[pair * 32 + (l & 31)];
-        const int qv = l >= 32 ? (q >> 4) : (q & 0xF);
-        float sc, m;
-        scale_min_k4(sub, b.scales, sc, m);
-        v[k] = float(b.d) * sc * qv - float(b.dmin) * m;
-        ss += v[k] * v[k];
+    if (a.row_bytes == (E / 32u) * 34u) {
+        device const block_q8_0 * row = (device const block_q8_0 *) (W + off);
+        for (int k = 0; k < 9; k++) {
+            const uint i = tid + (uint) k * 256u;
+            device const block_q8_0 & b = row[i >> 5];
+            v[k] = float(b.d) * float(b.qs[i & 31u]);
+            ss += v[k] * v[k];
+        }
+    } else {
+        device const block_q4_K * row = (device const block_q4_K *) (W + off);
+        for (int k = 0; k < 9; k++) {
+            const int j = tid, pair = j / 64, l = j % 64;
+            device const block_q4_K & b = row[k];
+            const int sub = pair * 2 + (l >= 32 ? 1 : 0);
+            const uchar q = b.qs[pair * 32 + (l & 31)];
+            const int qv = l >= 32 ? (q >> 4) : (q & 0xF);
+            float sc, m;
+            scale_min_k4(sub, b.scales, sc, m);
+            v[k] = float(b.d) * sc * qv - float(b.dmin) * m;
+            ss += v[k] * v[k];
+        }
     }
     ss = tg_sum(ss, sh, sg, lane, 8);
     const float r = rsqrt(ss / E + a.eps);
@@ -390,6 +416,7 @@ kernel void k_mv(device const uchar * W [[buffer(0)]], device const uchar * PB [
     device const float * x = A + S.in_off;
     if (S.wtype == 12) dot_q4k<MV_NR>(wp, S.K / 256, x, lane, sumf);
     else if (S.wtype == 14) dot_q6k<MV_NR>(wp, S.K / 256, x, lane, sumf);
+    else if (S.wtype == 8) dot_q8_0<MV_NR>(wp, S.K / 32, x, lane, sumf);
     else dot_bf16<MV_NR>(wp, S.K, x, lane, sumf);
     if (S.epi == 2) {
         const float y0 = simd_sum(sumf[0]);
@@ -810,7 +837,8 @@ kernel void k_moe_gu(device const uchar * W [[buffer(0)]], device const uchar * 
     const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong) e * a.gu_expert_bytes;
     device const uchar * wp[2] = { W + base + (ulong) i * a.gu_row_bytes, W + base + (ulong) (FF + i) * a.gu_row_bytes };
     float sumf[2] = {0, 0};
-    dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    if (a.gu_row_bytes == (E / 32u) * 34u) dot_q8_0<2>(wp, E / 32, A + a.x_off, lane, sumf);
+    else dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
     const float gt = simd_sum(sumf[0]), up = simd_sum(sumf[1]);
     if (lane == 0) {
         const float act = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
@@ -1001,6 +1029,51 @@ kernel void k_lmhead_q6k_dual_f32(device const uchar * W [[buffer(0)]], device f
             const float d = float(b->d);
             sum_r[row] += d * (sr[0] * sc[0] + sr[1] * sc[2] + sr[2] * sc[4] + sr[3] * sc[6]);
             sum_b[row] += d * (sb[0] * sc[0] + sb[1] * sc[2] + sb[2] * sc[4] + sb[3] * sc[6]);
+        }
+    }
+    for (int rr = 0; rr < MV_NR; rr++) {
+        const float vr = simd_sum(sum_r[rr]);
+        const float vb = simd_sum(sum_b[rr]);
+        if (lane == 0 && row0 + rr < a.n_vocab) {
+            A[a.zr_off + row0 + rr] = vr;
+            ZREF[row0 + rr] = vb;
+        }
+    }
+}
+
+kernel void k_lmhead_q8_dual_f32(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]],
+                                 constant LmHeadDualF32Args & a [[buffer(5)]],
+                                 device const float * XREF [[buffer(8)]], device float * ZREF [[buffer(9)]],
+                                 uint tg [[threadgroup_position_in_grid]],
+                                 ushort sg [[simdgroup_index_in_threadgroup]],
+                                 ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row0 = tg * MV_ROWS + sg * MV_NR;
+    if (row0 >= a.n_vocab) return;
+    const ulong wbase = (ulong(a.w_hi) << 32) | ulong(a.w_lo);
+    device const uchar * wp[MV_NR];
+    for (int rr = 0; rr < MV_NR; rr++) wp[rr] = W + wbase + (ulong) min(row0 + rr, a.n_vocab - 1u) * a.row_bytes;
+
+    const int nb = (int) (a.K / 32u);
+    device const float * xr = A + a.xr_off;
+    float sum_r[MV_NR] = {0.0f, 0.0f};
+    float sum_b[MV_NR] = {0.0f, 0.0f};
+    for (int ib = lane; ib < nb; ib += 32) {
+        device const float4 * pr = (device const float4 *) (xr + ib * 32);
+        device const float4 * pb = (device const float4 *) (XREF + ib * 32);
+        float4 yr[8], yb[8];
+        for (int i = 0; i < 8; i++) { yr[i] = pr[i]; yb[i] = pb[i]; }
+        for (short row = 0; row < MV_NR; ++row) {
+            device const block_q8_0 * b = (device const block_q8_0 *) wp[row] + ib;
+            device const packed_char4 * q = (device const packed_char4 *) b->qs;
+            float sr = 0.0f, sb = 0.0f;
+            for (int i = 0; i < 8; i++) {
+                const float4 wv = float4(char4(q[i]));
+                sr += dot(yr[i], wv);
+                sb += dot(yb[i], wv);
+            }
+            const float d = float(b->d);
+            sum_r[row] += d * sr;
+            sum_b[row] += d * sb;
         }
     }
     for (int rr = 0; rr < MV_NR; rr++) {

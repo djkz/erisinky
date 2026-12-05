@@ -4912,10 +4912,10 @@ impl<'a> Kv256kPool<'a> {
         }
         self.eng.encode_think_steer_fout(e, t, da.ver_fout, da.ver_fout_h, 0);
 
-        // Fused persistent Q6_K LM head + top-8/TG -> 1024-elem bitonic top-64 (ZERO ver_lm_slice DRAM round-trip!)
-        if loopcd_logits_ready && self.eng.output.ty == crate::gguf::T_Q6_K {
+        // Fused persistent Q6_K/Q8_0 LM head + top-8/TG -> 1024-elem bitonic top-64 (ZERO ver_lm_slice DRAM round-trip!)
+        if loopcd_logits_ready && (self.eng.output.ty == crate::gguf::T_Q6_K || self.eng.output.ty == crate::gguf::T_Q8_0) {
             self.eng.encode_loopcd_ver_lmhead_and_topk(e, t, da.ver_fout_h, da.ver_topk_cand, da.ver_topk, loopcd);
-        } else if self.eng.output.ty == crate::gguf::T_Q6_K {
+        } else if self.eng.output.ty == crate::gguf::T_Q6_K || self.eng.output.ty == crate::gguf::T_Q8_0 {
             let la = crate::engine::VerLmTopkArgs {
                 w_lo: self.eng.output.off as u32,
                 w_hi: (self.eng.output.off >> 32) as u32,
@@ -4926,7 +4926,9 @@ impl<'a> Kv256kPool<'a> {
                 xh_off: da.ver_fout_h,
                 cand_off: da.ver_topk_cand,
             };
-            let lm_k = if t <= 4 { "k_ver_lmhead_q6k_mv_topk_4" } else if t <= 6 { "k_ver_lmhead_q6k_mv_topk_6" } else { "k_ver_lmhead_q6k_mv_topk_8" };
+            let lm_k = if self.eng.output.ty == crate::gguf::T_Q8_0 {
+                if t <= 4 { "k_ver_lmhead_q8_mv_topk_4" } else if t <= 6 { "k_ver_lmhead_q8_mv_topk_6" } else { "k_ver_lmhead_q8_mv_topk_8" }
+            } else if t <= 4 { "k_ver_lmhead_q6k_mv_topk_4" } else if t <= 6 { "k_ver_lmhead_q6k_mv_topk_6" } else { "k_ver_lmhead_q6k_mv_topk_8" };
             enc_go(self.eng, e, skip, C_LMHEAD, lm_k, &la, (128, 1, 1), 256);
             let tf = VerTopkPartArgs {
                 slice_off: da.ver_topk,
@@ -5926,7 +5928,7 @@ impl<'a> Kv256kPool<'a> {
             }
 
             // 4. wo streaming Q4_K matvec (reads half agh directly) + fused FP16 CS branch-2 ring post-conv + residual
-            debug_assert_eq!(l.wo.ty, crate::gguf::T_Q4_K);
+            debug_assert!(l.wo.ty == crate::gguf::T_Q4_K || l.wo.ty == crate::gguf::T_Q8_0);
             let block_start = ip % BLOCK == 0;
             let mut live: Vec<usize> = blks.clone(); live.push(cur_v); live.extend_from_slice(pinned);
             let mid = va.alloc(&live);

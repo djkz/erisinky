@@ -124,13 +124,14 @@ pub const KERNELS: &[&str] = &[
     "k_attn_swa_tiered_verify_sk_4", "k_attn_swa_tiered_verify_sk_6", "k_attn_swa_tiered_verify_sk_8", "k_attn_swa_combine_verify",
     "k_attn_wht_verify_sk_4", "k_attn_wht_verify_sk_6", "k_attn_wht_verify_sk_8", "k_attn_wht_combine_verify_sg",
     "k_kvprep_wht_verify", "k_full_commit_verify_sparse",
-    "k_ver_lmhead_q6k_mv_topk_4", "k_ver_lmhead_q6k_mv_topk_6", "k_ver_lmhead_q6k_mv_topk_8", "k_ver_topk_final_bitonic",
+    "k_ver_lmhead_q6k_mv_topk_4", "k_ver_lmhead_q6k_mv_topk_6", "k_ver_lmhead_q6k_mv_topk_8",
+    "k_ver_lmhead_q8_mv_topk_4", "k_ver_lmhead_q8_mv_topk_6", "k_ver_lmhead_q8_mv_topk_8", "k_ver_topk_final_bitonic",
     "k_repack_dn_to_q4", "k_wht32_act",
     "k_dn_alphaedit_z", "k_replaceme_bridge_f32", "k_replaceme_commit_f32", "k_harvest_moe_sq",
     "k_steer_fout_masked",
     "k_loopcd_hidden", "k_coda_cs_copy_f32", "k_coda_cs_copy_hcs", "k_buf_copy_f32",
-    "k_lmhead_q6k_dual_f32", "k_loopcd_logits_stats", "k_loopcd_logits_reduce", "k_loopcd_logits_apply",
-    "k_ver_lmhead_q6k_dual_4", "k_ver_lmhead_q6k_dual", "k_ver_topk_part_ext", "k_loopcd_ver_apply_topk_part",
+    "k_lmhead_q6k_dual_f32", "k_lmhead_q8_dual_f32", "k_loopcd_logits_stats", "k_loopcd_logits_reduce", "k_loopcd_logits_apply",
+    "k_ver_lmhead_q6k_dual_4", "k_ver_lmhead_q6k_dual", "k_ver_lmhead_q8_dual_4", "k_ver_lmhead_q8_dual", "k_ver_topk_part_ext", "k_loopcd_ver_apply_topk_part",
 ];
 
 // ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
@@ -616,6 +617,8 @@ pub struct Engine {
     pub dn_q4: RefCell<Option<DnQ4State>>,
     /// Optional verify-time MoE routing optimization for Dense verify (default `VerifyMoeOpt::exact()`, 100% lossless).
     pub verify_moe: std::cell::Cell<VerifyMoeOpt>,
+    /// Optional Sticky / SLC-Aware sibling draft-token MoE routing bonus (`sticky_eps = u8 * 0.005`, `0` = off; Token 0 stays 100% exact).
+    pub moe_sticky_eps_u8: std::cell::Cell<u8>,
     /// Opt-in LoopCD (Loop-wise Contrastive Decoding) config (default `LoopCdCfg::off()` = 0.000000 bit-exact invariance).
     pub loopcd: std::cell::Cell<crate::loopcd::LoopCdCfg>,
     /// Lazily-allocated GPU buffers for `LoopCD-Logits` / `LoopCD-Adaptive` (`None` when `Off` or `Hidden`).
@@ -774,10 +777,12 @@ impl Engine {
                 dn: qw(&g, &n("ffn_down_exps.weight")),
             };
             assert!(layer.swa == (layer.attn_norm >= 0));
-            assert_eq!(layer.gu.ty, T_Q4_K);
+            assert!(layer.gu.ty == T_Q4_K || layer.gu.ty == T_Q8_0, "gu type {}", type_name(layer.gu.ty));
             assert!(layer.dn.ty == T_Q8_0 || layer.dn.ty == T_Q5_0, "down type {}", type_name(layer.dn.ty));
-            for w in [&layer.wq, &layer.wgate, &layer.wk, &layer.wo, &layer.wrel, &layer.wsink] { assert_eq!(w.ty, T_Q4_K); }
-            assert!(layer.wv.ty == T_Q4_K || layer.wv.ty == T_Q6_K);
+            for w in [&layer.wq, &layer.wgate, &layer.wk, &layer.wo, &layer.wrel, &layer.wsink] {
+                assert!(w.ty == T_Q4_K || w.ty == T_Q8_0, "attn type {}", type_name(w.ty));
+            }
+            assert!(layer.wv.ty == T_Q4_K || layer.wv.ty == T_Q6_K || layer.wv.ty == T_Q8_0);
             layers.push(layer);
         }
         let mut loops = Vec::new();
@@ -797,8 +802,8 @@ impl Engine {
         let output_res_query = pb.f32(&g, "output_res_query.weight");
         let tok_embd = qw(&g, "token_embd.weight");
         let output = qw(&g, "output.weight");
-        assert_eq!(tok_embd.ty, T_Q4_K);
-        assert_eq!(output.ty, T_Q6_K);
+        assert!(tok_embd.ty == T_Q4_K || tok_embd.ty == T_Q8_0, "tok_embd type {}", type_name(tok_embd.ty));
+        assert!(output.ty == T_Q6_K || output.ty == T_Q8_0, "output type {}", type_name(output.ty));
         let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
         let n_vocab_pad = output.rows as usize;
 
@@ -855,7 +860,7 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), l17_probe_on: std::cell::Cell::new(false), l17_pair: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), moe_sticky_eps_u8: std::cell::Cell::new(0), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), l17_probe_on: std::cell::Cell::new(false), l17_pair: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
@@ -1562,7 +1567,8 @@ impl Engine {
             zr_off,
             pad0: 0,
         };
-        self.go(e, C_LMHEAD, "k_lmhead_q6k_dual_f32", &la, (self.n_vocab.div_ceil(8), 1, 1), 128);
+        let lm_dual_k = if self.output.ty == T_Q8_0 { "k_lmhead_q8_dual_f32" } else { "k_lmhead_q6k_dual_f32" };
+        self.go(e, C_LMHEAD, lm_dual_k, &la, (self.n_vocab.div_ceil(8), 1, 1), 128);
 
         e.buf(act_buf, (zr_off as usize) * 4, 8);
         e.buf(&lc.ver_zref, 0, 9);
@@ -1604,7 +1610,9 @@ impl Engine {
             xh_off,
             stride: lc.vocab_stride as u32,
         };
-        let dk = if t <= 4 { "k_ver_lmhead_q6k_dual_4" } else { "k_ver_lmhead_q6k_dual" };
+        let dk = if self.output.ty == T_Q8_0 {
+            if t <= 4 { "k_ver_lmhead_q8_dual_4" } else { "k_ver_lmhead_q8_dual" }
+        } else if t <= 4 { "k_ver_lmhead_q6k_dual_4" } else { "k_ver_lmhead_q6k_dual" };
         self.go(e, C_LMHEAD, dk, &la, (128, 1, 1), 256);
 
         e.buf(&lc.stats, 0, 10);
@@ -2865,7 +2873,7 @@ impl Engine {
     }
 
     pub(crate) fn seg(w: &QW, in_off: u32, out_off: u32) -> Seg {
-        debug_assert!(w.ty == T_Q4_K || w.ty == T_Q6_K);
+        debug_assert!(w.ty == T_Q4_K || w.ty == T_Q6_K || w.ty == T_Q8_0);
         Seg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
               in_off, in2_off: -1, norm_off: -1, ss_off: -1, ss_n: 0, out_off, ..Default::default() }
     }
@@ -4186,10 +4194,10 @@ impl Engine {
         }
         self.encode_think_steer_fout(e, t, b.ver_fout, b.ver_fout_h, p0 as u32);
 
-        // Fused persistent Q6_K LM head + top-8/TG -> 1024-elem bitonic top-64 (zero ver_lm_slice DRAM round-trip!)
-        if loopcd_logits_ready && self.output.ty == T_Q6_K {
+        // Fused persistent Q6_K/Q8_0 LM head + top-8/TG -> 1024-elem bitonic top-64 (zero ver_lm_slice DRAM round-trip!)
+        if loopcd_logits_ready && (self.output.ty == T_Q6_K || self.output.ty == T_Q8_0) {
             self.encode_loopcd_ver_lmhead_and_topk(e, t, b.ver_fout_h, b.ver_topk_cand, b.ver_topk, loopcd);
-        } else if self.output.ty == T_Q6_K {
+        } else if self.output.ty == T_Q6_K || self.output.ty == T_Q8_0 {
             let la = VerLmTopkArgs {
                 w_lo: self.output.off as u32,
                 w_hi: (self.output.off >> 32) as u32,
@@ -4200,7 +4208,9 @@ impl Engine {
                 xh_off: b.ver_fout_h,
                 cand_off: b.ver_topk_cand,
             };
-            let lm_k = if t <= 4 { "k_ver_lmhead_q6k_mv_topk_4" } else if t <= 6 { "k_ver_lmhead_q6k_mv_topk_6" } else { "k_ver_lmhead_q6k_mv_topk_8" };
+            let lm_k = if self.output.ty == T_Q8_0 {
+                if t <= 4 { "k_ver_lmhead_q8_mv_topk_4" } else if t <= 6 { "k_ver_lmhead_q8_mv_topk_6" } else { "k_ver_lmhead_q8_mv_topk_8" }
+            } else if t <= 4 { "k_ver_lmhead_q6k_mv_topk_4" } else if t <= 6 { "k_ver_lmhead_q6k_mv_topk_6" } else { "k_ver_lmhead_q6k_mv_topk_8" };
             self.go(e, C_LMHEAD, lm_k, &la, (128, 1, 1), 256);
             let tf = VerTopkPartArgs {
                 slice_off: b.ver_topk,
@@ -4527,7 +4537,7 @@ impl Engine {
             sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv,
             aw_off: b.aw, ind_off: b.ind, tiles_off: b.tl[0],
             gu_y: (FF / 8) as u32, dn_y: (E / 16) as u32,
-            ctr: 12, pad0: moe_eff.pack(), pad1: moe_eff.pack_renorm(),
+            ctr: 12, pad0: moe_eff.pack(), pad1: moe_eff.pack_renorm() | ((self.moe_sticky_eps_u8.get() as u32) << 24),
             wscale: self.wscale, pad2: 0, pad3: 0, pad4: 0,
         };
         e.buf(&self.ctr, 0, 8);

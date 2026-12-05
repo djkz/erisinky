@@ -108,14 +108,15 @@ struct Opts {
     batch: String, prompts_file: String, shared: bool, independent: bool, max_mem: Option<f64>,
     adapter: String, adapter_set: bool, port: u16, ticks: usize, max_kv: usize, silence_penalty: f32,
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
-    eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
+    eris: String, ziz: String, eris_set: bool, ziz_set: bool, webui: String, contexts: String,
+    policy: String, policy_set: bool, preset: String, effort_set: bool, ctx_set: bool, subtest: String,
     kv_bits: u32, topk_pages: usize,
     dspark: String, dspark_on: bool, dspark_set: bool, spec_k: usize, dspark_bf16: bool, no_spec: bool,
     fast: bool, fast_explicit: bool, spec_explicit: bool,
     think_compress: f32, think_compress_set: bool, think_compress_dir: Option<String>, think_compress_coda: bool,
     turbo: String, spec_relax: Option<f32>, spec_ears: Option<f32>, spec_typical: Option<(f32, f32)>, spec_min_p: Option<f32>,
     draft_temp: Option<f32>, moe_topk: Option<u8>, moe_budget: Option<u8>, moe_pin_k: Option<u8>,
-    moe_mass: Option<u8>, moe_renorm_k2: Option<u8>, moe_renorm_damp: Option<u8>, dn_q4: bool, dn_q4_wht: bool,
+    moe_mass: Option<u8>, moe_renorm_k2: Option<u8>, moe_renorm_damp: Option<u8>, moe_sticky: Option<f32>, dn_q4: bool, dn_q4_wht: bool,
     ws_patch: String, n_pass: usize,
     loop_cd: String, loop_cd_omega: f32, loop_cd_alpha: f32, loop_cd_pass: usize, loop_cd_no_coda: bool,
 }
@@ -129,17 +130,18 @@ fn parse() -> (String, Opts) {
                        batch: "64".into(), prompts_file: String::new(), shared: false, independent: false, max_mem: None,
                        adapter: DEFAULT_ADAPTER.into(), adapter_set: false, port: 8765, ticks: 96, max_kv: 4096, silence_penalty: 0.0,
                        interrupt: String::new(), interrupt_at: 14, peer_kv: String::new(), temp_set: false,
-                       eris: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/eris/pass3_think/adapter_final.ilora".into(),
-                       ziz: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/zizzyinky/run1/adapter_best.ilora".into(),
+                       eris: "none".into(),
+                       ziz: "none".into(),
+                       eris_set: false, ziz_set: false,
                        webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
-                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64,
+                       policy: "sweep".into(), policy_set: false, preset: String::new(), effort_set: false, ctx_set: false, subtest: "all".into(), kv_bits: 4, topk_pages: 64,
                        dspark: String::new(), dspark_on: false, dspark_set: false, spec_k: 0, dspark_bf16: false, no_spec: false,
                        fast: true, fast_explicit: false, spec_explicit: false,
                        think_compress: 0.0, think_compress_set: false, think_compress_dir: None, think_compress_coda: false,
                        turbo: String::new(), spec_relax: None, spec_ears: None, spec_typical: None, spec_min_p: None,
                        draft_temp: None, moe_topk: None, moe_budget: None, moe_pin_k: None,
-                       moe_mass: None, moe_renorm_k2: None, moe_renorm_damp: None, dn_q4: false, dn_q4_wht: false,
+                       moe_mass: None, moe_renorm_k2: None, moe_renorm_damp: None, moe_sticky: None, dn_q4: false, dn_q4_wht: false,
                        ws_patch: String::new(), n_pass: engine::N_PASS,
                        loop_cd: "off".into(), loop_cd_omega: 0.5, loop_cd_alpha: 0.0, loop_cd_pass: 0, loop_cd_no_coda: false };
     while let Some(a) = args.next() {
@@ -147,11 +149,12 @@ fn parse() -> (String, Opts) {
         match a.as_str() {
             "-m" | "--model" => { o.model = v(); o.model_set = true; }
             "-a" | "--adapter" => { o.adapter = v(); o.adapter_set = true; }
-            "--eris" => o.eris = v(),
-            "--ziz" => o.ziz = v(),
+            "--eris" => { o.eris = v(); o.eris_set = true; }
+            "--ziz" => { o.ziz = v(); o.ziz_set = true; }
             "--webui" => o.webui = v(),
             "--contexts" => o.contexts = v(),
-            "--policy" => o.policy = v(),
+            "--policy" => { o.policy = v(); o.policy_set = true; }
+            "--preset" => o.preset = v(),
             "--subtest" => o.subtest = v(),
             "--kv-bits" => o.kv_bits = v().parse().expect("kv-bits"),
             "--topk-pages" => o.topk_pages = v().parse().expect("topk-pages"),
@@ -181,6 +184,7 @@ fn parse() -> (String, Opts) {
             "--moe-mass" => o.moe_mass = Some(v().parse().expect("moe-mass")),
             "--moe-renorm-k2" => o.moe_renorm_k2 = Some(v().parse().expect("moe-renorm-k2")),
             "--moe-renorm-damp" => o.moe_renorm_damp = Some(v().parse().expect("moe-renorm-damp")),
+            "--moe-sticky" => o.moe_sticky = Some(v().parse().expect("moe-sticky")),
             "--dn-q4" => o.dn_q4 = true,
             "--dn-q4-wht" => { o.dn_q4 = true; o.dn_q4_wht = true; }
             "--ws-patch" => { o.ws_patch = v(); o.spec_explicit = true; }
@@ -205,11 +209,11 @@ fn parse() -> (String, Opts) {
             "--independent" => o.independent = true,
             "--max-mem" => o.max_mem = Some(v().parse().expect("max-mem GiB")),
             "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
-            "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
+            "-c" | "--ctx" => { o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64; o.ctx_set = true; }
             "--raw" => o.raw = true,
             "--kv8" => engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed),
             "--kv-disk" => engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed),
-            "--effort" => o.effort = v(),
+            "--effort" => { o.effort = v(); o.effort_set = true; }
             "--system" => o.system = v(),
             "--temp" => { o.temp = v().parse().unwrap(); o.temp_set = true; }
             "--top-p" => o.top_p = v().parse().unwrap(),
@@ -399,6 +403,10 @@ fn apply_turbo_opts(
     ds.accept_policy = pol;
     ds.draft_temp_scale = dt;
     eng.verify_moe.set(moe);
+    if let Some(eps) = o.moe_sticky {
+        let u = (eps / 0.005f32).round().clamp(0.0, 255.0) as u8;
+        eng.moe_sticky_eps_u8.set(u);
+    }
     if let Some(p) = pool { p.verify_moe = moe; }
     eng.n_pass_override.set(o.n_pass.clamp(1, engine::N_PASS));
     let resolved_default_patch = default_ws_patch.map(|dp| {
@@ -1265,12 +1273,100 @@ fn main() {
         "persona-serve" => persona::run_persona_serve(&o.model, &o.eris, &o.ziz, &o.webui, &o.contexts, o.port, o.ctx),
         "persona-check" => persona::run_persona_check(&o.model, &o.eris, &o.ziz, o.ctx),
         "varloop-bench" => {
+            // Canonical verified presets so we never accidentally drop 4L, L17, LoopCD, DSpark, or preloaded Slot-0/Slot-1 adapters.
+            const BEST_MODEL: &str = "/Users/tima/erisinky/models/TML-d24-varloop-research-Q8_HYBRID.gguf";
+            const BEST_DSPARK: &str = "/Users/tima/erisinky/models/varloop-mtp.safetensors";
+            const BEST_SHERIFF_ILORA: &str = "/Users/tima/erisinky/experiments/erisinky-turbo-varloop/runs/sheriff_4l_v3/ckpts/varloop_sheriff_4l_v3_s016.ilora";
+            const BEST_MATH_ILORA: &str = "/Users/tima/erisinky/experiments/erisinky-turbo-varloop/runs/round4c/ckpts/varloop_round4c_s012.ilora";
+            const SWE_POLICY: &str = "4L+ws5p+dspark+loopcd:0.25+dyn_think+l17_ctrl:0.0:0.0:0.985:4096:0:4:512:64+fast_emit+tool+swe_pi+swe_oracle+swe_sheriff+swe_dyn_cap+exec_cap:2048";
+            const MATH_POLICY: &str = "4L+ws5p+dspark+loopcd:0.25+dyn_think+l17_ctrl:0.0:0.0:0.985:4096:0:4:512:64+fast_emit+tool";
+            const CHAT_POLICY: &str = "1L+ws5p+dspark";
+
+            let active_preset = if !o.preset.is_empty() {
+                o.preset.as_str()
+            } else if !o.policy_set {
+                // Default to our verified best 4L SWE stack when neither --preset nor --policy is passed.
+                "swe"
+            } else {
+                match o.policy.as_str() {
+                    "best_swe" | "swe" => "swe",
+                    "best_math" | "math" => "math",
+                    "best_chat" | "chat" => "chat",
+                    _ => "",
+                }
+            };
+            if !active_preset.is_empty() {
+                if !o.model_set && std::path::Path::new(BEST_MODEL).exists() {
+                    o.model = BEST_MODEL.into();
+                }
+                if !o.dspark_set && !o.no_spec && std::path::Path::new(BEST_DSPARK).exists() {
+                    o.dspark = BEST_DSPARK.into();
+                    o.dspark_on = true;
+                }
+                match active_preset {
+                    "swe" => {
+                        if !o.policy_set || matches!(o.policy.as_str(), "best_swe" | "swe") {
+                            o.policy = SWE_POLICY.into();
+                        }
+                        if !o.eris_set { o.eris = "none".into(); }
+                        if !o.ziz_set && std::path::Path::new(BEST_SHERIFF_ILORA).exists() {
+                            o.ziz = BEST_SHERIFF_ILORA.into();
+                        }
+                        if !o.effort_set { o.effort = "0.25".into(); }
+                        if !o.ctx_set { o.ctx = 98304; }
+                    }
+                    "math" => {
+                        if !o.policy_set || matches!(o.policy.as_str(), "best_math" | "math") {
+                            o.policy = MATH_POLICY.into();
+                        }
+                        if !o.eris_set && std::path::Path::new(BEST_MATH_ILORA).exists() {
+                            o.eris = BEST_MATH_ILORA.into();
+                        }
+                        if !o.ziz_set { o.ziz = "none".into(); }
+                        if !o.effort_set { o.effort = "0.50".into(); }
+                        if !o.ctx_set { o.ctx = 65536; }
+                    }
+                    "chat" => {
+                        if !o.policy_set || matches!(o.policy.as_str(), "best_chat" | "chat") {
+                            o.policy = CHAT_POLICY.into();
+                        }
+                        if !o.eris_set { o.eris = "none".into(); }
+                        if !o.ziz_set { o.ziz = "none".into(); }
+                        if !o.effort_set { o.effort = "0.00".into(); }
+                        if !o.ctx_set { o.ctx = 32768; }
+                    }
+                    other => {
+                        eprintln!("[varloop-bench] unknown --preset '{other}' (expected: swe, math, chat)");
+                        std::process::exit(2);
+                    }
+                }
+                eprintln!(
+                    "[varloop-preset={active_preset}] model={} slot0={} slot1={} effort={} ctx={} policy={}",
+                    std::path::Path::new(&o.model).file_name().and_then(|s| s.to_str()).unwrap_or(&o.model),
+                    std::path::Path::new(&o.eris).file_name().and_then(|s| s.to_str()).unwrap_or(&o.eris),
+                    std::path::Path::new(&o.ziz).file_name().and_then(|s| s.to_str()).unwrap_or(&o.ziz),
+                    o.effort,
+                    o.ctx,
+                    o.policy
+                );
+            }
             let eng = Engine::load_with_passes(&o.model, o.ctx, engine::KV8.load(std::sync::atomic::Ordering::Relaxed), Some(5));
-            if !o.eris.is_empty() && o.eris != "none" && std::path::Path::new(&o.eris).exists() {
-                let ad0 = persona::PersonaAdapter::load(&eng, &o.eris).expect("load --eris .ilora");
-                let ad1 = persona::PersonaAdapter::empty(&eng, "none");
+            let has_eris = !o.eris.is_empty() && o.eris != "none" && std::path::Path::new(&o.eris).exists();
+            let has_ziz = !o.ziz.is_empty() && o.ziz != "none" && std::path::Path::new(&o.ziz).exists();
+            if has_eris || has_ziz {
+                let ad0 = if has_eris {
+                    persona::PersonaAdapter::load(&eng, &o.eris).expect("load --eris .ilora")
+                } else {
+                    persona::PersonaAdapter::empty(&eng, "none")
+                };
+                let ad1 = if has_ziz {
+                    eprintln!("[varloop-bench] loaded slot-1 sheriff adapter: {}", o.ziz);
+                    persona::PersonaAdapter::load(&eng, &o.ziz).expect("load --ziz .ilora")
+                } else {
+                    persona::PersonaAdapter::empty(&eng, "none")
+                };
                 eng.attach_persona(persona::PersonaHook::new(&eng, ad0, ad1));
-                eng.set_persona_blend(0.0, 1.0, persona::PersonaParts::All);
+                eng.set_persona_blend(0.0, if has_eris { 1.0 } else { 0.0 }, persona::PersonaParts::All);
             }
             let tk = Tokenizer::load(&eng.g);
             let _ = apply_think_compress_opts(&o, &eng, &tk);
@@ -1282,6 +1378,14 @@ fn main() {
             } else {
                 None
             };
+            if let Some(ref mut ds) = ds_opt {
+                let (_, turbo_desc) = apply_turbo_opts(&o, &eng, ds, None);
+                if !turbo_desc.is_empty() {
+                    eprintln!("[varloop-bench] turbo opts active: {turbo_desc}");
+                }
+            } else if o.dn_q4 {
+                eng.init_moe_down_q4_opts(true, o.dn_q4_wht, None, None);
+            }
             let max_new = if o.n_set { o.n } else { 1536 };
             let eff = effort_str(&o.effort);
             let temp = if o.temp_set { o.temp } else { 0.0 };

@@ -24,3 +24,6 @@ __pycache__/
 /collect_track2_rollouts.py
 /public_sample_check.py
 /train_varloop_grpo.py
+/collect_4l_skill_rollouts.py
+/system_card.html
+/tools/varloop/run_aws_*.sh

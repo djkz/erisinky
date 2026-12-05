@@ -585,8 +585,12 @@ def main() -> None:
                 kl_val = float(kl_tok.detach().mean().item())
                 ratio_val = 1.0
             else:
+                # When warm-started from --init-ilora, rollouts were sampled from the init policy (not frozen base),
+                # so using frozen base `ref_lp` as `old_logp` inflates importance ratios (10x-80x), clipping adv>0
+                # to zero while blowing up adv<0. Use on-policy `pi_lp.detach()` as `old_logp` while keeping k3 KL to ref_lp.
+                old_lp = pi_lp.detach() if args.init_ilora is not None else None
                 loss, kl_val, ratio_val = compute_grpo_kl_loss(
-                    pi_lp, ref_lp, adv=item["adv"], kl_beta=kl_beta, clip_eps=args.clip_eps
+                    pi_lp, ref_lp, adv=item["adv"], kl_beta=kl_beta, clip_eps=args.clip_eps, old_logp=old_lp
                 )
             (loss / args.grad_accum).backward()
 

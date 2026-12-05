@@ -39,6 +39,7 @@ const DSPARK_KERNELS: &[&str] = &[
     "k_ds_quant_bf16_q4",
     "k_ds_quant_fold_blk32_q4",
     "k_ds_quant_q6k_q4",
+    "k_ds_quant_q8_q4",
     "k_ds_gather_shortlist",
     "k_ds_copy_verify_toks",
     "k_ds_copy_tree_toks",
@@ -57,6 +58,8 @@ const DSPARK_KERNELS: &[&str] = &[
     "k_ds_base_logits_q6k",
     "k_ds_base_logits_q6k_4",
     "k_ds_base_logits_q6k_tc",
+    "k_ds_base_logits_q8",
+    "k_ds_base_logits_q8_4",
     "k_ds_markov_context",
     "k_ds_markov_gate_step",
     "k_ds_markov_gate_tree",
@@ -655,6 +658,8 @@ impl DSpark {
 
             let cb = eng.gpu.cmd();
             let e = Enc::new(&cb);
+            let out_is_q8 = eng.output.ty == crate::gguf::T_Q8_0;
+            let k_bl = if out_is_q8 { "k_ds_base_logits_q8" } else { "k_ds_base_logits_q6k" };
             for blk in 0..(DS_RANK / 32) {
                 for sub in 0..4 {
                     let col0 = blk * 32 + sub * 8;
@@ -668,7 +673,7 @@ impl DSpark {
                         x_off: (col0 * E) as u32,
                         out_f32: 1,
                     };
-                    e.pso(&psos["k_ds_base_logits_q6k"]);
+                    e.pso(&psos[k_bl]);
                     e.buf(&eng.w, 0, 0);
                     e.buf(&cols_buf, 0, 1);
                     e.buf(&fold_tmp, sub * 8 * nv * 4, 2);
@@ -696,14 +701,14 @@ impl DSpark {
                 x_off: (DS_RANK * E) as u32,
                 out_f32: 1,
             };
-            e.pso(&psos["k_ds_base_logits_q6k"]);
+            e.pso(&psos[k_bl]);
             e.buf(&eng.w, 0, 0);
             e.buf(&cols_buf, 0, 1);
             e.buf(&fold_bias, 0, 2);
             e.bytes(&lb, 5);
             e.dispatch((nv.div_ceil(4), 1, 1), 128);
             if let Some((ref lqs, ref lsc)) = lm_q4 {
-                e.pso(&psos["k_ds_quant_q6k_q4"]);
+                e.pso(&psos[if out_is_q8 { "k_ds_quant_q8_q4" } else { "k_ds_quant_q6k_q4" }]);
                 e.buf(&eng.w, 0, 0);
                 e.buf(lqs, 0, 1);
                 e.buf(lsc, 0, 2);
@@ -907,7 +912,7 @@ impl DSpark {
                 x_off: 0,
                 out_f32: 1,
             };
-            e.pso(&self.psos["k_ds_base_logits_q6k"]);
+            e.pso(&self.psos[if eng.output.ty == crate::gguf::T_Q8_0 { "k_ds_base_logits_q8" } else { "k_ds_base_logits_q6k" }]);
             e.buf(&eng.w, 0, 0);
             e.buf(&x_buf, 0, 1);
             e.buf(&delta_buf, 0, 2);
@@ -1365,7 +1370,14 @@ impl DSpark {
                 x_off: hidden1_off as u32,
                 out_f32: 0,
             };
-            if n_slices <= 4 {
+            if eng.output.ty == crate::gguf::T_Q8_0 {
+                e.pso(&self.psos[if n_slices <= 4 { "k_ds_base_logits_q8_4" } else { "k_ds_base_logits_q8" }]);
+                e.buf(&eng.w, 0, 0);
+                e.buf(&self.act_h, 0, 1);
+                e.buf(&self.base_logits, 0, 2);
+                e.bytes(&ba, 5);
+                e.dispatch((nv.div_ceil(4), 1, 1), 128);
+            } else if n_slices <= 4 {
                 e.pso(&self.psos["k_ds_base_logits_q6k_4"]);
                 e.buf(&eng.w, 0, 0);
                 e.buf(&self.act_h, 0, 1);
@@ -1961,9 +1973,10 @@ pub struct SpecStats {
     pub pending_tok: Option<u32>,
     /// Number of uncertain tokens escalated from `min_l` to `max_l` (under `emargin` Floodgates mode).
     pub escalated_steps: usize,
-    /// Zero-cost logit-margin uncertainty telemetry from DSpark's `cur_top64` (used by `cascade` depth router).
+    /// Zero-cost logit-margin & entropy uncertainty telemetry from DSpark's `cur_top64`.
     pub low_margin_toks: usize,
     pub margin_toks: usize,
+    pub sum_entropy: f64,
     pub probe_escalated: bool,
     pub l17_event: L17Event,
 }
@@ -1995,20 +2008,44 @@ pub fn prefill_dense_append_with_dspark(
     top_k: usize,
     rng: &mut u64,
 ) -> Option<u32> {
+    prefill_dense_append_with_dspark_taps(eng, dspark, p0, ptoks, logits_end, temp, top_p, top_k, rng, None)
+}
+
+/// Same as `prefill_dense_append_with_dspark`, optionally copying the 4 captured target taps
+/// (`[4][ptoks.len()][E]` in f16) into `taps_out` so a Zero-RoPE `.ikv` block can later be
+/// pasted at a new position with exact DSpark RoPE context KV re-ingestion!
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_dense_append_with_dspark_taps(
+    eng: &Engine,
+    dspark: &mut DSpark,
+    p0: usize,
+    ptoks: &[u32],
+    logits_end: bool,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    rng: &mut u64,
+    mut taps_out: Option<&mut Vec<u16>>,
+) -> Option<u32> {
     if ptoks.is_empty() {
         return None;
     }
-    let end = p0 + ptoks.len();
+    let total = ptoks.len();
+    let end = p0 + total;
     eng.reserve(end + 64, p0 > 0);
     let chunk_cap = eng.chunk.min(256);
     eng.ensure_batch(chunk_cap);
     eng.set_tokens(p0, ptoks);
     let taps_buf = eng.gpu.buffer(4 * chunk_cap * E * 2);
+    if let Some(ref mut out) = taps_out {
+        out.clear();
+        out.resize(4 * total * E, 0u16);
+    }
 
     let mut cur = 0usize;
-    while cur < ptoks.len() {
-        let t = (ptoks.len() - cur).min(chunk_cap);
-        let is_last = cur + t == ptoks.len();
+    while cur < total {
+        let t = (total - cur).min(chunk_cap);
+        let is_last = cur + t == total;
         let cb = eng.gpu.cmd();
         eng.encode_prefill_with_taps(
             &cb,
@@ -2020,6 +2057,18 @@ pub fn prefill_dense_append_with_dspark(
         );
         cb.commit();
         cb.waitUntilCompleted();
+        if let Some(ref mut out) = taps_out {
+            let src = taps_buf.contents().as_ptr() as *const u16;
+            for tap in 0..4usize {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(tap * t * E),
+                        out.as_mut_ptr().add((tap * total + cur) * E),
+                        t * E,
+                    );
+                }
+            }
+        }
         dspark.ingest_context_kv(eng, &taps_buf, t, 0, t, p0 + cur, logits_end && is_last);
         cur += t;
     }
@@ -2344,6 +2393,22 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
             let mut tok_low_m = false;
             if slot_i < cur_top64.len() && cur_top64[slot_i].k >= 2 {
                 stats.margin_toks += 1;
+                let tk = cur_top64[slot_i].k.min(cur_top64[slot_i].vals.len());
+                let max_v = cur_top64[slot_i].vals[0];
+                let mut z = 0.0f64;
+                for j in 0..tk {
+                    z += ((cur_top64[slot_i].vals[j] - max_v) as f64).exp();
+                }
+                if z > 0.0 {
+                    let mut h = 0.0f64;
+                    for j in 0..tk {
+                        let p = ((cur_top64[slot_i].vals[j] - max_v) as f64).exp() / z;
+                        if p > 1e-12 {
+                            h -= p * p.ln();
+                        }
+                    }
+                    stats.sum_entropy += h;
+                }
                 if (cur_top64[slot_i].vals[0] - cur_top64[slot_i].vals[1]) < 2.0 {
                     stats.low_margin_toks += 1;
                     tok_low_m = true;
