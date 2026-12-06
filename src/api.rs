@@ -1116,6 +1116,12 @@ impl Inkling {
         }
         cb.waitUntilCompleted();
         laps.lap("gpu");
+        for (what, c) in [("blits", Some(&cb)), ("taps", taps_cb.as_ref())] {
+            if let Some(c) = c.filter(|c| c.status() != objc2_metal::MTLCommandBufferStatus::Completed) {
+                let err = c.error().map_or("no error given".to_string(), |e| e.localizedDescription().to_string());
+                return Err(format!("paste_ranges: the {what} command buffer failed: {err}"));
+            }
+        }
         if ds_on && taps_cb.is_none() {
             let ds = self.ds.as_mut().expect("ds_on");
             let mut pos = p0;

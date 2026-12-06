@@ -5,8 +5,10 @@
 //!
 //! Per probe question: its best pages up to `--budget` tokens, merged into ranges (as `mem_attn_timing` picks them),
 //! are mounted twice, each time in a fresh context from the same snapshot (after a system message and
-//! `<|message_system|><|content_text|>`): by host copies (`paste_ranges_by(.., false)`) and by GPU blits (`.., true`).
-//! Right after each mount, compared by position (the two paths may leave different buffer capacities):
+//! `<|message_system|><|content_text|>`): by GPU blits (`paste_ranges_by(.., true)`), then by host copies (`.., false`).
+//! Before each, the full-attention rows to be compared are filled with a sentinel (a restore leaves them as they were).
+//! Right after each mount, compared by position (a difference names the position and the slots, by index among their
+//! kind):
 //! - full-attention K/V of every slot over the pasted positions;
 //! - the ring's rows of every sliding-window slot over the last positions it keeps;
 //! - the conv state;
@@ -46,33 +48,53 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
     }
 }
 
-/// Per position of `pos`: a hash of the rows of every slot of one kind (sliding-window when `swa`), K and V, each
-/// group, read at `pos % cap`.
-fn row_hashes(eng: &Engine, swa: bool, pos: Range<usize>) -> Vec<u64> {
+/// Per position of `pos`, per slot of one kind (sliding-window when `swa`), in slot order: a hash of its K and V rows,
+/// each group, read at `pos % cap`.
+fn row_hashes(eng: &Engine, swa: bool, pos: Range<usize>) -> Vec<Vec<u64>> {
     let buf = if swa { eng.kv_swa.borrow() } else { eng.kv_full.borrow() };
     let src = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr() as *const u8, buf.length()) };
     let slots: Vec<usize> = (0..eng.n_slot).filter(|&s| eng.slot_kind[s].0 == swa).collect();
     pos.map(|p| {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for &s in &slots {
-            let (kb, vb, cap) = eng.kv_slot(s);
-            for base in [kb as usize, vb as usize] {
-                for g in 0..NKV {
-                    let o = (base + (g * cap as usize + p % cap as usize) * HD) * 2;
-                    fnv(&mut h, &src[o..o + HD * 2]);
+        slots
+            .iter()
+            .map(|&s| {
+                let mut h = 0xcbf2_9ce4_8422_2325u64;
+                let (kb, vb, cap) = eng.kv_slot(s);
+                for base in [kb as usize, vb as usize] {
+                    for g in 0..NKV {
+                        let o = (base + (g * cap as usize + p % cap as usize) * HD) * 2;
+                        fnv(&mut h, &src[o..o + HD * 2]);
+                    }
                 }
-            }
-        }
-        h
+                h
+            })
+            .collect()
     })
     .collect()
 }
 
+/// Make room for `p0..end` and fill those full-attention rows of every slot with a sentinel, so a mount that writes
+/// nothing there cannot pass on what an earlier mount left (a restore does not touch full-attention rows past it).
+fn poison_full(eng: &Engine, p0: usize, end: usize) {
+    eng.reserve(end + 64, true);
+    let buf = eng.kv_full.borrow();
+    let dst = buf.contents().as_ptr() as *mut u8;
+    for s in (0..eng.n_slot).filter(|&s| !eng.slot_kind[s].0) {
+        let (kb, vb, cap) = eng.kv_slot(s);
+        for base in [kb as usize, vb as usize] {
+            for g in 0..NKV {
+                let o = (base + (g * cap as usize + p0) * HD) * 2;
+                unsafe { std::ptr::write_bytes(dst.add(o), 0xa5, (end - p0) * HD * 2) };
+            }
+        }
+    }
+}
+
 /// What a mount left, by position.
 struct State {
-    full: Vec<u64>,
+    full: Vec<Vec<u64>>,
     /// The ring's positions `ring0..end`.
-    ring: Vec<u64>,
+    ring: Vec<Vec<u64>>,
     ring0: usize,
     cs: u64,
     ds: Vec<u64>,
@@ -89,9 +111,20 @@ fn state(ink: &Inkling, p0: usize, end: usize) -> State {
 }
 
 /// The first position at which two by-position hash lists over the same end differ, on their common suffix.
-fn first_diff(a: &[u64], a0: usize, b: &[u64], b0: usize) -> Option<usize> {
+fn first_diff<T: PartialEq>(a: &[T], a0: usize, b: &[T], b0: usize) -> Option<usize> {
     let from = a0.max(b0);
     (from..a0 + a.len()).find(|&p| a[p - a0] != b[p - b0])
+}
+
+/// `@<position>` and the slots (index among their kind) that differ there, or `same`.
+fn where_diff(a: &[Vec<u64>], a0: usize, b: &[Vec<u64>], b0: usize) -> String {
+    match first_diff(a, a0, b, b0) {
+        None => "same".to_string(),
+        Some(p) => {
+            let slots: Vec<usize> = (0..a[p - a0].len()).filter(|&i| a[p - a0][i] != b[p - b0][i]).collect();
+            format!("@{p}:slots{slots:?}")
+        }
+    }
 }
 
 /// The best pages of `scores` up to `budget` tokens, merged into ranges in bank order.
@@ -167,11 +200,14 @@ fn main() {
         let scores = ink.score_last(content.len(), &keys).expect("score");
         let ranges = pick(&keys, &scores, budget);
 
+        let rows: usize = ranges.iter().map(|(_, r)| r.len()).sum();
         let mut runs = Vec::new();
-        for blit in [false, true] {
+        // Blits first: anything they fail to write is the poison, or another question's rows, never the host's.
+        for blit in [true, false] {
             ink.restore(&base).unwrap();
             ink.prefill(&[msys, ctext]).unwrap();
             let p0 = ink.fed();
+            poison_full(&ink.eng, p0, p0 + rows);
             let pasted = ink.paste_ranges_by(&keys, &ranges, blit).expect("paste_ranges");
             let end = p0 + pasted.toks.len();
             let st = state(&ink, p0, end);
@@ -185,15 +221,15 @@ fn main() {
             }
             runs.push((p0, st, fed.greedy, lh, fed.logits, pasted.ms, pasted.toks));
         }
-        let (h, b) = (&runs[0], &runs[1]);
+        let (b, h) = (&runs[0], &runs[1]);
         let (p0, hs, bs) = (h.0, &h.1, &b.1);
         assert_eq!((h.0, &h.6), (b.0, &b.6), "the two mounts fed different tokens");
-        let full = first_diff(&hs.full, p0, &bs.full, p0);
-        let ring = first_diff(&hs.ring, hs.ring0, &bs.ring, bs.ring0);
+        let full = where_diff(&hs.full, p0, &bs.full, p0);
+        let ring = where_diff(&hs.ring, hs.ring0, &bs.ring, bs.ring0);
         let ds = first_diff(&hs.ds, hs.ds0, &bs.ds, bs.ds0);
         let cs = hs.cs == bs.cs;
         let max_diff = h.4.iter().zip(&b.4).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
-        let ok = full.is_none() && ring.is_none() && ds.is_none() && cs && h.2 == b.2 && h.3 == b.3;
+        let ok = full == "same" && ring == "same" && ds.is_none() && cs && h.2 == b.2 && h.3 == b.3;
         bad += !ok as usize;
         let at = |d: Option<usize>| d.map_or("same".to_string(), |p| format!("@{p}"));
         println!(
@@ -202,8 +238,8 @@ fn main() {
             h.6.len(),
             h.5,
             b.5,
-            at(full),
-            at(ring),
+            full,
+            ring,
             if cs { "ok" } else { "NO" },
             if hs.ds.is_empty() { "none".to_string() } else { at(ds) },
             if h.2 == b.2 { format!("{}", h.2) } else { format!("{}!={}", h.2, b.2) },
