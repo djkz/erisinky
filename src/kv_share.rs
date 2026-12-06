@@ -14,6 +14,54 @@ use crate::tokenizer::Tokenizer;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::HashMap;
 
+/// `ERISINKY_PASTE_TIMING=1`: print where a paste's time goes to stderr, one `[paste-timing]` line per step group.
+/// Read once.
+pub fn paste_timing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ERISINKY_PASTE_TIMING").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// The step times of one call under `paste_timing`, printed as one `[paste-timing] <what> step=ms ... total=ms` line.
+/// Off, it never reads the clock or formats anything.
+pub struct Laps {
+    t: Option<(std::time::Instant, std::time::Instant)>,
+    line: String,
+}
+
+impl Laps {
+    pub fn new(what: &str) -> Laps {
+        if paste_timing() {
+            let now = std::time::Instant::now();
+            Laps { t: Some((now, now)), line: format!("[paste-timing] {what}") }
+        } else {
+            Laps { t: None, line: String::new() }
+        }
+    }
+
+    /// Close step `name`: the time since the previous lap (or the start).
+    pub fn lap(&mut self, name: &str) {
+        if let Some((_, last)) = &mut self.t {
+            let now = std::time::Instant::now();
+            self.line.push_str(&format!(" {name}={:.1}", (now - *last).as_secs_f64() * 1e3));
+            *last = now;
+        }
+    }
+
+    /// Add a field that is not a time (`f` runs only when on).
+    pub fn note(&mut self, f: impl FnOnce() -> String) {
+        if self.t.is_some() {
+            self.line.push(' ');
+            self.line.push_str(&f());
+        }
+    }
+
+    pub fn print(self) {
+        if let Some((t0, _)) = self.t {
+            eprintln!("{} total={:.1}", self.line, t0.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+}
+
 pub const KV_BLK: usize = 32;
 pub const N_SWA_SLOTS: usize = 40;
 pub const N_FULL_SLOTS: usize = 8;
@@ -3315,9 +3363,11 @@ impl ZeroRopeKvCache {
         }
     }
 
-    fn read_disk(&self, key: (u64, usize, usize)) -> Option<CachedZeroRopeKv> {
+    fn read_disk(&self, key: (u64, usize, usize), laps: &mut Laps) -> Option<CachedZeroRopeKv> {
         let p = self.disk_path(key)?;
         let raw = std::fs::read(&p).ok()?;
+        laps.lap("read");
+        laps.note(|| format!("mb={}", raw.len() >> 20));
         if raw.len() < 56 || &raw[0..4] != b"ZRK1" {
             return None;
         }
@@ -3357,6 +3407,8 @@ impl ZeroRopeKvCache {
             std::ptr::copy_nonoverlapping(raw.as_ptr().add(off), dspark_taps.as_mut_ptr() as *mut u8, n_taps * 2);
         }
         let bytes_used = n_full * 2 + n_swa * 2 + n_cs + n_taps * 2 + n_toks * 4;
+        drop(raw);
+        laps.lap("parse");
         Some(CachedZeroRopeKv {
             toks,
             full_kv,
@@ -3389,8 +3441,15 @@ impl ZeroRopeKvCache {
 
     pub fn get_or_load(&mut self, key: (u64, usize, usize)) -> Option<&CachedZeroRopeKv> {
         if !self.entries.contains_key(&key) {
-            if let Some(blk) = self.read_disk(key) {
+            let mut laps = Laps::new("load");
+            if let Some(blk) = self.read_disk(key, &mut laps) {
+                let before = self.entries.len();
                 self.insert_mem_only(key, blk);
+                laps.lap("insert");
+                let stored = self.entries.contains_key(&key) as usize;
+                let evicted = before + stored - self.entries.len();
+                laps.note(|| format!("evicted={evicted} held_mb={}", self.total_bytes >> 20));
+                laps.print();
             }
         }
         self.entries.get(&key)
@@ -3590,9 +3649,13 @@ pub fn paste_zero_rope_block(
     pack_loops: usize,
 ) {
     let len = blk.toks.len();
+    let mut laps = Laps::new("paste");
+    laps.note(|| format!("pos={cur_pos} len={len} full_cap={}", eng.full_cap.get()));
     eng.reserve(cur_pos + len + 64, true);
+    laps.lap("reserve");
     eng.set_tokens(cur_pos, &blk.toks);
     write_full_kv_range(eng, cur_pos, len, &blk.full_kv);
+    laps.lap("full");
     let tail_pos = cur_pos + len.saturating_sub(blk.swa_tail_len);
     if blk.swa_tail_len > 0 {
         write_swa_kv_range(eng, tail_pos, blk.swa_tail_len, &blk.swa_tail_kv);
@@ -3604,13 +3667,18 @@ pub fn paste_zero_rope_block(
             blk.end_cs.len().min(eng.cs.length()),
         );
     }
+    laps.lap("swa_cs");
     if pack_loops < n_loops {
         eng.mirror_pass_kv_cs_range(cur_pos, len, pack_loops - 1, n_loops, true);
     }
+    laps.lap("mirror");
     let tbuf = eng.gpu.buffer_with(unsafe {
         std::slice::from_raw_parts(blk.dspark_taps.as_ptr() as *const u8, blk.dspark_taps.len() * 2)
     });
+    laps.lap("taps_buf");
     ds.ingest_context_kv(eng, &tbuf, len, 0, len, cur_pos, false);
+    laps.lap("ingest");
+    laps.print();
 }
 
 /// Prefill `toks` at `cur_pos` in the live context (attending over everything before it) at `pack_loops`, with

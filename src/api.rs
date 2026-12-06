@@ -751,9 +751,14 @@ impl Inkling {
     /// is not chosen here: pass the returned `Fed` to `first_token` with the sampling of the `generate` call.
     pub fn prefill(&mut self, toks: &[u32]) -> Result<Fed, String> {
         let t0 = Instant::now();
+        let mut laps = kv_share::Laps::new("prefill");
         let p0 = self.begin_feed(toks.len())?;
+        laps.note(|| format!("pos={p0} n={}", toks.len()));
         let fed = self.run_prefill(p0, toks, t0);
+        laps.lap("run");
         self.commit_feed(p0, toks);
+        laps.lap("commit");
+        laps.print();
         Ok(fed)
     }
 
@@ -773,7 +778,10 @@ impl Inkling {
     /// is `prefill`'s, so `generate`, `snapshot`/`restore` and later feeds behave as after a prefill.
     pub fn prefill_cached(&mut self, toks: &[u32], pack_loops: usize) -> Result<Pasted, String> {
         let t0 = Instant::now();
+        let mut laps = kv_share::Laps::new("prefill_cached");
         let p0 = self.begin_feed(toks.len())?;
+        laps.note(|| format!("pos={p0} n={} loops={}", toks.len(), self.loops));
+        laps.lap("begin");
         let body = &toks[..toks.len() - 1];
         let pack = pack_loops.clamp(1, self.loops);
         let (mut pasted, mut packed, mut stored) = (0, 0, false);
@@ -781,12 +789,18 @@ impl Inkling {
             toks
         } else {
             let key = (ZeroRopeKvCache::hash_toks(body), self.eng.n_slot, pack);
+            laps.lap("hash");
+            let in_mem = self.zrk.get(key).is_some();
             let ds = self.ds.as_mut().expect("use_dspark implies a loaded DSpark");
             // The stored tokens are compared, so a hash collision is a miss, never a wrong paste.
-            if self.zrk.get_or_load(key).is_some_and(|b| b.toks == body) {
+            let hit = self.zrk.get_or_load(key).is_some_and(|b| b.toks == body);
+            laps.lap("lookup");
+            laps.note(|| format!("from={}", if !hit { "miss" } else if in_mem { "mem" } else { "disk" }));
+            if hit {
                 let blk = self.zrk.get(key).expect("loaded above");
                 kv_share::paste_zero_rope_block(&self.eng, ds, blk, p0, self.loops, pack);
                 pasted = body.len();
+                laps.lap("paste");
             } else {
                 let mut rng = 0u64;
                 let (_, blk) =
@@ -795,12 +809,17 @@ impl Inkling {
                 packed = body.len();
                 // `insert` drops a block larger than the cache.
                 stored = self.zrk.get(key).is_some();
+                laps.lap("pack");
             }
             self.apply_loops(self.loops);
+            laps.lap("loops");
             &toks[body.len()..]
         };
         let fed = self.run_prefill(p0 + toks.len() - live.len(), live, t0);
+        laps.lap("tail_prefill");
         self.commit_feed(p0, toks);
+        laps.lap("commit");
+        laps.print();
         Ok(Pasted { fed, pasted, packed, stored, prefilled: live.len() })
     }
 
@@ -1121,12 +1140,23 @@ impl Inkling {
     /// Full-attention K/V is positional and only ever written at `>= fed()`, so it needs no copy.
     pub fn snapshot(&self) -> Snapshot {
         let ds_first = self.ds.as_ref().map_or(usize::MAX, |d| d.first_ingested_pos);
+        let mut laps = kv_share::Laps::new("snapshot");
+        laps.note(|| format!("pos={}", self.fed()));
+        let state = self.eng.snapshot();
+        laps.lap("engine");
+        let ds_ctx = self.ds.as_ref().map_or_else(Vec::new, |d| d.save_ctx(self.eng.max_ctx));
+        laps.lap("dspark");
+        laps.note(|| {
+            let mb = state.0.len() + state.1.len() + ds_ctx.iter().map(Vec::len).sum::<usize>();
+            format!("mb={}", mb >> 20)
+        });
+        laps.print();
         Snapshot {
             fed: self.fed(),
             gen: self.splices.len(),
-            state: self.eng.snapshot(),
+            state,
             ds_first,
-            ds_ctx: self.ds.as_ref().map_or_else(Vec::new, |d| d.save_ctx(self.eng.max_ctx)),
+            ds_ctx,
             loops: self.loops,
             synced: self.synced,
             think: copy_l17(&self.think),

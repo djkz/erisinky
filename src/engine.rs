@@ -1685,14 +1685,21 @@ impl Engine {
             let want = if headroom { need + (need / hd).max(hm) } else { need };
             let cap = (want.div_ceil(64) * 64).min(limit);
             let eb = self.kvb;
+            let mut laps = crate::kv_share::Laps::new(if limit == EXT { "reserve swa" } else { "reserve full" });
+            laps.note(|| format!("need={need} cap={old}->{cap} moved_mb={} new_mb={}",
+                                 (nslots * 2 * NKV * old * HD * eb) >> 20, (nslots * 2 * NKV * cap * HD * eb) >> 20));
             let nb = self.gpu.buffer(nslots * 2 * NKV * cap * HD * eb);
+            laps.lap("alloc");
             // every (slot, K|V, group) row block moves to its place in the larger layout
             unsafe {
                 let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
                 for blk in 0..nslots * 2 * NKV { std::ptr::copy_nonoverlapping(src.add(blk * old * HD * eb), dst.add(blk * cap * HD * eb), old * HD * eb); }
             }
+            laps.lap("copy");
             *buf.borrow_mut() = nb;
             capc.set(cap);
+            laps.lap("free_old");
+            laps.print();
         };
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         let n_full = self.n_slot - n_swa;
