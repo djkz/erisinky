@@ -789,6 +789,38 @@ impl DSpark {
         self.ingested_pos = 0;
     }
 
+    /// Draft-side state for an exact rewind: each context K/V ring that later positions can overwrite (a ring
+    /// smaller than `eng_ctx`, the engine's context length; the others stay empty), then the `f_rnn` row.
+    pub fn save_ctx(&self, eng_ctx: usize) -> Vec<Vec<u8>> {
+        let g = |b: &Buf| unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const u8, b.length()).to_vec() };
+        let mut out: Vec<Vec<u8>> =
+            self.layers.iter().map(|l| if l.ctx_cap < eng_ctx { g(&l.kv_cache) } else { Vec::new() }).collect();
+        let frnn = unsafe {
+            std::slice::from_raw_parts((self.act_h.contents().as_ptr() as *const u8).add(self.off_frnn * 2), E * 2)
+        };
+        out.push(frnn.to_vec());
+        out
+    }
+
+    /// Write back what `save_ctx` returned.
+    pub fn restore_ctx(&mut self, s: &[Vec<u8>]) {
+        assert_eq!(s.len(), self.layers.len() + 1, "restore_ctx: not a save_ctx result");
+        for (l, bytes) in self.layers.iter().zip(s) {
+            if !bytes.is_empty() {
+                assert_eq!(bytes.len(), l.kv_cache.length());
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), l.kv_cache.contents().as_ptr() as *mut u8, bytes.len())
+                }
+            }
+        }
+        let frnn = &s[self.layers.len()];
+        assert_eq!(frnn.len(), E * 2);
+        unsafe {
+            let dst = (self.act_h.contents().as_ptr() as *mut u8).add(self.off_frnn * 2);
+            std::ptr::copy_nonoverlapping(frnn.as_ptr(), dst, frnn.len());
+        }
+    }
+
     /// Build a 100% mathematically lossless draft-only vocabulary shortlist from an explicit list of token IDs.
     /// Target verification still scores the full 201,088 vocab, preserving exact distribution invariance!
     pub fn set_shortlist_ids(&mut self, eng: &Engine, raw_ids: &[u32]) -> usize {

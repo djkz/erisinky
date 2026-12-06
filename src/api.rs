@@ -147,6 +147,8 @@ pub struct Snapshot {
     /// `Engine::snapshot()`: (conv state, sliding-window rings).
     state: (Vec<u8>, Vec<u8>),
     ds_first: usize,
+    /// `DSpark::save_ctx`: its draft context rings and `f_rnn` row (empty without DSpark).
+    ds_ctx: Vec<Vec<u8>>,
     loops: usize,
     synced: [usize; 6],
     /// The whole L17 / dyn_think state, plus the signal counts outside it.
@@ -162,7 +164,7 @@ impl Snapshot {
     }
 
     pub fn bytes(&self) -> usize {
-        self.state.0.len() + self.state.1.len()
+        self.state.0.len() + self.state.1.len() + self.ds_ctx.iter().map(Vec::len).sum::<usize>()
     }
 }
 
@@ -829,6 +831,7 @@ impl Inkling {
             fed: self.fed(),
             state: self.eng.snapshot(),
             ds_first,
+            ds_ctx: self.ds.as_ref().map_or_else(Vec::new, |d| d.save_ctx(self.eng.max_ctx)),
             loops: self.loops,
             synced: self.synced,
             think: copy_l17(&self.think),
@@ -840,11 +843,10 @@ impl Inkling {
 
     /// Return to a snapshot taken on the current history (its `fed` must be `<= fed()`).
     ///
-    /// DSpark's draft context K/V (rings of 1024 positions in its local layers) and its `f_rnn` row are private to
-    /// `dspark.rs`, so they are not saved. Once generation after the snapshot wraps the ring, drafts after the restore
-    /// differ from the first time. Verification keeps every token exact, except under dyn_think: it re-evaluates its
-    /// steering scale once per verify step (`dspark.rs` ~2441, applied by `set_ts`), so different step boundaries
-    /// give different text. `ingested_pos` must equal the next draft position or the draft runs with no context,
+    /// DSpark's draft context K/V rings (those generation can wrap) and its `f_rnn` row come back too, so drafts after
+    /// the restore are the drafts of the first time. That matters under dyn_think, which re-evaluates its steering
+    /// scale once per verify step (`dspark.rs` ~2441, applied by `set_ts`): different step boundaries would give
+    /// different text. `ingested_pos` must equal the next draft position or the draft runs with no context,
     /// so it is reset here.
     pub fn restore(&mut self, s: &Snapshot) -> Result<(), String> {
         if s.fed > self.fed() {
@@ -856,6 +858,9 @@ impl Inkling {
         }
         self.eng.restore(&s.state);
         if let Some(ds) = self.ds.as_mut() {
+            if !s.ds_ctx.is_empty() {
+                ds.restore_ctx(&s.ds_ctx);
+            }
             ds.ingested_pos = s.fed;
             ds.first_ingested_pos = if s.fed == 0 { usize::MAX } else { s.ds_first };
         }
