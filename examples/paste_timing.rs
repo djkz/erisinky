@@ -18,6 +18,9 @@
 //! stdout: one row per mount. `snap` is the mark the kernel takes first, `head`/`tail` the framing prefills,
 //! `paste` the `prefill_cached` call, `kv_cap` the full-attention K/V capacity after it (positions), `rss` the
 //! process's resident MB. With ERISINKY_PASTE_TIMING=1 the engine's step lines go to stderr in order: run with `2>&1`.
+//!
+//! stderr also has a `check` line per mount: the greedy token and a hash of the logits after the body and after the
+//! tail. Compare them across two builds (`grep check`): a paste that lands other bytes changes them.
 
 use inkling::api::{Inkling, LoadCfg, ZRK_CACHE_BYTES};
 use inkling::engine::{LOOP_END, LOOP_START, N_PHYS};
@@ -120,8 +123,19 @@ fn main() {
         let p = ink.prefill_cached(&s.body, 1).unwrap();
         let paste = ms(t);
         let t = Instant::now();
-        ink.prefill(&[end]).unwrap();
+        let after = ink.prefill(&[end]).unwrap();
         let tail = ms(t);
+        // What the pasted K/V computes: the logits at the body's last token and after the tail. Equal across builds
+        // (and between `probe` and `again` at one position) when the paste puts the same bytes in the same places.
+        let h = |l: &[f32]| ZeroRopeKvCache::hash_bytes(&l.iter().flat_map(|x| x.to_bits().to_le_bytes()).collect::<Vec<u8>>());
+        eprintln!(
+            "[paste_timing] check {kind} {} pos={pos} greedy={} logits={:016x} tail_greedy={} tail_logits={:016x}",
+            s.id,
+            p.fed.greedy,
+            h(&p.fed.logits),
+            after.greedy,
+            h(&after.logits)
+        );
         println!(
             "{kind:<8} {:<32} {pos:>6} {:>7} {:>7} {snap:>6.0} {head:>6.0} {paste:>8.0} {tail:>6.0} {:>8.0} {:>7} {:>6}",
             s.id,
