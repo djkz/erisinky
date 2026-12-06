@@ -111,6 +111,16 @@ pub struct Inkling {
     /// Length of the first prefill, kept as the SAM's static corpus (the bench's prompt).
     static_len: usize,
     rng: u64,
+    spec_k: usize,
+}
+
+/// The result of a prefill: the next position's logits, kept so the first token can be chosen later.
+#[derive(Clone)]
+pub struct Fed {
+    /// GPU argmax of the logits.
+    pub greedy: u32,
+    pub logits: Vec<f32>,
+    pub ms: f64,
 }
 
 const L17_ASSET: &str = "varloop_think_effort_l17.f32";
@@ -187,6 +197,7 @@ impl Inkling {
             sam_upto: 0,
             static_len: 0,
             rng: 42,
+            spec_k: 0,
         };
         let info = ink.apply_policy(&cfg.policy)?;
         Ok((ink, info))
@@ -405,14 +416,13 @@ impl Inkling {
 
     // ----------------------------------------------------------------------------------------------- prefill
 
-    /// Feed `toks` at `fed()` (`varloop_bench::prefill_append`, or its DSpark form). Returns the wall time in ms.
-    /// `toks` may end with a token the caller will pass as the next anchor: the think state already accounts for
-    /// `also_seen` (tokens the caller holds back), so scanning stays in order.
-    pub fn prefill(&mut self, toks: &[u32], also_seen: &[u32]) -> Result<f64, String> {
+    /// Feed all of `toks` at `fed()` with logits at the end, as `varloop-bench` prefills a prompt or a tool result
+    /// (`prefill_dense_append_with_dspark`, or `varloop_bench::prefill_append` without DSpark). The first new token
+    /// is not chosen here: pass the returned `Fed` to `first_token` with the sampling of the `generate` call.
+    pub fn prefill(&mut self, toks: &[u32]) -> Result<Fed, String> {
         let p0 = self.fed();
         if toks.is_empty() {
-            self.update_think(also_seen);
-            return Ok(0.0);
+            return Err("prefill: no tokens".into());
         }
         let end = p0 + toks.len();
         if end + 64 > self.eng.max_ctx {
@@ -426,10 +436,12 @@ impl Inkling {
             }
         }
         self.apply_loops(self.loops);
-        if self.use_dspark {
+        // temp 0 here only selects the GPU argmax (written to `token_at(end)`); no sampling and no RNG use.
+        let greedy = if self.use_dspark {
             let ds = self.ds.as_mut().expect("use_dspark implies a loaded DSpark");
             let mut rng = 0u64;
-            dspark::prefill_dense_append_with_dspark(&self.eng, ds, p0, toks, true, 0.0, 1.0, 1, &mut rng);
+            dspark::prefill_dense_append_with_dspark(&self.eng, ds, p0, toks, true, 0.0, 1.0, 1, &mut rng)
+                .expect("logits_end prefill returns a token")
         } else {
             let eng = &self.eng;
             let n = toks.len();
@@ -446,7 +458,11 @@ impl Inkling {
                 cb.waitUntilCompleted();
                 off += take;
             }
-            eng.release_batch();
+            eng.token_at(end)
+        };
+        let logits = self.eng.logits().to_vec();
+        if !self.use_dspark {
+            self.eng.release_batch();
         }
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         self.hist.extend_from_slice(toks);
@@ -468,8 +484,24 @@ impl Inkling {
         }
         self.sam_upto = self.sam_upto.max(end);
         self.update_think(toks);
-        self.update_think(also_seen);
-        Ok(ms)
+        Ok(Fed { greedy, logits, ms })
+    }
+
+    /// The first token after a prefill, chosen as `prefill_dense_append_with_dspark` does: the GPU argmax at
+    /// temp 0, else `sample_full_logits` on the prefill logits with this session's RNG.
+    pub fn first_token(&mut self, fed: &Fed, s: &Sampling) -> u32 {
+        if s.temp <= 0.0 {
+            fed.greedy
+        } else {
+            dspark::sample_full_logits(&fed.logits, self.eng.softcap, s.temp, s.top_p, s.top_k, &mut self.rng)
+        }
+    }
+
+    /// Draft length per verify step: 0 = `AdaptiveK` (what `varloop-bench` uses), `1..=7` = fixed.
+    /// `AdaptiveK` scales its cost model by measured GPU verify time (`dspark.rs` `AdaptiveK::observe`), so with 0
+    /// the step boundaries, and through dyn_think the output, can vary between identical runs.
+    pub fn set_spec_k(&mut self, k: usize) {
+        self.spec_k = k.min(dspark::DS_MAX_SPEC);
     }
 
     // ----------------------------------------------------------------------------------------------- generate
@@ -519,7 +551,7 @@ impl Inkling {
                 p0,
                 anchor,
                 max,
-                0,
+                self.spec_k,
                 s.temp,
                 s.top_p,
                 s.top_k,
@@ -605,9 +637,12 @@ impl Inkling {
 
     /// Return to a snapshot taken on the current history (its `fed` must be `<= fed()`).
     ///
-    /// DSpark's draft context K/V is a ring keyed by position; it is not saved. Positions re-fed after the restore
-    /// overwrite it, and stale entries can only lower draft acceptance, never change a verified token. Its
-    /// `ingested_pos` must equal the next draft position or the draft runs with no context, so it is reset here.
+    /// DSpark's draft context K/V (rings of 1024 positions in its local layers) and its `f_rnn` row are private to
+    /// `dspark.rs`, so they are not saved. Once generation after the snapshot wraps the ring, drafts after the restore
+    /// differ from the first time. Verification keeps every token exact, except under dyn_think: it re-evaluates its
+    /// steering scale once per verify step (`dspark.rs` ~2441, applied by `set_ts`), so different step boundaries
+    /// give different text. `ingested_pos` must equal the next draft position or the draft runs with no context,
+    /// so it is reset here.
     pub fn restore(&mut self, s: &Snapshot) -> Result<(), String> {
         if s.fed > self.fed() {
             return Err(format!("snapshot at {} is ahead of the current position {}", s.fed, self.fed()));
