@@ -3320,11 +3320,119 @@ pub struct CachedZeroRopeKv {
     pub bytes_used: usize,
 }
 
+/// A cached block's sections, wherever they live: in a `CachedZeroRopeKv` (packed here) or in a mapped `.zrk` file.
+#[derive(Clone, Copy)]
+pub struct ZeroRopeKvRef<'a> {
+    pub toks: &'a [u32],
+    pub full_kv: &'a [u16],
+    pub swa_tail_kv: &'a [u16],
+    pub swa_tail_len: usize,
+    pub end_cs: &'a [u8],
+    pub dspark_taps: &'a [u16],
+    pub bytes_used: usize,
+}
+
+impl CachedZeroRopeKv {
+    pub fn as_ref(&self) -> ZeroRopeKvRef<'_> {
+        ZeroRopeKvRef {
+            toks: &self.toks,
+            full_kv: &self.full_kv,
+            swa_tail_kv: &self.swa_tail_kv,
+            swa_tail_len: self.swa_tail_len,
+            end_cs: &self.end_cs,
+            dspark_taps: &self.dspark_taps,
+            bytes_used: self.bytes_used,
+        }
+    }
+}
+
+/// A `.zrk` file mapped read-only. A paste copies each section once, straight from the page cache into the engine;
+/// held in the cache, its pages are the file's, which the kernel can drop and read back rather than compress.
+/// `.zrk` files are only ever renamed into place or unlinked, never rewritten, so the mapping stays valid.
+struct MappedZrk {
+    ptr: *mut u8,
+    len: usize,
+    /// Byte offsets of toks, full K/V, sliding-window tail, conv state, taps (and the end).
+    off: [usize; 6],
+    swa_tail_len: usize,
+}
+
+// Read-only for its whole life: sharing it across threads is sharing immutable bytes.
+unsafe impl Send for MappedZrk {}
+unsafe impl Sync for MappedZrk {}
+
+impl Drop for MappedZrk {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
+    }
+}
+
+impl MappedZrk {
+    /// Map `path` and check its header against its length; `None` for a missing or malformed file.
+    fn open(path: &std::path::Path) -> Option<MappedZrk> {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len() as usize;
+        if len < 56 {
+            return None;
+        }
+        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0) };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        // Start reading the whole file now; the paste's copies then mostly find it in memory.
+        unsafe { libc::madvise(ptr, len, libc::MADV_WILLNEED) };
+        let mut m = MappedZrk { ptr: ptr as *mut u8, len, off: [0; 6], swa_tail_len: 0 };
+        let raw = unsafe { std::slice::from_raw_parts(m.ptr, len) };
+        let u = |off: usize| u64::from_le_bytes(raw[off..off + 8].try_into().unwrap()) as usize;
+        if &raw[0..4] != b"ZRK1" {
+            return None;
+        }
+        let sizes = [u(8) * 4, u(16) * 2, u(24) * 2, u(40), u(48) * 2];
+        m.swa_tail_len = u(32);
+        m.off[0] = 56;
+        for i in 0..5 {
+            m.off[i + 1] = m.off[i] + sizes[i];
+        }
+        // The u16 sections start at even offsets in every file `write_disk` makes (the conv state is whole u32s).
+        (m.off[5] == len && m.off[4] % 2 == 0).then_some(m)
+    }
+
+    fn as_ref(&self) -> ZeroRopeKvRef<'_> {
+        let o = &self.off;
+        let sec = |i: usize| unsafe { std::slice::from_raw_parts(self.ptr.add(o[i]), o[i + 1] - o[i]) };
+        let u16s = |i: usize| unsafe { std::slice::from_raw_parts(self.ptr.add(o[i]) as *const u16, (o[i + 1] - o[i]) / 2) };
+        ZeroRopeKvRef {
+            toks: unsafe { std::slice::from_raw_parts(self.ptr.add(o[0]) as *const u32, (o[1] - o[0]) / 4) },
+            full_kv: u16s(1),
+            swa_tail_kv: u16s(2),
+            swa_tail_len: self.swa_tail_len,
+            end_cs: sec(3),
+            dspark_taps: u16s(4),
+            bytes_used: self.len - 56,
+        }
+    }
+}
+
+enum ZrkEntry {
+    Owned(CachedZeroRopeKv),
+    Mapped(MappedZrk),
+}
+
+impl ZrkEntry {
+    fn as_ref(&self) -> ZeroRopeKvRef<'_> {
+        match self {
+            ZrkEntry::Owned(b) => b.as_ref(),
+            ZrkEntry::Mapped(m) => m.as_ref(),
+        }
+    }
+}
+
 /// Per-episode content-addressed Zero-RoPE KV cache keyed by `(fnv1a(text), n_slot, pack_loops)`,
 /// optionally backed by a shared on-disk `.zrk` directory so multiple seats / Phase-2 rewinds /
 /// parallel swarm workers can Zero-RoPE paste indexed repo files with zero recomputation.
 pub struct ZeroRopeKvCache {
-    entries: HashMap<(u64, usize, usize), CachedZeroRopeKv>,
+    entries: HashMap<(u64, usize, usize), ZrkEntry>,
     order: Vec<(u64, usize, usize)>,
     total_bytes: usize,
     max_bytes: usize,
@@ -3389,61 +3497,11 @@ impl ZeroRopeKvCache {
         }
     }
 
-    fn read_disk(&self, key: (u64, usize, usize), laps: &mut Laps) -> Option<CachedZeroRopeKv> {
-        let p = self.disk_path(key)?;
-        let raw = std::fs::read(&p).ok()?;
-        laps.lap("read");
-        laps.note(|| format!("mb={}", raw.len() >> 20));
-        if raw.len() < 56 || &raw[0..4] != b"ZRK1" {
-            return None;
-        }
-        let read_u64 = |off: usize| -> usize {
-            u64::from_le_bytes(raw[off..off + 8].try_into().unwrap()) as usize
-        };
-        let n_toks = read_u64(8);
-        let n_full = read_u64(16);
-        let n_swa = read_u64(24);
-        let swa_tail_len = read_u64(32);
-        let n_cs = read_u64(40);
-        let n_taps = read_u64(48);
-        let need = 56 + n_toks * 4 + n_full * 2 + n_swa * 2 + n_cs + n_taps * 2;
-        if raw.len() != need {
-            return None;
-        }
-        let mut off = 56usize;
-        let mut toks = vec![0u32; n_toks];
-        unsafe {
-            std::ptr::copy_nonoverlapping(raw.as_ptr().add(off), toks.as_mut_ptr() as *mut u8, n_toks * 4);
-        }
-        off += n_toks * 4;
-        let mut full_kv = vec![0u16; n_full];
-        unsafe {
-            std::ptr::copy_nonoverlapping(raw.as_ptr().add(off), full_kv.as_mut_ptr() as *mut u8, n_full * 2);
-        }
-        off += n_full * 2;
-        let mut swa_tail_kv = vec![0u16; n_swa];
-        unsafe {
-            std::ptr::copy_nonoverlapping(raw.as_ptr().add(off), swa_tail_kv.as_mut_ptr() as *mut u8, n_swa * 2);
-        }
-        off += n_swa * 2;
-        let end_cs = raw[off..off + n_cs].to_vec();
-        off += n_cs;
-        let mut dspark_taps = vec![0u16; n_taps];
-        unsafe {
-            std::ptr::copy_nonoverlapping(raw.as_ptr().add(off), dspark_taps.as_mut_ptr() as *mut u8, n_taps * 2);
-        }
-        let bytes_used = n_full * 2 + n_swa * 2 + n_cs + n_taps * 2 + n_toks * 4;
-        drop(raw);
-        laps.lap("parse");
-        Some(CachedZeroRopeKv {
-            toks,
-            full_kv,
-            swa_tail_kv,
-            swa_tail_len,
-            end_cs,
-            dspark_taps,
-            bytes_used,
-        })
+    fn read_disk(&self, key: (u64, usize, usize), laps: &mut Laps) -> Option<MappedZrk> {
+        let m = MappedZrk::open(&self.disk_path(key)?)?;
+        laps.lap("map");
+        laps.note(|| format!("mb={}", m.len >> 20));
+        Some(m)
     }
 
     pub fn hash_bytes(b: &[u8]) -> u64 {
@@ -3461,16 +3519,17 @@ impl ZeroRopeKvCache {
         Self::hash_bytes(&bytes)
     }
 
-    pub fn get(&self, key: (u64, usize, usize)) -> Option<&CachedZeroRopeKv> {
-        self.entries.get(&key)
+    pub fn get(&self, key: (u64, usize, usize)) -> Option<ZeroRopeKvRef<'_>> {
+        self.entries.get(&key).map(ZrkEntry::as_ref)
     }
 
-    pub fn get_or_load(&mut self, key: (u64, usize, usize)) -> Option<&CachedZeroRopeKv> {
+    /// The block from memory, else mapped from the disk directory and held like a packed one.
+    pub fn get_or_load(&mut self, key: (u64, usize, usize)) -> Option<ZeroRopeKvRef<'_>> {
         if !self.entries.contains_key(&key) {
             let mut laps = Laps::new("load");
-            if let Some(blk) = self.read_disk(key, &mut laps) {
+            if let Some(m) = self.read_disk(key, &mut laps) {
                 let before = self.entries.len();
-                self.insert_mem_only(key, blk);
+                self.insert_mem_only(key, ZrkEntry::Mapped(m));
                 laps.lap("insert");
                 let stored = self.entries.contains_key(&key) as usize;
                 let evicted = before + stored - self.entries.len();
@@ -3478,31 +3537,32 @@ impl ZeroRopeKvCache {
                 laps.print();
             }
         }
-        self.entries.get(&key)
+        self.get(key)
     }
 
-    fn insert_mem_only(&mut self, key: (u64, usize, usize), blk: CachedZeroRopeKv) {
-        if blk.bytes_used > self.max_bytes {
+    fn insert_mem_only(&mut self, key: (u64, usize, usize), blk: ZrkEntry) {
+        let size = blk.as_ref().bytes_used;
+        if size > self.max_bytes {
             return;
         }
         if let Some(old) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.bytes_used);
+            self.total_bytes = self.total_bytes.saturating_sub(old.as_ref().bytes_used);
             self.order.retain(|k| k != &key);
         }
-        while self.total_bytes + blk.bytes_used > self.max_bytes && !self.order.is_empty() {
+        while self.total_bytes + size > self.max_bytes && !self.order.is_empty() {
             let evict = self.order.remove(0);
             if let Some(old) = self.entries.remove(&evict) {
-                self.total_bytes = self.total_bytes.saturating_sub(old.bytes_used);
+                self.total_bytes = self.total_bytes.saturating_sub(old.as_ref().bytes_used);
             }
         }
-        self.total_bytes += blk.bytes_used;
+        self.total_bytes += size;
         self.order.push(key);
         self.entries.insert(key, blk);
     }
 
     pub fn insert(&mut self, key: (u64, usize, usize), blk: CachedZeroRopeKv) {
         self.write_disk(key, &blk);
-        self.insert_mem_only(key, blk);
+        self.insert_mem_only(key, ZrkEntry::Owned(blk));
     }
 }
 
@@ -3669,7 +3729,7 @@ pub fn prefill_or_paste_segmented_with_pack_depth(
 pub fn paste_zero_rope_block(
     eng: &Engine,
     ds: &mut crate::dspark::DSpark,
-    blk: &CachedZeroRopeKv,
+    blk: ZeroRopeKvRef<'_>,
     cur_pos: usize,
     n_loops: usize,
     pack_loops: usize,
@@ -3763,4 +3823,42 @@ pub fn pack_zero_rope_block(
         bytes_used,
     };
     (nt, blk)
+}
+
+#[cfg(test)]
+mod zrk_tests {
+    use super::*;
+
+    fn block(n: usize) -> CachedZeroRopeKv {
+        let toks: Vec<u32> = (0..n as u32).map(|t| t * 7 + 1).collect();
+        let full_kv: Vec<u16> = (0..n * 8).map(|i| i as u16).collect();
+        let swa_tail_kv: Vec<u16> = (0..n * 4).map(|i| (i * 3) as u16).collect();
+        let end_cs: Vec<u8> = (0..36).map(|i| i as u8).collect();
+        let dspark_taps: Vec<u16> = (0..n * 2).map(|i| (i * 5) as u16).collect();
+        let bytes_used = full_kv.len() * 2 + swa_tail_kv.len() * 2 + end_cs.len() + dspark_taps.len() * 2 + n * 4;
+        CachedZeroRopeKv { toks, full_kv, swa_tail_kv, swa_tail_len: n, end_cs, dspark_taps, bytes_used }
+    }
+
+    #[test]
+    fn a_block_from_disk_is_mapped_with_the_sections_it_was_written_with() {
+        let dir = std::env::temp_dir().join(format!("zrk-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = (42, 72, 1);
+        ZeroRopeKvCache::with_disk_dir(1 << 20, &dir).insert(key, block(100));
+        let mut c = ZeroRopeKvCache::with_disk_dir(1 << 20, &dir);
+        let (got, want) = (c.get_or_load(key).expect("on disk"), block(100));
+        assert_eq!(got.toks, want.toks);
+        assert_eq!(got.full_kv, want.full_kv);
+        assert_eq!(got.swa_tail_kv, want.swa_tail_kv);
+        assert_eq!(got.swa_tail_len, want.swa_tail_len);
+        assert_eq!(got.end_cs, want.end_cs);
+        assert_eq!(got.dspark_taps, want.dspark_taps);
+        assert_eq!(got.bytes_used, want.bytes_used);
+        // A file cut short is no block.
+        let p = c.disk_path(key).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        std::fs::write(&p, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(ZeroRopeKvCache::with_disk_dir(1 << 20, &dir).get_or_load(key).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
