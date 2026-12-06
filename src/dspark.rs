@@ -1354,6 +1354,29 @@ impl DSpark {
         }
     }
 
+    /// Per position of `pos` (the last `ctx_cap` of them, all a ring keeps): an FNV-1a hash of its context K/V rows,
+    /// every layer, K and V, each group. For checks. GPU idle.
+    pub fn ctx_kv_row_hashes(&self, pos: std::ops::Range<usize>) -> Vec<u64> {
+        let cap = self.layers.iter().map(|l| l.ctx_cap).min().unwrap_or(0);
+        (pos.start.max(pos.end.saturating_sub(cap))..pos.end)
+            .map(|p| {
+                let mut h = 0xcbf2_9ce4_8422_2325u64;
+                for l in &self.layers {
+                    let src = unsafe { std::slice::from_raw_parts(l.kv_cache.contents().as_ptr() as *const u8, l.kv_cache.length()) };
+                    for kv in 0..2 {
+                        for g in 0..NKV {
+                            let o = ((kv * NKV + g) * l.ctx_cap + p % l.ctx_cap) * HD * 2;
+                            for &b in &src[o..o + HD * 2] {
+                                h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+                            }
+                        }
+                    }
+                }
+                h
+            })
+            .collect()
+    }
+
     /// Shared DSpark 3-layer transformer block + `base_logits[n_slices]` + `ctx_rnn[n_slices]` encoder.
     fn encode_backbone_and_ctx(
         &self,

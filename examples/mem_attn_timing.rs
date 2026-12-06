@@ -12,7 +12,9 @@
 //! Otherwise, per probe question: the question is read in a fresh context after a system message, its content tokens
 //! with the query capture on (`capture_next`), then scored (`score_last_both`: GPU then CPU, each timed; the first GPU
 //! call includes compiling the kernels and making the key buffers). Then the best pages, merged into ranges, up to
-//! `--budget` tokens are pasted (`paste_ranges`), timed, and `<|end_message|>` fed live after them.
+//! `--budget` tokens are pasted (`paste_ranges`), timed, and `<|end_message|>` fed live after them. `paste_ranges` mounts
+//! by GPU blits from the mapped files; `ERISINKY_PASTE_HOST=1` times the old host copies instead, and
+//! `ERISINKY_PASTE_TIMING=1` splits each mount's time (`examples/blit_mount_check.rs` checks the two paths agree).
 
 use inkling::api::{bank_keys, BlockRef, Inkling, LoadCfg, BANK_PAGE};
 use inkling::gguf::Gguf;

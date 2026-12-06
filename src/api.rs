@@ -934,6 +934,12 @@ impl Inkling {
         self.paste_ranges_by(keys, ranges, !host)
     }
 
+    /// A hash per position of DSpark's context K/V over `pos` (`DSpark::ctx_kv_row_hashes`; empty without DSpark). For
+    /// checks.
+    pub fn dspark_ctx_hashes(&self, pos: Range<usize>) -> Vec<u64> {
+        self.ds.as_ref().map_or(Vec::new(), |ds| ds.ctx_kv_row_hashes(pos))
+    }
+
     /// `paste_ranges`, by GPU blits from the mapped files when `blit` (`mount_blit`), else by host copies, row by row
     /// (`paste_rows_host` and the mirror per range). Both leave the same bytes. For A/B checks.
     pub fn paste_ranges_by(&mut self, keys: &BankKeys, ranges: &[(BlockRef, Range<usize>)], blit: bool) -> Result<PastedRanges, String> {
