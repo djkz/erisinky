@@ -9,7 +9,7 @@
 //! are in DSpark). `generate` takes an anchor token that sits, unfed, at `fed()`; it emits the anchor first through
 //! `on_token` and returns the token it stopped on as `pending` (emitted, not yet fed), exactly like `SpecStats`.
 
-use crate::dspark::{self, DSpark, L17CtrlCfg, L17CtrlState};
+use crate::dspark::{self, DSpark, L17CtrlCfg, L17CtrlState, L17Event};
 use crate::engine::{Engine, ThinkSteerCfg, VerifyMoeOpt, E, EXT};
 use crate::loopcd::LoopCdCfg;
 use crate::spec::DualSamDrafter;
@@ -55,17 +55,90 @@ pub struct GenOut {
     /// When `pending` is `None`: the greedy prediction for `end_pos` the engine already computed (temp 0 only).
     pub next: Option<u32>,
     pub steps: usize,
+    /// Wall time of the generation calls (the bench's `gen_ms`); excludes `prefill_ms`.
     pub wall_ms: f64,
+    /// Re-prefill of the pending token after an L17 event inside this call (the bench's `prefill_ms` share).
+    pub prefill_ms: f64,
+    /// Sum over emitted tokens of the depth they ran at (the bench's `sum_loop_toks`).
+    pub loop_toks: usize,
 }
 
-/// The dyn_think state `generate_spec_dense_varloop` keeps in an `L17CtrlState` between calls.
-#[derive(Clone, Copy, Debug)]
-struct ThinkCarry {
-    in_think: bool,
-    dyn_ring: [bool; 64],
-    dyn_ring_pos: usize,
-    dyn_think_seen: usize,
-    dyn_scale: f32,
+/// L17 controller counts (`+l17_ctrl`). `drops`, `spikes`, `hb_ret`, `hb_pro` are `L17CtrlState`'s own counters,
+/// the bench's `l17_drp`, `l17_spk`, `l17_hb_ret`, `l17_hb_pro`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct L17Counts {
+    pub drops: usize,
+    pub spikes: usize,
+    /// Heartbeats started (a `SpikeTo4L` raised with `in_heartbeat` set; not counted in `spikes`).
+    pub hb_started: usize,
+    pub hb_ret: usize,
+    pub hb_pro: usize,
+    /// Signalled only: the bench runs a whiteboard wave (non-docker) here; this engine continues.
+    pub whiteboard_swaps: usize,
+    /// Signalled only: the bench closes thinking (non-docker) here; this engine continues.
+    pub graceful_finishes: usize,
+}
+
+/// `l17_ctrl:drop_delta:spike_delta:basin_cos:min_wave:max_wave:max_waves:hb_interval:hb_toks`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct L17Params {
+    pub drop_delta: f32,
+    pub spike_delta: f32,
+    pub basin_cos: f32,
+    pub min_wave_toks: usize,
+    pub max_wave_toks: usize,
+    pub max_waves: usize,
+    pub hb_interval: usize,
+    pub hb_toks: usize,
+}
+
+impl L17Params {
+    /// The bench's parse (`run_prompts_eval`), including its defaults for missing or bad fields.
+    pub fn parse(flag: &str) -> Option<L17Params> {
+        let rest = if flag == "l17_ctrl" { "" } else { flag.strip_prefix("l17_ctrl:")? };
+        let p: Vec<&str> = if rest.is_empty() { Vec::new() } else { rest.split(':').collect() };
+        let f = |i: usize, d: f32| p.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
+        let u = |i: usize, d: usize| p.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
+        Some(L17Params {
+            drop_delta: f(0, 0.0),
+            spike_delta: f(1, 0.0),
+            basin_cos: f(2, 0.985),
+            min_wave_toks: u(3, 4096),
+            max_wave_toks: u(4, 0),
+            max_waves: u(5, 2),
+            hb_interval: u(6, 512),
+            hb_toks: u(7, 64),
+        })
+    }
+}
+
+/// `L17CtrlState` has no `Clone`; all its fields are public.
+fn copy_l17(s: &L17CtrlState) -> L17CtrlState {
+    L17CtrlState {
+        ema_delta: s.ema_delta,
+        ema_fast: s.ema_fast,
+        ema_slow: s.ema_slow,
+        ema_inited: s.ema_inited,
+        stay_toks: s.stay_toks,
+        wave_think_toks: s.wave_think_toks,
+        low_cert_streak: s.low_cert_streak,
+        gray_stall_toks: s.gray_stall_toks,
+        gray_or_stall_3l: s.gray_or_stall_3l,
+        basin_lock_toks: s.basin_lock_toks,
+        in_heartbeat: s.in_heartbeat,
+        in_think: s.in_think,
+        dyn_ring: s.dyn_ring,
+        dyn_ring_pos: s.dyn_ring_pos,
+        dyn_think_seen: s.dyn_think_seen,
+        dyn_scale: s.dyn_scale,
+        last_basin_cos: s.last_basin_cos,
+        last_lm_frac: s.last_lm_frac,
+        diag_bucket: s.diag_bucket,
+        n_drops: s.n_drops,
+        n_spikes: s.n_spikes,
+        n_hb_ret: s.n_hb_ret,
+        n_hb_pro: s.n_hb_pro,
+    }
 }
 
 /// A saved engine state at `fed` positions: conv state, sliding-window rings, depth, and the per-call carries.
@@ -76,7 +149,11 @@ pub struct Snapshot {
     ds_first: usize,
     loops: usize,
     synced: [usize; 6],
-    think: ThinkCarry,
+    /// The whole L17 / dyn_think state, plus the signal counts outside it.
+    think: L17CtrlState,
+    hb_started: usize,
+    whiteboard_swaps: usize,
+    graceful_finishes: usize,
 }
 
 impl Snapshot {
@@ -112,6 +189,14 @@ pub struct Inkling {
     static_len: usize,
     rng: u64,
     spec_k: usize,
+    /// The policy's base depth (`init_l`): `SpikeTo4L` returns to it.
+    base_loops: usize,
+    l17: Option<L17Params>,
+    /// Whiteboard waves done by the harness; `wave_allowed` is `waves + 1 < max_waves`, as in the bench.
+    waves: usize,
+    hb_started: usize,
+    whiteboard_swaps: usize,
+    graceful_finishes: usize,
 }
 
 /// The result of a prefill: the next position's logits, kept so the first token can be chosen later.
@@ -155,7 +240,7 @@ fn preset_ws5p(pass0_top2: bool) -> [VerifyMoeOpt; 7] {
 
 fn is_harness_flag(f: &str) -> bool {
     const NAMES: &[&str] = &[
-        "tool", "fast_emit", "l17_ctrl", "swe_pi", "swe_oracle", "swe_sheriff", "swe_dyn_cap", "exec_cap", "wave",
+        "tool", "fast_emit", "swe_pi", "swe_oracle", "swe_sheriff", "swe_dyn_cap", "exec_cap", "wave",
         "ramp", "frontload", "sample_check",
     ];
     let name = f.split(':').next().unwrap_or(f);
@@ -198,6 +283,12 @@ impl Inkling {
             static_len: 0,
             rng: 42,
             spec_k: 0,
+            base_loops: 1,
+            l17: None,
+            waves: 0,
+            hb_started: 0,
+            whiteboard_swaps: 0,
+            graceful_finishes: 0,
         };
         let info = ink.apply_policy(&cfg.policy)?;
         Ok((ink, info))
@@ -309,8 +400,8 @@ impl Inkling {
         }
         let mut ignored = Vec::new();
         for &f in flags {
-            let engine_flag = matches!(f, "dnq4" | "full" | "full_safe" | "ws5p" | "ws5p_safe" | "dspark" | "loopcd" | "loopcd_adapt" | "dyn_think" | "coda")
-                || ["dyn_think:", "coda:", "loopcd:", "loopcd_adapt:"].iter().any(|p| f.starts_with(p));
+            let engine_flag = matches!(f, "dnq4" | "full" | "full_safe" | "ws5p" | "ws5p_safe" | "dspark" | "loopcd" | "loopcd_adapt" | "dyn_think" | "coda" | "l17_ctrl")
+                || ["dyn_think:", "coda:", "loopcd:", "loopcd_adapt:", "l17_ctrl:"].iter().any(|p| f.starts_with(p));
             if engine_flag {
                 applied(f);
             } else {
@@ -320,6 +411,13 @@ impl Inkling {
         info.ignored = ignored;
         info.dspark = want_ds;
         self.use_dspark = want_ds;
+        // `run_policy_dspark_inner`: l17_ctrl turns the L17 probe on for the whole run.
+        self.l17 = flags.iter().find_map(|&f| L17Params::parse(f));
+        if self.l17.is_some() && !want_ds {
+            return Err("l17_ctrl needs +dspark (its events come from generate_spec_dense_varloop)".into());
+        }
+        self.eng.enable_l17_probe(self.l17.is_some());
+        self.base_loops = info.loops;
         self.base_lc = self.eng.loopcd_cfg();
         self.base_moe = self.eng.per_pass_moe.get();
         self.loops = info.loops;
@@ -382,9 +480,15 @@ impl Inkling {
         }
     }
 
-    /// Change depth. Raising it first mirrors the K/V and conv state the new passes missed (`sync_to_target`).
+    /// Change depth. Raising it first mirrors the K/V and conv state the new passes missed (`sync_to_target`) and
+    /// restarts the L17 stay counters (`on_depth_switch`), as the bench does on its raises (L17 spike, tool result).
+    /// A token emitted at the old depth and not yet fed must then be prefilled at the new depth, as the bench does
+    /// after every depth change (varloop_bench.rs:2203-2218): the caller's job (`InklingModel::set_loops`).
     pub fn set_loops(&mut self, n: usize) {
         let n = n.clamp(1, self.eng.max_passes);
+        if n > self.loops {
+            self.think.on_depth_switch();
+        }
         let fed = self.fed();
         let cur = self.loops;
         for p in 0..cur.min(6) {
@@ -508,6 +612,15 @@ impl Inkling {
 
     /// Generate from `anchor` sitting unfed at `fed()`. The anchor is emitted first (`toks[0]`, counted in `max`).
     /// `on_token` returning false stops right after that token; the state is then consistent at `end_pos`.
+    ///
+    /// With `+l17_ctrl`, `generate_spec_dense_varloop` stops itself on an L17 event; this handles it the way
+    /// `run_policy_dspark_inner` does and goes on, so the caller sees one uninterrupted generation:
+    /// - `DropTo3L` (also a heartbeat's return): depth 3, `on_depth_switch`.
+    /// - `SpikeTo4L` (also a heartbeat's start): back to the policy depth with pass mirroring, `on_depth_switch`.
+    /// - `WhiteboardSwap`, `GracefulFinish`: counted only (`l17_counts`); `reset_wave` keeping `in_think`, as the
+    ///   bench's docker path does when it declines the wave. The wave itself is harness work.
+    ///
+    /// After each, the pending token is prefilled at the (new) depth and the next token taken from its logits.
     pub fn generate(
         &mut self,
         anchor: u32,
@@ -515,6 +628,86 @@ impl Inkling {
         s: &Sampling,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<GenOut, String> {
+        let mut acc = GenOut::default();
+        let mut anchor = anchor;
+        loop {
+            let loops = self.loops;
+            let (part, ev) = self.gen_once(anchor, max - acc.toks.len(), s, on_token)?;
+            acc.loop_toks += part.toks.len() * loops;
+            acc.toks.extend_from_slice(&part.toks);
+            acc.end_pos = part.end_pos;
+            acc.pending = part.pending;
+            acc.next = part.next;
+            acc.steps += part.steps;
+            acc.wall_ms += part.wall_ms;
+            // An event only fires when neither `on_token` nor `max` stopped the step (dspark.rs:2437, 2472).
+            let Some(pt) = part.pending else { break };
+            match ev {
+                L17Event::None => break,
+                L17Event::DropTo3L => {
+                    if self.loops > 3 {
+                        self.set_loops(3);
+                    }
+                    self.think.on_depth_switch();
+                }
+                L17Event::SpikeTo4L => {
+                    if self.think.in_heartbeat {
+                        self.hb_started += 1;
+                    }
+                    self.set_loops(self.base_loops);
+                    self.think.on_depth_switch();
+                }
+                L17Event::WhiteboardSwap | L17Event::GracefulFinish => {
+                    if ev == L17Event::WhiteboardSwap {
+                        self.whiteboard_swaps += 1;
+                    } else {
+                        self.graceful_finishes += 1;
+                    }
+                    let in_think = self.think.in_think;
+                    self.think.reset_wave();
+                    self.think.in_think = in_think;
+                }
+            }
+            if acc.toks.len() >= max {
+                break;
+            }
+            let fed = self.prefill(&[pt])?;
+            acc.prefill_ms += fed.ms;
+            anchor = self.first_token(&fed, s);
+        }
+        Ok(acc)
+    }
+
+    /// Counts of the L17 controller since the session start (restored with snapshots).
+    pub fn l17_counts(&self) -> L17Counts {
+        L17Counts {
+            drops: self.think.n_drops,
+            spikes: self.think.n_spikes,
+            hb_started: self.hb_started,
+            hb_ret: self.think.n_hb_ret,
+            hb_pro: self.think.n_hb_pro,
+            whiteboard_swaps: self.whiteboard_swaps,
+            graceful_finishes: self.graceful_finishes,
+        }
+    }
+
+    /// The harness ran a whiteboard wave: `wave_allowed` becomes `waves + 1 < max_waves`.
+    pub fn set_waves(&mut self, waves: usize) {
+        self.waves = waves;
+    }
+
+    /// The harness saw a new, non-error tool result (`on_fresh_tool` in the bench).
+    pub fn l17_fresh_tool(&mut self) {
+        self.think.on_fresh_tool();
+    }
+
+    fn gen_once(
+        &mut self,
+        anchor: u32,
+        max: usize,
+        s: &Sampling,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(GenOut, L17Event), String> {
         let p0 = self.fed();
         let room = self.eng.max_ctx.saturating_sub(p0 + 16 + 64);
         let max = max.min(room);
@@ -529,21 +722,33 @@ impl Inkling {
             self.sam.prime_cursors(tail);
         }
         let t0 = Instant::now();
-        let (out, end_pos, pending, steps) = if self.use_dspark {
+        let (out, end_pos, pending, steps, ev) = if self.use_dspark {
             let ds = self.ds.as_mut().expect("use_dspark implies a loaded DSpark");
-            // Carry dyn_think state across calls. With the L17 probe off, `read_l17_metrics` is `None`, so no L17
-            // event can fire; the state only carries `in_think` and the margin ring.
-            let never = L17CtrlCfg {
-                drop_delta: 0.0,
-                spike_delta: 0.0,
-                basin_cos: 2.0,
-                min_wave_toks: usize::MAX,
-                max_wave_toks: 0,
-                wave_allowed: false,
-                hb_interval: 0,
-                hb_toks: 0,
+            // Always pass the state so dyn_think carries across calls. Without `+l17_ctrl` the probe is off, so
+            // `read_l17_metrics` is `None` and no L17 event can fire.
+            let cfg = match self.l17 {
+                Some(p) => L17CtrlCfg {
+                    drop_delta: p.drop_delta,
+                    spike_delta: p.spike_delta,
+                    basin_cos: p.basin_cos,
+                    min_wave_toks: p.min_wave_toks,
+                    max_wave_toks: p.max_wave_toks,
+                    wave_allowed: self.waves + 1 < p.max_waves,
+                    hb_interval: p.hb_interval,
+                    hb_toks: p.hb_toks,
+                },
+                None => L17CtrlCfg {
+                    drop_delta: 0.0,
+                    spike_delta: 0.0,
+                    basin_cos: 2.0,
+                    min_wave_toks: usize::MAX,
+                    max_wave_toks: 0,
+                    wave_allowed: false,
+                    hb_interval: 0,
+                    hb_toks: 0,
+                },
             };
-            self.eng.enable_l17_probe(false);
+            self.eng.enable_l17_probe(self.l17.is_some());
             let (out, st) = dspark::generate_spec_dense_varloop(
                 &self.eng,
                 ds,
@@ -558,12 +763,13 @@ impl Inkling {
                 &mut self.rng,
                 None,
                 None,
-                Some((never, &mut self.think)),
+                Some((cfg, &mut self.think)),
                 |t| on_token(t),
             );
-            (out, st.end_pos, st.pending_tok, st.steps)
+            (out, st.end_pos, st.pending_tok, st.steps, st.l17_event)
         } else {
-            self.generate_plain(p0, anchor, max, s, on_token)
+            let (o, e, p, n) = self.generate_plain(p0, anchor, max, s, on_token);
+            (o, e, p, n, L17Event::None)
         };
         let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
         let n_fed = end_pos - p0;
@@ -573,7 +779,7 @@ impl Inkling {
             self.synced[p] = end_pos;
         }
         let next = if pending.is_none() { Some(self.eng.token_at(end_pos)) } else { None };
-        Ok(GenOut { toks: out, end_pos, pending, next, steps, wall_ms })
+        Ok((GenOut { toks: out, end_pos, pending, next, steps, wall_ms, ..Default::default() }, ev))
     }
 
     /// Plain decode without DSpark (one token per step).
@@ -625,13 +831,10 @@ impl Inkling {
             ds_first,
             loops: self.loops,
             synced: self.synced,
-            think: ThinkCarry {
-                in_think: self.think.in_think,
-                dyn_ring: self.think.dyn_ring,
-                dyn_ring_pos: self.think.dyn_ring_pos,
-                dyn_think_seen: self.think.dyn_think_seen,
-                dyn_scale: self.think.dyn_scale,
-            },
+            think: copy_l17(&self.think),
+            hb_started: self.hb_started,
+            whiteboard_swaps: self.whiteboard_swaps,
+            graceful_finishes: self.graceful_finishes,
         }
     }
 
@@ -659,12 +862,10 @@ impl Inkling {
         self.loops = s.loops;
         self.synced = s.synced;
         self.apply_loops(s.loops);
-        let t = s.think;
-        self.think.in_think = t.in_think;
-        self.think.dyn_ring = t.dyn_ring;
-        self.think.dyn_ring_pos = t.dyn_ring_pos;
-        self.think.dyn_think_seen = t.dyn_think_seen;
-        self.think.dyn_scale = t.dyn_scale;
+        self.think = copy_l17(&s.think);
+        self.hb_started = s.hb_started;
+        self.whiteboard_swaps = s.whiteboard_swaps;
+        self.graceful_finishes = s.graceful_finishes;
         self.hist.truncate(s.fed);
         self.rebuild_sam();
         Ok(())
