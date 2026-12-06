@@ -209,6 +209,22 @@ pub struct Inkling {
     splices: Vec<usize>,
     /// Most tokens after a splice's edit it recomputes (`EXT` unless `set_splice_seam`).
     seam_cap: usize,
+    splice_debug: SpliceDebug,
+}
+
+/// Probe switches for bisecting `splice`; all off in use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpliceDebug {
+    /// Run the whole path for a splice that changes nothing (normally returned at once): it must change nothing.
+    pub force: bool,
+    /// Write DSpark's moved context rows back without rotating K.
+    pub no_ds_rotate: bool,
+    /// Leave the moved tail's sliding-window rows out (the ring keeps what the base and the feed left).
+    pub no_ring_writeback: bool,
+    /// Keep the `f_rnn` the feed left instead of the one from before the splice.
+    pub no_frnn_restore: bool,
+    /// Keep the conv state the feed left instead of the end state from before the splice.
+    pub no_cs_restore: bool,
 }
 
 /// What `splice` did. `refed + inserted + seam` tokens were prefilled; `moved` kept their K/V, moved.
@@ -498,6 +514,7 @@ impl Inkling {
             zrk: ZeroRopeKvCache::new(ZRK_CACHE_BYTES),
             splices: Vec::new(),
             seam_cap: EXT,
+            splice_debug: SpliceDebug::default(),
         };
         let info = ink.apply_policy(&cfg.policy)?;
         Ok((ink, info))
@@ -1182,6 +1199,11 @@ impl Inkling {
         self.seam_cap = n;
     }
 
+    /// Probe switches (`SpliceDebug`); default all off.
+    pub fn set_splice_debug(&mut self, d: SpliceDebug) {
+        self.splice_debug = d;
+    }
+
     /// Replace the `remove` fed tokens at `at` with `insert`, keeping the K/V of what follows instead of recomputing
     /// it. Needs `at + remove <= fed()`.
     ///
@@ -1206,7 +1228,8 @@ impl Inkling {
     ) -> Result<Spliced, String> {
         let t0 = Instant::now();
         let plan = SplicePlan::new(self.fed(), at, remove, insert.len(), self.seam_cap)?;
-        if remove == 0 && insert.is_empty() {
+        let dbg = self.splice_debug;
+        if remove == 0 && insert.is_empty() && !dbg.force {
             return Ok(Spliced { moved: 0, inserted: 0, seam: 0, refed: 0, ms: 0.0, fed: None });
         }
         if self.eng.tier_on() {
@@ -1294,16 +1317,19 @@ impl Inkling {
         let fed = if feed.is_empty() { None } else { Some(self.run_prefill(b_fed, &feed, t0)) };
 
         // 5. The moved tail's ring rows and draft context at their new positions; the end states back.
-        write_ring(&self.eng, &swa_slots, ring.start, ring.len(), &ring_rows);
-        if !reaches_end {
+        if !dbg.no_ring_writeback {
+            write_ring(&self.eng, &swa_slots, ring.start, ring.len(), &ring_rows);
+        }
+        if !reaches_end && !dbg.no_cs_restore {
             self.eng.restore_cs(&cs_end);
         }
         if let Some((rows, frnn)) = ds_saved {
             let ds = self.ds.as_mut().expect("saved above");
+            let rot = if dbg.no_ds_rotate { 0 } else { shift };
             for (l, (r, rows)) in rows.iter().enumerate() {
-                ds.write_ctx_rows_shifted(l, r.start, r.len(), rows, shift);
+                ds.write_ctx_rows_shifted(l, r.start, r.len(), rows, rot);
             }
-            if !reaches_end {
+            if !reaches_end && !dbg.no_frnn_restore {
                 ds.set_frnn(&frnn);
             }
             ds.ingested_pos = plan.fed_new;
