@@ -385,6 +385,7 @@ struct ScoreArgs {
 ///    per query of the head's 3 query heads, an online logsumexp over the page: `lse[(h * nq_tok + tok) * pages + p]`.
 /// 2. `k_bank_lz`: one threadgroup per query: the logsumexp over every page and the query's sink.
 /// 3. `k_bank_score`: one thread per page: the sum over queries of `exp(lse - lz)`.
+///
 /// No infinities anywhere (the library is built with fast math).
 const SCORE_SRC: &str = r#"
 #include <metal_stdlib>
