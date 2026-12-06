@@ -3463,7 +3463,8 @@ pub fn split_kv_mount_segments(text: &str) -> Vec<(&str, bool)> {
 }
 
 /// Prefill or Zero-RoPE `.ikv`-paste a sequence of `(text, cacheable)` segments starting at `start_pos`.
-/// Returns `(next_tok, total_toks, pasted_toks, cached_new_toks, all_toks)`.
+/// Returns `(next_tok, total_toks, pasted_toks, cached_new_toks, all_toks)`; `cached_new_toks` counts cache misses:
+/// tokens computed here and then stored (logged as `computed=`), never tokens served from the cache (`pasted=`).
 #[allow(clippy::too_many_arguments)]
 pub fn prefill_or_paste_segmented(
     eng: &Engine,

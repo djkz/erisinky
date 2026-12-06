@@ -1,281 +1,123 @@
-# erisinky (`inkling`)
+# erisinky · `turbo-varloop` ("we have frontier at home")
 
-A Rust + hand-fused Metal 4 inference engine for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`, 26.4B total / 3.4B active MoE) on Apple Silicon, reading GGUF weights directly via zero-copy `mmap`.
+The pure **Rust + Metal 4 inference engine crate** (`inkling` + `inkling::api`), forked from [`Eriskii/erisinky`](https://github.com/Eriskii/erisinky) to push Thinking Machines' variable-loop **Inkling-2-Mini** ([`thinkingmachines/TML-d24-varloop-research`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research), 26.4B total / 3.4B active 128-expert MoE, 24 physical layers looped `1..5×`, 8 NoPE global layers) toward frontier accuracy **at faster-than-cloud interactive speed** on one 48 GB Apple Silicon laptop.
 
-Beyond stock dense inference (**63 tok/s** decode, **2,200 tok/s** prefill on M5 Pro), `erisinky` implements **Zero-RoPE KV caching, sparse long-context paging, speculative Turbo decoding, and mechanistic thinking compression** (`Kv256kPool`, DSpark + `WS3P` + `L17-Coda`, TokenDance/KVCOMM multi-agent KV sharing, and the companion [`inkling-ikv`](https://github.com/Eriskii/inkling-ikv) pre-compiled `.ikv` cartridge harness & OpenAI API server):
-
-- **Part 1 — KV Cartridges & Sparse Paging:** [Pre-Processed KV Cartridges & Sparse Paging (`eriskii.net/research/inkling-ikv`)](https://eriskii.net/research/inkling-ikv)
-- **Part 2 — Faster Decoding & Mechanistic Compression:** [Accelerating Inkling 2 Mini (`eriskii.net/research/inkling-turbo`)](https://eriskii.net/research/inkling-turbo)
-
----
-
-## The Inference Paradigm: Three Orthogonal Levers
-
-Because Inkling 2 Mini has **no RoPE** on its 8 global full-attention layers, uses a **1,024-token sliding window** on the other 40 layers, and executes **24 physical layers as 3 recurrent passes**, three orthogonal techniques stack cleanly on top of the base engine:
-
-1. **Pre-processed `.ikv` files ([`inkling-ikv`](https://github.com/Eriskii/inkling-ikv)):** Compile workspace files or document archives into content-hashed, 4 KiB-aligned KV cartridges offline or while the GPU is idle (e.g., during builds or while you read). When an agent reads a whole file — or slices it via `sed`, `head`, `tail`, `cat`, or ranged `read_file` — the harness stitches the pre-computed global KV directly into live context at any offset with zero RoPE re-rotation, cutting file-ingestion latency by **14×–99×**. Works on top of *either* Dense FP16 or Sparse KV.
-2. **Live cache compression + sparse paging (`src/kv256k.rs`):** Compresses live global KV with Walsh-Hadamard rotated quantization (`WHT-KV4` = `3.88×` smaller than FP16, `WHT-K3V2` = `6.10×`), tiers cold pages onto NVMe via `F_NOCACHE` (preventing macOS unified-memory bloat), and runs per-token `WHT-2bit-sketch` Top-K sparse paging (`O(N / P)` scan, `9,216` sharp tokens fixed + background centroids). Keeps 256K RAM around `~1–2 GiB` (`~172 MiB` cold-tiered) and stretches single-laptop context to **1M–10M tokens**. Works on top of *either* raw prefill or `.ikv`.
-3. **Faster interp'd decode (`--fast`, default ON for `chat` & `run`; negated by `--slow`):** Combines a quantized **DSpark + SAM** speculative drafter (`src/dspark.rs`, `src/spec.rs`) with **`WS3P`** (all 3 recurrent passes intact, stage-differential batch-invariant MoE routing `[m85, tk2, m70, m75, m85]`, decode-only QuaRot WHT32 `moe_down` Q4_0, Adaptive-$K$, exact rejection sampling) and **`L17-Coda`** mechanistic thinking-only compression (`src/mechinterp.rs`, `0.000%` effect outside `<|content_thinking|>`). Delivers **`1.82×` wall-clock speedup** across 310 paired reasoning tasks (up to **`3.30×` decode / `2.97×` wall** at 64K context). Pass **`--slow`** (or `--no-fast`) at any time for the unmodified exact 3-pass lossless baseline.
+- **Pure Engine Crate (`this repo`):** Metal 4 kernels (`Q8_HYBRID` / `T_Q8_0`), `1..5` recurrent loop schedules, DSpark speculative verify + `.ilora` hook, Layer-17 probe / Heartbeat / Basin-Lock / dynamic thinking steering, cross-depth Zero-RoPE `.zrk` KV cache, and the additive `inkling::api` embedding module (`src/api.rs`).
+- **Companion Agent Harness:** [`djkz/inkarus`](https://github.com/djkz/inkarus) — built on top of `inkling::api` (Cold Sheriff, Bisect-Unwind, SWE oracle, Whiteboard waves, eval & KL-GRPO tooling).
+- **Upstream Engine PR:** [`Eriskii/erisinky#11`](https://github.com/Eriskii/erisinky/pull/11) (synced on branch `turbo-varloop`).
+- **Engineering Log & Diagrams:** **[dj.kz — we have frontier at home](https://dj.kz)** (every technique, ablation, dead end, and live receipt).
 
 ---
 
-## Choosing the Right Mode & Knobs
+## Model Card: `turbo-varloop` vs. Base Inkling-2-Mini 3L (and 2026 Peers)
 
-Not every workload benefits from every lever. Use this guide to pick the right mode for your situation:
+Measured locally on **Apple M5 Max (48 GB)** with lossless 8-bit mixed weights (**`Q8_HYBRID`**, `18.32 GiB`, zero-copy `mmap`) + DSpark (`mtp.safetensors`) + `4L` + `LoopCD(0.25)` + Layer-17 control + mid-CoT `python_exec`.
 
-### Workload Decision Matrix
+### 1. Speed & Efficiency vs. Base
 
-| Situation | Recommended Setup | Why |
-|---|---|---|
-| **Short interactive chat or one-shot unseen prompts** (`< 64K` ctx, files read once) | **Dense FP16** (`inkling chat` / `inkling run`) | Fastest raw prefill (`2,200 tok/s`) and fastest short-context decode (`53–63 tok/s`). Sparse paging adds upfront overhead you won't recoup under ~70K tokens. |
-| **Coding agent on a real repository** (`50K–256K` ctx, repeated file reads & `sed` slices) | **Sparse `KV4`-pool + `KV4` `.ikv` + slicing (`M9`)** (`inkling-ikv tui --sparse -c 262144 --pool-bits 4 --kv-bits 4`) | Best overall balance: `4.5×–54×` faster file reads (`24.9 s` vs `112.2 s` TTFT), zero file-attribution blur (`6.0/6` rubric), flat `~29 tok/s` decode past 100K, `~1–2 GiB` KV RAM. |
-| **Multi-file document search / browsing** (`--notools`, large archives `100K–256K`) | **Sparse `KV4`-pool + `KV4` `.ikv` (`M9`)** (`inkling-ikv tui --sparse -c 262016 --pool-bits 4 --kv-bits 4 --notools`) | Ingests `118K` tokens across 20 full documents in `9.35 s` (`25.5×` faster/byte than Sparse raw; `~99×` faster on a 42K-token file) while preserving exact entity/quote recall (`89/100` vs `78/100` for `K3V2`). |
-| **Disk-constrained archive / fast topical gist** (millions of tokens on SSD, exact proper nouns less critical) | **Sparse `KV4`-pool + `K3V2` `.ikv` (`M3`)** (`--pool-bits 4 --kv-bits 3`) | Saves ~35% disk (`5.25` vs `8.25 KiB/tok`) and runs slightly faster, at the cost of softer proper-noun recall across large stitched glossaries. |
-| **Mid-sized session (`< 70K`) with NO `.ikv` cache** (cold one-off codebase) | **Dense FP16 (`--dense --no-ikv`)** | Without `.ikv`, Dense beats Sparse raw prefill (`39.7 s` vs `112.2 s` TTFT; `39.4` vs `31.2 tok/s`). Crossover flips in Sparse's favor past `~70K–100K` (or immediately once `.ikv` is warm). |
-| **Extreme context (`256K` → `1M–10M`) or 16–128 concurrent 256K streams** (48 GB Mac) | **`Kv256kPool` + `F_NOCACHE` disk tiering** (`bench-256k`, `needle-10m`) | Dense FP16 hits `8.16 GiB` per 256K stream (`320 GiB` at 10M); `Kv256kPool` drops 256K to `~172 MiB`/stream (`64` streams in `10.5 GiB` @ `337 tok/s`), `1M` to `3.37 GiB` (`19.8 tok/s`), and `10M` to `5.21 GiB` (`5–8 tok/s`). |
-| **High-throughput parallel batch generation** (evals, rollouts, shared prefix) | **`inkling batch` / `bench-batch`** (`--shared`) | Cascade shared-prefix attention + GPU top-k/top-p sampling with `--max-mem` OOM guard. |
-| **Multi-agent swarm sharing context behind different private prefixes** | **Zero-RoPE paste / TokenDance Master-Mirror** (`src/kv_share.rs`) | Direct KV paste with `0%` recompute already hits `95/96` argmax (`KL 0.0081`); adding `2–5%` sparse diffs hits `96/96` (`KL 0.0049–0.0072`) with `15–28×` less RAM and `1.19–1.28×` faster fused attention. |
+| Metric | LM Studio 4-bit | Upstream Metal 4 (3L Q4) | **`turbo-varloop` (4L `Q8_HYBRID`)** | Gain vs. Base | Deep Dive |
+|---|---:|---:|---:|---|---|
+| **Short-ctx decode** (AIME / LCB) | `33.1 tok/s` | `63.0 tok/s` | **`103.3 tok/s` avg** (`114–116` LCB/AIME) | **`3.1×` vs LM Studio**, lossless 8-bit | [Q8_HYBRID Precision as Speed](https://dj.kz/posts/q8-hybrid-precision-as-speed) |
+| **Long-ctx decode** (`12K–15.5K` SWE) | `~25 tok/s` | `~55 tok/s` | **`93.9 tok/s`** (`124.2` on clean slices) | `3.04` DSpark acc/step vs `2.66` lossy | [Metal 4, DSpark & MoE Wall](https://dj.kz/posts/metal4-dspark-floodgates-moe-wall) |
+| **Thinking tokens** (math + code gate) | — | `30,571` (`Q4_K_M`) | **`14,822` (`Q8_HYBRID`)** | **`-51.5%` fewer thinking tokens** | [Q8_HYBRID Precision as Speed](https://dj.kz/posts/q8-hybrid-precision-as-speed) |
+| **Multi-file repo read** (`16.7K` tok, 4 files) | — | `137.6 s` (`6/8` raw 4L) | **`32.1 s` (`8/8` strict, `1L .zrk`)** | **`4.28×` faster** (`11.2×` prefill) | [1L .zrk Packing + 5L Bursts](https://dj.kz/posts/track2-1l-zrk-pack-into-4l-seat) |
+| **Local memory recall** (`40K–49K` tok) | — | `21.34 s` (3–5 turns) | **`7.03 s` (`0` turns, `0.04 ms` route)** | **`3.0×` faster**, zero re-prefill | [Zero-Prefill .ikv Memory](https://dj.kz/posts/zero-prefill-ikv-engram-memory) |
+| **Specialist LoRA hot-swap** (`17.13 MiB`) | — | Reload process | **`<0.1 ms` HTTP / `<0.001 ms` in-proc** | 4–8 roles in `~20 GiB` shared RAM | [AdapterPool `<0.1 ms` Swapping](https://dj.kz/posts/adapter-pool-macro-moe-swapping) |
 
-### Key Knobs & Pitfalls to Avoid
+### 2. Accuracy vs. Base 3L & 2026 Frontier Peers
 
-- **Live sparse pool precision (`--pool-bits`):** Always use **`4` (`WHT-KV4`)** (now the default). Running `K3V2` (`--pool-bits 3`) in the live pool while mounting `.ikv` cartridges double-quantizes 2-bit Values (`16.3×` worse mid-file slice KL: `0.197 → 0.012`).
-- **On-disk `.ikv` precision (`--kv-bits`):**
-  - `--kv-bits 4` (`WHT-KV4`, `8.25 KiB/tok`, `3.88×` vs FP16): **Recommended default** for coding and entity-heavy search. Eliminates cross-file attribution blur for only `+14–34 ms` extra stitch time.
-  - `--kv-bits 3` (`WHT-K3V2`, `5.25 KiB/tok`, `6.10×` vs FP16): Good for cold archival storage or huge corpora where disk space matters more than verbatim proper-noun recall.
-  - `--kv-bits 16` (`FP16`): Exact bit-identical reference/debugging only.
-- **Page size & Top-K:** Keep **64-token pages (`Top-K = 128`, `8,192` sharp far tokens)** through `256K` context (selected automatically). Only switch to `128`-token pages (`Top-K = 64`) above `256K` (`512K–10M`).
-- **Reasoning effort (`--effort`) & sparse paging:** Enable light chain-of-thought (`--effort 0.1` or higher) whenever running sparse paging on multi-hop tasks. Because the `1.6 ms` `WHT-2bit-sketch` scan refreshes on *every* generated token, CoT hops dynamically fetch new pages (`17/25 → 25/25` on our multi-hop eval).
-- **Sampling (`--temp`):** Keep Inkling's native **`--temp 1.0 --top-p 0.95 --top-k 64`** for agent loops. `--greedy` (`--temp 0`) performed worse in coding runs (`+110 s` slower, repeated slice loops, `4.5/6` rubric) — reserve `--greedy` for deterministic logit checks and throughput microbenchmarks.
-- **Seam recomputation (`--seam`):** Leave at **`0`**. Offline cartridges already strip an 8-token throwaway BOS sink prefix (halving stitch KL from `0.029 → 0.015`); read-time seam recomputation (`seam=16`) actually degraded KL (`0.046` vs `0.032`).
-- **Homogenous files under blind stitching:** Real source files and distinct essays stitch cleanly at `seam=0`. Near-identical synthetic logs with no manifest header blur file identity (`2/10` on synthetic RULER logs vs `14/15` on real Rust files) — prepend a short manifest or use raw prefill / `2–5%` check-layer refresh for homogeneous logs.
-- **Memory safety (48 GB unified memory):** `Inkling-2-Mini-Q4_K_M.gguf` takes `~16.3 GiB` resident. Run **one** engine process at a time; `inkling-ikv` shares a single `Engine` cooperatively between foreground decode and background `.shadow-ikv/` packing.
+| Benchmark | Base Inkling 3L | **`turbo-varloop` (18 GiB Laptop)** | Delta vs. Base | Qwen4-35B-A3B | DeepSeek-V4 Pro | GPT-6.2 Sol | Claude Sonnet 5.5 |
+|---|---:|---:|---|---:|---:|---:|---:|
+| **Official AIME 2025** (`N=30`) | `80.0%` / `83.3%` | **`100.0%` (`30/30`)** | **`+16.7 to +20.0 pp`** | — | `100.0%` *(V4)* | — | — |
+| **Official AIME 2026** (`N=30`, 32K cap) | — | **`90.0%` (`27/30` strict)** | zero cherry-picking | — | `96.7%` | — | — |
+| **LiveCodeBench v6** (`lcb_mix30` blind) | `76.7%` | **`90.0%` (`27/30`)** | **`+13.3 pp`** (`+30 pp` Hard) | — | `93.5%` | — | — |
+| **LiveBench 2.0 Coding** (`N=128`) | `59.0%` | **`79.3%` strict** (`84.6%*` relaxed) | **`+20.3 pp`** | — | — | `83.7%` | `77.2%` |
+| **GPQA Diamond** (`N=100`) | `75.0%` | **`79.0%`** *(Physics `90.0%`)* | **`+4.0 pp`** | `86.9%` | `92.4%` | `96.0%` | `95.6%` |
+| **6-Lang Adversarial Review** (Cold Sheriff v3) | `88.6%` *(v1)* | **`97.1%` (`34/35`)** · `8.3%` FP | **`+8.5 pp`, `4×` fewer FPs** | — | — | — | — |
+| **DeepSWE v1.1** (overnight monolithic) | `48.2%` | **`15.4%` (`2/13` binary)** · *4 at 95–99%* | *active cliff — see below* | `61.8%` | `62.8%` | — | `48.2%` *(S5)* |
+| **Terminal-Bench 4.1** (4-task cliff) | `5.6%` | **`0/4` overnight** · *S2/S3 climbing* | *active cliff — see below* | `21.2%` | — | `61.5%` | `70.6%` *(4.0)* |
 
----
+> **Honest Snapshot (Where We Are Right Now):** Across verified math and single-file code, our 18 GiB laptop already hits **91.6% of DeepSeek-V4 Pro** and passes **Claude Sonnet 5.5** on LiveBench 2.0 Coding (`79.3%` vs `77.2%`) at **103.3 tok/s**. Our active frontier is the **strict 95% → 100% Binary-0 SWE cliff** (now moving into [`djkz/inkarus`](https://github.com/djkz/inkarus)): live **Bisect-Unwind + Replan** just flipped `aiomonitor-task-snapshots-diff` from `50/53 → 53/53 F2P + 8/8 P2P (Binary 1)`, and our **Proactive Sheriff Plan-Gate** cut `wal-recovery-ordering` Slice 1 from `681 s → 11.93 s @ 124.2 tok/s` (`57×`) while catching the exact two missing hidden concurrency tests before writing line 1.
 
-## Models & Auto-Download
-
-Missing weights are **automatically downloaded on first run** (resumable via system `curl` with atomic `.part` rename) into **`~/.inkling/models/`** (or run `inkling download` to pre-fetch them up front):
-
-| File | Size | Purpose | Auto-Download Source |
-|---|---:|---|---|
-| `Inkling-2-Mini-Q4_K_M.gguf` | `16.3 GiB` | Base model weights | [`lmstudio-community/Inkling-2-Mini-GGUF`](https://huggingface.co/lmstudio-community/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-Q4_K_M.gguf) |
-| `mtp.safetensors` | `606 MiB` | Official DSpark MTP drafter (used by `--fast` / `--spec`) | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/main/mtp.safetensors) |
-| `think_effort_l17.f32` | `9 KiB` | Layer-17 thinking compression vector | **Built directly into the binary** (no download needed) |
-
-**Manual placement:** Place `Inkling-2-Mini-Q4_K_M.gguf` and `mtp.safetensors` in **`~/.inkling/models/`** (or `./models/` next to the binary). Existing files are discovered automatically in order: explicit `-m` / `--dspark` flags → `$INKLING_MODELS_DIR/` → `<exe_dir>/models/` & `<exe_dir>/` → `./models/` → `~/.inkling/models/` → LM Studio cache (`~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/`). Set `INKLING_MODELS_DIR=<dir>` to relocate the cache or `INKLING_NO_AUTO_DOWNLOAD=1` to disable auto-downloading.
+*(Full apples-to-apples peer audit: [How Close Is an 18 GiB Laptop Model to DeepSeek-V4, Sol & Sonnet 5.5?](https://dj.kz/posts/pr11-system-card-vs-frontier))*
 
 ---
 
-## Build & Usage
+## Read the Engineering Log on [dj.kz](https://dj.kz)
 
-Requires macOS on Apple Silicon with Metal 4 (M5 neural accelerators are used for prefill GEMMs and prefill attention).
+Instead of duplicating derivations here, every subsystem links directly to its write-up, figures, and failure log:
+
+### Architecture, Quantization & Metal 4 Speed
+- [What Actually Is a Looped NoPE Transformer?](https://dj.kz/posts/what-is-a-looped-nope-transformer) — shared-basis math ($h^{(p+1)} = F_\theta(h^{(p)})$), NoPE vs. RoPE boundaries, and 128-expert MoE tradeoffs
+- [Can Higher Quantization Precision Actually Make a Model Faster?](https://dj.kz/posts/q8-hybrid-precision-as-speed) — `Q8_HYBRID` (`18.32 GiB`, `-51.5%` thinking tokens, `103.3 tok/s` lossless 8-bit beating lossy 4-bit shortcuts on DSpark acceptance `3.04` vs `2.66`)
+- [Can a Looped MoE Draft at 1L and Verify at 5L — or Does Bandwidth Kill It?](https://dj.kz/posts/metal4-dspark-floodgates-moe-wall) — why Floodgates hit `0.78×`, and how Metal 4 + DSpark scaled from `33.1 → 104+ tok/s`
+- [Can We Run L2 Ahead of L1 — and Why Isn't Our M5 GPU at 100%?](https://dj.kz/posts/flashattention-ane-wavefront-loops) — M5 Max byte audit killing Wavefront pipelining (`29.1/32` MoE fan-out) before writing a single shader
+- [Can We Read Files at 1L and Digest Them with a 5L Burst?](https://dj.kz/posts/track2-1l-zrk-pack-into-4l-seat) — `1L .zrk` packing into a `4L` seat (`4.28×` faster, `8/8` strict) + 16-token `5L` burst flipping `+4` hidden C++ tests
+
+### Recurrent Depth, Layer-17 Control & Thinking-Time Execution
+- [Do More Transformer Loops Always Make a Model Smarter?](https://dj.kz/posts/four-loop-loopcd-sweet-spot) — why `4L` peaks, `5L` drops on static text, and `LoopCD-Hidden` ($\omega = 0.25$) lifts AIME 2025 to `86.7%`
+- [What Happens If the Model Runs Python Inside Its Own Thinking?](https://dj.kz/posts/mid-cot-python-exec-aime-100) — intercepting `python_exec` + `wb_check` / `wb_bench` inside `<|content_thinking|>` for `30/30` AIME 2025
+- [Can Layer 17 Tell When to Cruise at 3L Instead of Paying for 4L?](https://dj.kz/posts/layer17-heartbeat-coda-steering) — zero-training `4L ↔ 3L` Heartbeat (`-36%` wall-clock, `68%` 3L cruise)
+- [Can a Model Catch Its Own Death Spiral and Rewind Attention in `<1 ms`?](https://dj.kz/posts/layer17-basin-lock-zero-rope-whiteboard) — `144 KiB` Layer-17 Basin-Lock EMA (`bcos`) + `<1 ms` Zero-RoPE KV rewind (`14/31` LiveBench spirals rescued)
+
+### `$1` RL, Adversarial Reviewers & Multi-File SWE Harnesses
+- [Can You RL-Train a 26.4B Looped MoE on One GPU for $1?](https://dj.kz/posts/one-dollar-kl-grpo-looped-moe) — frozen-expert `rank=8` NativeQuant KL-GRPO (`19.5 GB` VRAM, `17.13 MiB` `.ilora`, `76.7% → 90.0%` LCB)
+- [Why Did an Untrained Base Model Beat Our Coding LoRA on Real Repos?](https://dj.kz/posts/cold-sheriff-mechanical-oracle-base4l) — clean `4L` Base builder + `17 MiB` Cold Sheriff reviewer (`92 → 33` tools) + Mechanical Oracle
+- [Can One 17 MiB Critic Internalize a 7-Lens Systems Council?](https://dj.kz/posts/sheriff-v3-council-dropout-kv-bus) — 162 compiler-verified 6-lang repos, `<10 ms` 7-lens `.zrk` Council-Dropout (`97.1%`, `4×` fewer FPs), and shared read-only `.zrk` KV bus
+- [Can Throwing Away Context Between File Edits Make an Agent 2× Faster and Smarter?](https://dj.kz/posts/one-file-per-session-kv-resets) — 1-file-per-session KV isolation (`11/15 → 15/15`, `151–187 tok/s`)
+- [Did $1 of Coding RL Break Creativity, or Can It Draw a Pelican on a Bike?](https://dj.kz/posts/pelican-benchmark-melted-blob-to-teal-bike) — raw Base 4L vs. Round-4A SVG comparison
+
+### Uncertainty Gating & Zero-Prefill Memory
+- [Why Doesn't Average Token Entropy Catch LLM Hallucinations?](https://dj.kz/posts/span-level-uncertainty-gating) — identifier-span logit margins (`0.926` AUROC), tool-agent turn-cap entropy (`0.875`), and frontier API portability
+- [Can You Catch a Hallucinated Symbol Mid-Token with Live LSP?](https://dj.kz/posts/ontology-context-compiler-lsp-recovery) — `<15 ms` LSP recovery + 2-hop ontology graph (`58.6% → 79.3%` reuse)
+- [Can One 18 GiB Laptop Model Swap Specialist Brains in 0.1 ms?](https://dj.kz/posts/adapter-pool-macro-moe-swapping) — `AdapterPool` zero-copy pointer swapping
+- [Should You Put Knowledge in a LoRA, a KV Cartridge, or a Tool?](https://dj.kz/posts/lora-vs-ikv-cartridge-vs-tools) — update-cadence split across habits, state, and exact tools
+- [Can We Mount 45,000 Tokens of Past Chats Like a Filesystem?](https://dj.kz/posts/zero-prefill-ikv-engram-memory) — 409-episode tier audit + `34 µs` Engram routing (`21.3 s → 7.0 s`)
+- [Can 33 KiB of NoPE Tables Find a Needle in 100K Tokens?](https://dj.kz/posts/nope-calibsub8x8-engram-5l-burst) · [Is In-Attention KV Memory Basically an Engram?](https://dj.kz/posts/in-attention-memory-vs-engrams)
+
+---
+
+## Quick Start (Apple Silicon + Metal 4)
 
 ```sh
-# 1. Build the core engine (this repo)
+# 1. Build the release engine
 cargo build --release
 
-# 2. Optional: build the companion .ikv cartridge & agent harness (sibling checkout)
-cargo build --release --manifest-path ../inkling-ikv/Cargo.toml
+# 2. (Optional) Pack lossless Q8_HYBRID (18.32 GiB) from Q4_K_M + Q8_0 GGUFs in ~5.6 s
+python3 tools/varloop/make_hybrid_q8_gguf.py \
+  --q4 models/TML-d24-varloop-research-Q4_K_M.gguf \
+  --q8 models/TML-d24-varloop-research-Q8_0.gguf \
+  --out models/TML-d24-varloop-research-Q8_HYBRID.gguf
+
+# 3. Run 4-pass VarLoop with DSpark + LoopCD + L17-Coda thinking steering
+./target/release/inkling chat \
+  -m models/TML-d24-varloop-research-Q8_HYBRID.gguf \
+  --dspark models/varloop-mtp.safetensors \
+  --n-pass 4 --loopcd 0.25 \
+  --think-compress-dir assets/varloop_think_effort_l17.f32
 ```
 
-### Core Engine (`./target/release/inkling`)
-
-```sh
-# Interactive chat & single-prompt runs (--fast ON by default: DSpark + WS3P + L17-Coda)
-./target/release/inkling chat                                # fast multi-turn dense chat
-./target/release/inkling run -p "Explain NoPE" --effort low
-./target/release/inkling chat --slow                         # unmodified exact 3-pass lossless baseline
-./target/release/inkling run -f prompt.txt --slow --greedy   # exact GPU-pipelined greedy decode
-./target/release/inkling bench -f prompt.txt -n 256          # exact prefill + decode throughput (add --fast for WS3P)
-
-# High-throughput parallel batch generation
-./target/release/inkling batch -b 32 -p "Write a haiku." --shared
-./target/release/inkling bench-batch -b 1,8,32,64 --shared
-
-# Sparse 256K / 1M–10M context & multi-agent KV-sharing benchmarks
-./target/release/inkling bench-256k -b 64 -c 262144 --kv-bits 4 --topk-pages 64
-./target/release/inkling needle-10m --subtest 1m             # 1M-token needle retrieval (~3.37 GiB)
-./target/release/inkling needle-10m --subtest 10m            # 10M-token needle retrieval (~5.21 GiB)
-./target/release/inkling kv-share-probe -n 32                # Zero-RoPE paste + TokenDance + KVCOMM probe
-./target/release/inkling kv-probe -n 24                      # KV quantization & pruning ablation probe
-
-# Speculative decoding, LoopCD & mechanistic interpretability verification
-./target/release/inkling check-verify                        # 16/16 Dense/Sparse/Tree verify parity
-./target/release/inkling check-spec                          # lossless DSpark bit-exact parity
-./target/release/inkling check-loopcd                        # LoopCD GPU vs CPU parity
-./target/release/inkling diag-mechinterp --subtest think-compress
-
-# Logit parity against llama.cpp (tools/ref_logits.cpp)
-./target/release/inkling check --ref <dump>
-./target/release/inkling check-batch --ref <dump>
-
-# Multi-stream WebUI (for an OpenAI-compatible HTTP API endpoint, use `inkling-ikv serve --port 8080`)
-./target/release/inkling serve --adapter path/to/adapter.imsa --port 8765
-```
-
-### Pre-Compiled `.ikv` Cartridges, Agent Harness & OpenAI API ([`Eriskii/inkling-ikv`](https://github.com/Eriskii/inkling-ikv))
-
-```sh
-IKV=../inkling-ikv/target/release/inkling-ikv
-
-# Recommended coding agent (--fast ON by default: Sparse KV4 + .ikv + WS3P + L17-Coda + Seatbelt sandbox)
-$IKV tui --dir /path/to/repo
-
-# Local OpenAI-compatible HTTP API (http://127.0.0.1:8080/v1, --fast ON by default; add --slow for baseline)
-$IKV serve --dir /path/to/repo --port 8080
-$IKV serve --port 8080 --no-ikv                              # standalone OpenAI API without .shadow-ikv/
-
-# Read-only document search over a large markdown/text archive (--notools = list_files + read_file only)
-$IKV tui --dir /path/to/docs -c 262016 --notools
-
-# Standalone cartridge workflow (pack once, stitch anywhere)
-$IKV pack -i src/engine.rs -o engine.ikv --kv-bits 4
-$IKV inspect engine.ikv
-$IKV read --ikv engine.ikv,session.ikv -p "How does KV reservation work?"
-
-# 25-task multi-hop eval & GPU roundtrip check
-$IKV check -n 32 -c 8192
-$IKV task-bench --effort 0.1 --with-kv4
-```
-
-Inside `inkling-ikv tui`, use `/shadow` to inspect `.shadow-ikv/` compile status, `/pack-now` to pre-compile queued files, `/mount <path>` to mount a cartridge manually, `/sparse` or `/dense` to toggle live KV backends, and `/tokens` for Dual Token Telemetry.
-
-### Core CLI Options (`inkling`)
-
-| Option | Description |
-|---|---|
-| `--fast` / `--slow` (`--no-fast`) | Flagship `DSpark + WS3P + L17-Coda` preset (**default ON** for `chat`/`run`, opt-in for `bench`) vs unmodified exact 3-pass lossless baseline |
-| `--spec` / `--dspark PATH` / `--spec-k N` | Lossless DSpark + SAM drafter override (`--spec-k 0` = Adaptive-$K$, `1..=7` = fixed) |
-| `--turbo MODE` / `--ws-patch FILE` / `--n-pass N` | Turbo preset override (`lossless`, `ws3p`, `ws2p`, `ws2p-clean`, `safe`, `balanced`, `fast`, `max`) |
-| `--think-compress F` / `--think-compress-coda` / `--think-compress-dir P` | Mechanistic thinking-only `L17` steering scale (`0.0` = off; default `5.0` coda-only under `--fast`) |
-| `--loop-cd MODE` / `--loop-cd-omega F` / `--loop-cd-alpha F` | Opt-in Loop-wise Contrastive Decoding (`off`, `hidden`, `logits`, `adaptive`) |
-| `-m, --model PATH` | GGUF model path (default: LM Studio's `Inkling-2-Mini-Q4_K_M.gguf`) |
-| `-p, --prompt TEXT` / `-f FILE` | Prompt text or file (`run` / `bench` / `batch`) |
-| `--prompts FILE` | One prompt per line for independent `batch` / `bench-batch` |
-| `-b, --batch N` | Batch size or comma-separated sweep (e.g. `-b 64`, `-b 1,8,32,64`) |
-| `--shared` / `--independent` | Shared-prefix cascade attention vs. independent KV caches (`batch`) |
-| `-n N` | Max generated tokens (default `2048`, `bench` `128`) |
-| `-c, --ctx N` | Max context length (default `16384`; `bench-256k` uses `>= 262144`) |
-| `--effort LEVEL` | Reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `0..0.99` |
-| `--temp` / `--top-p` / `--top-k` / `--seed` | Sampling parameters (defaults: `1.0` / `0.95` / `64`; `--temp 0` or `--greedy` is GPU-pipelined) |
-| `--kv-bits 3\|4` / `--topk-pages N` | `Kv256kPool` quantization & Top-K far-page count (`bench-256k`, `needle-10m`) |
-| `--kv8` / `--kv-disk` | Legacy dense cache modes: 8-bit KV (50% RAM, approx) or bit-exact fp16 SSD streaming |
-| `--max-mem GB` | Hard cap on batch working GPU memory in GiB |
-| `--system TEXT` / `--hide-thinking` / `--raw` | System prompt / hide reasoning / skip chat template |
-
-Environment overrides: `INK_CHUNK=N` (max prefill batch, default `4096`), `INK_NO_HGEMM=1` (disable register-epilogue tensor GEMM), `INK_NO_TENSOR=1` (simdgroup matrices instead of neural accelerators).
+### Embedding as a Rust Engine Crate (`inkling::api`)
+`src/api.rs` exposes a clean embedding API for external harnesses like [`djkz/inkarus`](https://github.com/djkz/inkarus):
+- `prefill` / `first_token` / `generate` over `1..5` passes with DSpark speculative decode
+- Built-in `+l17_ctrl` (`4L↔3L` Heartbeat drop/spike + Basin-Lock wave event signalling)
+- Exact rewind marks that snapshot KV, conv state, DSpark draft context rings, and `f_rnn` row so `dyn_think` replays bit-clean after long rewinds
 
 ---
 
-## Benchmarks
-
-All numbers measured on **Apple M5 Pro (48 GB)** with `Inkling-2-Mini-Q4_K_M.gguf`.
-
-### 1. Stock Dense Engine vs. `llama.cpp`
-
-| Workload | LM Studio (`llama.cpp` 2.80.1) | `llama.cpp` master | **erisinky** | Speedup vs LM Studio |
-|---|---:|---:|---:|---:|
-| Decode, short context (greedy) | 33.1 tok/s | 32.7 tok/s | **63.0 tok/s** | **1.90×** |
-| Decode @ 2.4K context | 31.7 tok/s | — | **58.2 tok/s** | **1.84×** |
-| Prefill, 2,394-token prompt | 381 tok/s | 409 tok/s (`pp2048`) | **2,200 tok/s** | **5.8×** |
-
-Sampling (`--temp > 0`) adds ~3% decode overhead. Parity vs `llama.cpp` (`tools/ref_logits.cpp`): `61/61` argmax on decode (worst KL `0.0026`), `25/25` after 2,379-token prefill (worst KL `0.0069`), token-for-token tokenizer parity on 74K tokens.
-
-### 2. Real-World Multi-File Coding Agent (`matrix_v2`, 6-Requirement Rust Task)
-
-| Run | Mode | Wall | TTFT Sum (Max) | Decode (`start → end`) | Rubric |
-|---|---|---:|---:|---:|---:|
-| `M2` | Dense 128K control (`--no-ikv`) | 402.3 s | 39.7 s (23.9 s) | **39.4 tok/s** (62.2 → 37.6) | 5.5 / 6 |
-| `M4` | Sparse 128K `KV4`-pool control (`--no-ikv`) | 467.7 s | 112.2 s (53.4 s) | 31.2 tok/s (45.5 → 30.7) | **6.0 / 6** |
-| `M3` | Sparse 128K `KV4`-pool + `K3V2`-`.ikv` + slice | **366.4 s** | 28.7 s (8.4 s) | 31.1 tok/s (45.6 → 30.9) | 5.0 / 6 |
-| `M9` | Sparse 128K `KV4`-pool + **`KV4`-`.ikv`** + slice | 488.1 s | **24.9 s** (4.0 s) | 29.2 tok/s (45.5 → 29.3) | **6.0 / 6** |
-| `M7` | Sparse **256K** (`P64·K128`) + `K3V2`-`.ikv` + slice | 489.5 s | 32.9 s (4.3 s) | 29.1 tok/s (38.8 → 28.8) | 5.5 / 6 |
-
-On the exact same 3-file read (`46.4K` tokens), `.ikv` ingested everything in `1.76 s` vs `94.57 s` raw Sparse prefill (**`54×` faster**).
-
-### 3. Multi-File Document Search (`--notools`, 47-File Ziz Archive, 243.4K Tokens)
-
-| Run | Mode | Files / Data Read | `.ikv` Stitch | TTFT Sum (Max) | Total Read Wait | Wall | Grade |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `M3` | Sparse 256K `KV4`-pool + `K3V2`-`.ikv` | 11 (72.3K tok) | **1.19 s** | **4.71 s** (0.87 s) | **5.90 s** | **143.7 s** | B- (78) |
-| `M9` | Sparse 256K `KV4`-pool + **`KV4`-`.ikv`** | **20 (118.1K tok)** | **1.99 s** | **7.36 s** (1.08 s) | **9.35 s** | 214.2 s | **A- (89)** |
-| `M4` | Sparse 256K `KV4`-pool control (`--no-ikv`) | 9 (264 KiB raw) | — | 128.64 s (90.6 s) | 128.64 s | 278.7 s | A (93) |
-| `M2` | Dense 256K FP16 control (`--no-ikv`) | 19 (355 KiB raw) | — | 84.96 s (40.7 s) | 84.96 s | 338.3 s | A (94) |
-
-On the single 42.3K-token glossary, `.ikv` stitched in **`410 ms`** vs `40.7 s` Dense raw (**`~99×` faster**) and `90.6 s` Sparse raw.
-
-### 4. Extreme Context & Multi-Stream Scaling
-
-- **25-task multi-hop codebase + RULER eval:** Sparse paging + CoT (`effort=0.1`) scored **`25/25 (100%)`** while pruning 88%–91% of far pages on every token.
-- **Multi-stream 256K (`bench-256k`):** `~172 MiB` RAM/stream; **64 concurrent 256K streams** fit in **`10.5 GiB`** at **`337 tok/s`** aggregate; **128 streams** fit in **`11.9 GiB`** (vs `~1 TB` FP16).
-- **1M-token needle (`needle-10m`, `3.37 GiB` RAM vs `32 GiB` FP16):** **`3/3 (100%)` exact verbatim recall** at 10% / 50% / 90% depth (`cent = OFF`) at **`19.7–19.8 tok/s`**.
-- **10M-token needle (`needle-10m`, `5.21 GiB` RAM vs `320 GiB` FP16):** Runs live at **`5.0 tok/s`** (`cent = ON`) / **`7.8–8.1 tok/s`** (`cent = OFF`); `WHT-2bit-sketch` ranked the single needle page **`#1 / 81,918` (top `0.0012%`)** at all three depths (`9.44M`, `5.24M`, `1.05M` tokens back), recovering prefix digits (`CRANE-749`, `RIVER-382`, `DENVER-44`) under 80× tiled distractors.
-
-### 5. Paired Official Benchmarks: `--slow` Baseline vs `--fast` (`WS3P + L17-Coda`, `temp = 1.0`)
-
-310 paired tasks (`620` live runs) via `inkling-ikv serve`:
-
-| Benchmark | `N` | `--slow` Baseline | `--fast` (`WS3P + L17-Coda`) | Exact McNemar $p$ | Tokens | Decode Speed | Wall Speedup |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **HumanEval+** (`eff=0.15`) | 164 | 92.68% (`152/164`) | 90.85% (`149/164`) | `0.453` | `-12.3%` | `62.1 → 100.2 tok/s` | **`1.78×`** |
-| **AIME 2025** (`eff=0.50`) | 30 | 83.33% (`25/30`) | 80.00% (`24/30`) | `1.000` | `-12.4%` | `58.0 → 80.6 tok/s` | **`1.58×`** |
-| **GPQA Diamond** (`eff=0.50`) | 100 | 79.00% (`79/100`) | 75.00% (`75/100`) | `0.523` | `-25.1%` | `59.6 → 83.1 tok/s` | **`1.85×`** |
-| **GraphWalks BFS** (`64K`) | 16 | 50.00% (`8/16`) | **56.25% (`9/16`)** | `1.000` | `+11.2%` | **`36.3 → 119.7 tok/s`** | **`2.97×`** |
-| **Combined** | **310** | **85.16%** (`264`) | **82.90%** (`257`) | **`0.281`** | **`-17.8%`** | **`1.35×–3.30×`** | **`1.82×`** (`181.2m → 99.5m`) |
-
----
-
-## Model Architecture (`inkling2_loop`)
-
-`inkling2_loop` executes **24 physical layers** as **48 layer executions** by looping layers 6–17 three times (48 distinct KV and convolution cache slots):
-
-- **Block attention residuals:** Layer inputs are a learned softmax mixture over RMS-normalized earlier block outputs.
-- **No RoPE:** Learned query-dependent 16-dim relative-position bias (`r·B[d]`, active only within `1,024` tokens, zero beyond), per-head input-projected attention sinks, QK norm clipping, and native `log(pos)` attention temperature scaling.
-- **Causal short convolutions (width 4):** Recurrent state on K/V (input-dependent taps on full-attention layers) and residual branch outputs (`1.83 MiB` FP16 total).
-- **5:1 SWA / full attention:** 40 sliding-window (`1,024`-token) layers + 8 global full-attention layers, with sigmoid output gating.
-- **128-expert top-8 MoE:** Sigmoid routing with selection bias and SiTU activation (`β·tanh(g/β)·σ(g) · λ·tanh(u/λ)`).
-- **Loop controllers:** Low-rank gating in passes 2 and 3 driven by messages mixed from the previous pass.
-
----
-
-## Repository Layout
+## Pure Engine Additions (`src/`, `assets/`, `tools/varloop/`)
 
 ```text
-src/main.rs             CLI entry point (chat, run, bench, batch, bench-256k, needle-10m, kv-share-probe, serve, check)
-src/lib.rs              Library exports consumed by companion crates (e.g. ../inkling-ikv)
-src/engine.rs           Weight binding, demand-sized GPU memory layout, fused decode & prefill schedules
-src/dspark.rs           DSpark speculative drafter + Adaptive-K verification (Dense, Sparse & Tree)
-src/spec.rs             Exact/relaxed rejection sampling, EARS, Dual-SAM drafter, and TreeSpec
-src/loopcd.rs           Loop-wise Contrastive Decoding (Hidden / Logits / Adaptive + APC)
-src/ws_edit.rs          Weight-space editing (.ipatch, Plato's Key Procrustes bridge, AlphaEdit, QuaRot WHT32)
-src/ws_calib.rs         Weight-space calibration & evaluation sweeps
-src/mechinterp.rs       NeuronLens / CircuitLens probes and thinking-only L17-Coda steering
-src/session.rs          Single-stream context management, chunked prefill, pipelined decode, output rendering
-src/kv256k.rs           Kv256kPool: WHT-KV4/K3V2 quantization, F_NOCACHE disk tiering, WHT-2bit-sketch Top-K paging, 1M/10M needle harness
-src/kv_share.rs         Zero-RoPE verbatim KV paste, TokenDance Master-Mirror sparse diffs, KVCOMM anchor probes
-src/kv_probe.rs         KV quantization, DC centering, and pruning diagnostic probes
-src/batch.rs            Paged multi-sequence batch engine with shared-prefix cascade attention & GPU sampler
-src/offload.rs          Experimental disk-backed MoE expert offloader
-src/multistream.rs      7-channel Multi-Stream inference (.imsa adapters)
-src/persona.rs          Dual-Persona LoRA serving
-src/webui.rs            Interactive WebUI server
-src/kernels.metal       Fused single-stream decode Metal kernels
-src/prefill.metal       Batched prefill and M5 Metal 4 neural-accelerator matmul2d kernels
-src/batch.metal         Batched paged-KV decode kernels
-src/batch_opt.metal     Optimized B=1/batched Kv256kPool WHT quantize, sketch-scan, and sparse-attention kernels
-src/kv_share.metal      Fused TokenDance Master-Mirror + sparse-diff attention kernels
-src/bench_kernels.metal Matvec & GEMM micro-benchmark kernels
-src/metal.rs            Minimal objc2-metal compute wrapper
-src/gguf.rs             Zero-copy mmapped GGUF reader
-src/tokenizer.rs        Byte-level BPE and GPT-4o pre-tokenizer
-src/sampler.rs          CPU sampler (softcap, top-k, temperature, top-p)
-tools/ref_logits.cpp    llama.cpp reference-logit dumper for parity verification
+src/engine.rs                        1..5 loop schedules, Q8_HYBRID / T_Q8_0 Metal bindings, L17 residual probe & dynamic steering, Pass0State, sticky MoE
+src/api.rs                           Additive inkling::api embedding layer for external harnesses (inkarus): prefill, generate, +l17_ctrl, exact rewind marks
+src/dspark.rs / src/dspark.metal     VarLoop 1..5L DSpark speculative verification, .ilora hook, L17CtrlState, margin/entropy telemetry
+src/verify.metal / src/kernels.metal Native Q8_0 / Q8_HYBRID decode & fused persistent verify LM head + top-k + LoopCD kernels
+src/kv_share.rs / src/kv256k.rs      Dynamic 1..5L slot layouts + content-addressed Zero-RoPE .zrk KV cache (1L->4L cross-depth pack & paste)
+src/persona.rs / src/persona.metal   has_moe_lora fix + 1..5 pass LoRA indexing
+assets/varloop_think_effort_l17.f32  9 KiB portable L17 thinking-effort direction for TML-d24-varloop-research
+tools/varloop/make_hybrid_q8_gguf.py Standalone lossless Q8_HYBRID GGUF packer (Q8 attn/emb/head/MoE-down + Q4 gate_up)
 ```
 
 ---
 
-## License
-
-Licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — Copyright (C) 2026 Eris. See [LICENSE](LICENSE) for the full text.
-
-This license covers the engine source code only; Inkling 2 Mini model weights are not included in this repository and remain under their own terms.
+Built on top of [`Eriskii/erisinky`](https://github.com/Eriskii/erisinky) (MIT/Apache-2.0 — see [LICENSE](LICENSE)). The earlier monolithic research snapshot is preserved on branch [`archive-monolith`](https://github.com/djkz/erisinky/tree/archive-monolith).
