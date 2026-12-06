@@ -1351,11 +1351,10 @@ pub(crate) fn write_swa_kv_range(eng: &Engine, pos0: usize, len: usize, data: &[
         for (is_v, base) in [(0usize, kb), (1usize, vb)] {
             for g in 0..NKV {
                 let s_base = ((si * 2 + is_v) * NKV + g) * len * HD;
-                for i in 0..len {
-                    let ring_idx = (pos0 + i) % cap;
-                    let d_off = base as usize + (g * cap + ring_idx) * HD;
+                for (i, row, k) in crate::engine::ring_runs(pos0, len, cap) {
+                    let d_off = base as usize + (g * cap + row) * HD;
                     unsafe {
-                        std::ptr::copy_nonoverlapping(data.as_ptr().add(s_base + i * HD), dst.add(d_off), HD);
+                        std::ptr::copy_nonoverlapping(data.as_ptr().add(s_base + i * HD), dst.add(d_off), k * HD);
                     }
                 }
             }
@@ -3828,6 +3827,16 @@ pub fn pack_zero_rope_block(
 #[cfg(test)]
 mod zrk_tests {
     use super::*;
+
+    #[test]
+    fn ring_runs_cover_each_position_at_its_row_in_order() {
+        for (p, n, cap) in [(0, 0, 8), (0, 5, 8), (6, 5, 8), (13, 30, 8), (3, 9, 9), (100, 7, usize::MAX)] {
+            let got: Vec<(usize, usize)> =
+                crate::engine::ring_runs(p, n, cap).flat_map(|(i, row, k)| (0..k).map(move |j| (i + j, row + j))).collect();
+            let want: Vec<(usize, usize)> = (0..n).map(|i| (i, (p + i) % cap)).collect();
+            assert_eq!(got, want, "p={p} n={n} cap={cap}");
+        }
+    }
 
     fn block(n: usize) -> CachedZeroRopeKv {
         let toks: Vec<u32> = (0..n as u32).map(|t| t * 7 + 1).collect();

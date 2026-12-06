@@ -679,6 +679,22 @@ pub(crate) fn slot_of(pass: usize, ip: usize) -> usize {
     if pass == 0 || !(LOOP_START..LOOP_END).contains(&ip) { ip } else { N_PHYS + (pass - 1) * (LOOP_END - LOOP_START) + (ip - LOOP_START) }
 }
 
+/// Positions `p .. p + n` in a ring of `cap` rows (`usize::MAX`: a plain row block) as runs of consecutive rows, in
+/// write order: `(offset into the n, first row, rows)`.
+pub(crate) fn ring_runs(p: usize, n: usize, cap: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        if i >= n {
+            return None;
+        }
+        let row = (p + i) % cap;
+        let k = (n - i).min(cap - row);
+        let run = (i, row, k);
+        i += k;
+        Some(run)
+    })
+}
+
 /// Map KV/visit slot (`0..48`) to architectural stage:
 /// `0 = Prelude (0..6)`, `1 = Pass 0 (6..18)`, `2 = Pass 1 (24..36)`, `3 = Pass 2 (36..48)`, `4 = Coda (18..24)`.
 #[inline]
@@ -4770,21 +4786,18 @@ impl Engine {
             let (skb, svb, cap) = self.kv_slot(src_slot);
             let cap_u = cap as usize;
             let base_ptr = if is_swa { swa_ptr } else { full_ptr };
+            // A ring ends up holding only the last `cap` positions written; a full-attention row block is no ring.
+            let (from, n, ring) = if is_swa { let n = count.min(cap_u); (p0 + count - n, n, cap_u) } else { (p0, count, usize::MAX) };
             for pass in (src_pass + 1)..target_loops {
                 let dst_slot = slot_of(pass, ip);
                 if count > 0 {
                     let (dkb, dvb, _) = self.kv_slot(dst_slot);
-                    for off in 0..count {
-                        let pos = p0 + off;
-                        let ridx = if is_swa { pos % cap_u } else { pos };
-                        for g in 0..NKV {
-                            let gk_s = (skb as usize + (g * cap_u + ridx) * HD) * self.kvb;
-                            let gv_s = (svb as usize + (g * cap_u + ridx) * HD) * self.kvb;
-                            let gk_d = (dkb as usize + (g * cap_u + ridx) * HD) * self.kvb;
-                            let gv_d = (dvb as usize + (g * cap_u + ridx) * HD) * self.kvb;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(base_ptr.add(gk_s), base_ptr.add(gk_d), row_bytes);
-                                std::ptr::copy_nonoverlapping(base_ptr.add(gv_s), base_ptr.add(gv_d), row_bytes);
+                    for g in 0..NKV {
+                        for (_, row, k) in ring_runs(from, n, ring) {
+                            for (s, d) in [(skb, dkb), (svb, dvb)] {
+                                let so = (s as usize + (g * cap_u + row) * HD) * self.kvb;
+                                let dof = (d as usize + (g * cap_u + row) * HD) * self.kvb;
+                                unsafe { std::ptr::copy_nonoverlapping(base_ptr.add(so), base_ptr.add(dof), k * row_bytes) };
                             }
                         }
                     }
