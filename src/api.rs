@@ -10,12 +10,13 @@
 //! `on_token` and returns the token it stopped on as `pending` (emitted, not yet fed), exactly like `SpecStats`.
 
 use crate::dspark::{self, DSpark, L17CtrlCfg, L17CtrlState, L17Event};
-use crate::engine::{Engine, ThinkSteerCfg, VerifyMoeOpt, E, EXT};
+use crate::engine::{slot_of, Engine, ThinkSteerCfg, VerifyMoeOpt, E, EXT, HD, LOOP_END, LOOP_START, NKV, N_PHYS};
 use crate::kv_share::{self, ZeroRopeKvCache};
 use crate::loopcd::LoopCdCfg;
 use crate::spec::DualSamDrafter;
 use crate::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use objc2_metal::{MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder};
+use std::ops::Range;
 use std::time::Instant;
 
 /// What to load. `policy` is a `varloop-bench` policy string (`4L+ws5p+dspark+loopcd:0.25+dyn_think+...`).
@@ -145,6 +146,8 @@ fn copy_l17(s: &L17CtrlState) -> L17CtrlState {
 /// A saved engine state at `fed` positions: conv state, sliding-window rings, depth, and the per-call carries.
 pub struct Snapshot {
     fed: usize,
+    /// Splices done before it was taken: `restore` refuses it if a later splice edited at or before `fed`.
+    gen: usize,
     /// `Engine::snapshot()`: (conv state, sliding-window rings).
     state: (Vec<u8>, Vec<u8>),
     ds_first: usize,
@@ -202,6 +205,184 @@ pub struct Inkling {
     graceful_finishes: usize,
     /// Content-addressed blocks for `prefill_cached`.
     zrk: ZeroRopeKvCache,
+    /// The `at` of every splice, in order (a snapshot's `gen` indexes it).
+    splices: Vec<usize>,
+    /// Most tokens after a splice's edit it recomputes (`EXT` unless `set_splice_seam`).
+    seam_cap: usize,
+}
+
+/// What `splice` did. `refed + inserted + seam` tokens were prefilled; `moved` kept their K/V, moved.
+#[derive(Clone)]
+pub struct Spliced {
+    /// Tokens after the edit whose K/V was moved, not computed.
+    pub moved: usize,
+    pub inserted: usize,
+    /// Tokens after the edit recomputed.
+    pub seam: usize,
+    /// Tokens between the base snapshot and the edit fed again (the state at `at` is not kept otherwise).
+    pub refed: usize,
+    pub ms: f64,
+    /// The last token's logits, when the prefill reached the end (`moved == 0`); else the logits from before the
+    /// splice still stand (approximate, as the moved K/V is).
+    pub fed: Option<Fed>,
+}
+
+/// Where a splice puts things. Old positions `[at + remove, fed)` become `[at + ins, fed_new)`. Of them the first
+/// `seam` are recomputed and the rest, `moved_from..fed_new` in the new numbering, keep their K/V, moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplicePlan {
+    pub at: usize,
+    pub remove: usize,
+    pub ins: usize,
+    pub fed: usize,
+    pub fed_new: usize,
+    /// Tokens after the edit: `fed - at - remove`.
+    pub rest: usize,
+    /// Of them, recomputed: `min(seam_cap, rest)`.
+    pub seam: usize,
+    /// First new position whose K/V is moved: `at + ins + seam`.
+    pub moved_from: usize,
+}
+
+impl SplicePlan {
+    pub fn new(fed: usize, at: usize, remove: usize, ins: usize, seam_cap: usize) -> Result<SplicePlan, String> {
+        if at + remove > fed {
+            return Err(format!("splice: [{at}, {}) is past the fed {fed}", at + remove));
+        }
+        let rest = fed - at - remove;
+        let fed_new = at + ins + rest;
+        if fed_new == 0 {
+            return Err("splice: nothing would be left".into());
+        }
+        let seam = seam_cap.min(rest);
+        Ok(SplicePlan { at, remove, ins, fed, fed_new, rest, seam, moved_from: at + ins + seam })
+    }
+
+    pub fn moved(&self) -> usize {
+        self.fed_new - self.moved_from
+    }
+
+    /// New minus old position of every token after the edit.
+    pub fn shift(&self) -> i64 {
+        self.ins as i64 - self.remove as i64
+    }
+
+    /// The old position of new position `p >= at + ins`.
+    pub fn old(&self, p: usize) -> usize {
+        p - self.ins + self.remove
+    }
+
+    /// The moved positions (new numbering) a ring of `cap` positions holds at the end: the moved part of the last
+    /// `cap`. Their old positions are in the last `cap` of the old context, so the old ring still has them.
+    pub fn ring_keep(&self, cap: usize) -> Range<usize> {
+        self.fed_new.saturating_sub(cap).max(self.moved_from)..self.fed_new
+    }
+}
+
+/// The first splice in `splices[gen..]` that edited before position `fed`, which a snapshot at `fed` taken after
+/// `gen` splices cannot survive.
+fn stale_by(splices: &[usize], gen: usize, fed: usize) -> Option<usize> {
+    splices[gen.min(splices.len())..].iter().copied().find(|&at| fed > at)
+}
+
+/// Bytes of the staging buffer `move_full_rows` copies through.
+const MOVE_STAGE_BYTES: usize = 64 << 20;
+
+/// Slots written at depth `loops` (the physical ones, then each extra pass's loop block), as (sliding-window, full).
+fn depth_slots(eng: &Engine, loops: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut s: Vec<usize> = (0..N_PHYS).collect();
+    for pass in 1..loops {
+        s.extend((LOOP_START..LOOP_END).map(|ip| slot_of(pass, ip)));
+    }
+    s.into_iter().partition(|&x| eng.slot_kind[x].0)
+}
+
+/// Sliding-window K/V of `slots` at positions `[p0, p0 + n)` (all in the ring), as bytes `[slot][K|V][NKV][n][row]`.
+fn read_ring(eng: &Engine, slots: &[usize], p0: usize, n: usize) -> Vec<u8> {
+    let row = HD * eng.kvb;
+    let buf = eng.kv_swa.borrow();
+    let base = buf.contents().as_ptr() as *const u8;
+    let mut out = vec![0u8; slots.len() * 2 * NKV * n * row];
+    let mut o = 0;
+    for &slot in slots {
+        let (kb, _, cap) = eng.kv_slot(slot);
+        let (kb, cap) = (kb as usize, cap as usize);
+        for kvg in 0..2 * NKV {
+            for i in 0..n {
+                let s = (kb + (kvg * cap + (p0 + i) % cap) * HD) * eng.kvb;
+                unsafe { std::ptr::copy_nonoverlapping(base.add(s), out.as_mut_ptr().add(o), row) };
+                o += row;
+            }
+        }
+    }
+    out
+}
+
+/// Write `read_ring` rows at positions `[p0, p0 + n)`.
+fn write_ring(eng: &Engine, slots: &[usize], p0: usize, n: usize, rows: &[u8]) {
+    let row = HD * eng.kvb;
+    assert_eq!(rows.len(), slots.len() * 2 * NKV * n * row);
+    let buf = eng.kv_swa.borrow();
+    let base = buf.contents().as_ptr() as *mut u8;
+    let mut o = 0;
+    for &slot in slots {
+        let (kb, _, cap) = eng.kv_slot(slot);
+        let (kb, cap) = (kb as usize, cap as usize);
+        for kvg in 0..2 * NKV {
+            for i in 0..n {
+                let d = (kb + (kvg * cap + (p0 + i) % cap) * HD) * eng.kvb;
+                unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr().add(o), base.add(d), row) };
+                o += row;
+            }
+        }
+    }
+}
+
+/// Move the full-attention K/V of `slots` from positions `[src, src + n)` to `[dst, dst + n)` with GPU blits. The
+/// ranges may overlap: chunks go through a staging buffer, in the order that reads every row before it is written.
+fn move_full_rows(eng: &Engine, slots: &[usize], src: usize, dst: usize, n: usize) {
+    if n == 0 || src == dst || slots.is_empty() {
+        return;
+    }
+    let row = HD * eng.kvb;
+    let cap = eng.full_cap.get();
+    assert!(src.max(dst) + n <= cap, "move_full_rows: past the reserved cache");
+    // Byte offset of position 0 of every (slot, K|V, group) row block.
+    let blocks: Vec<usize> = slots
+        .iter()
+        .flat_map(|&s| {
+            let kb = eng.kv_slot(s).0 as usize;
+            (0..2 * NKV).map(move |kvg| (kb + kvg * cap * HD) * eng.kvb)
+        })
+        .collect();
+    let chunk = (MOVE_STAGE_BYTES / (blocks.len() * row)).clamp(1, n);
+    let stage = eng.gpu.buffer(blocks.len() * chunk * row);
+    let buf = eng.kv_full.borrow();
+    let mut offs: Vec<usize> = (0..n).step_by(chunk).collect();
+    if dst > src {
+        offs.reverse();
+    }
+    let cb = eng.gpu.cmd();
+    for off in offs {
+        let bytes = chunk.min(n - off) * row;
+        // Two encoders: the second reads the stage the first wrote (Metal orders tracked buffers across encoders).
+        for to_stage in [true, false] {
+            let b = cb.blitCommandEncoder().expect("blit encoder");
+            for (r, &blk) in blocks.iter().enumerate() {
+                let (kv_off, st_off) = (blk + (if to_stage { src } else { dst } + off) * row, r * chunk * row);
+                unsafe {
+                    if to_stage {
+                        b.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&buf, kv_off, &stage, st_off, bytes);
+                    } else {
+                        b.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&stage, st_off, &buf, kv_off, bytes);
+                    }
+                }
+            }
+            b.endEncoding();
+        }
+    }
+    cb.commit();
+    cb.waitUntilCompleted();
 }
 
 /// The result of a prefill: the next position's logits, kept so the first token can be chosen later.
@@ -315,6 +496,8 @@ impl Inkling {
             whiteboard_swaps: 0,
             graceful_finishes: 0,
             zrk: ZeroRopeKvCache::new(ZRK_CACHE_BYTES),
+            splices: Vec::new(),
+            seam_cap: EXT,
         };
         let info = ink.apply_policy(&cfg.policy)?;
         Ok((ink, info))
@@ -923,6 +1106,7 @@ impl Inkling {
         let ds_first = self.ds.as_ref().map_or(usize::MAX, |d| d.first_ingested_pos);
         Snapshot {
             fed: self.fed(),
+            gen: self.splices.len(),
             state: self.eng.snapshot(),
             ds_first,
             ds_ctx: self.ds.as_ref().map_or_else(Vec::new, |d| d.save_ctx(self.eng.max_ctx)),
@@ -946,6 +1130,7 @@ impl Inkling {
         if s.fed > self.fed() {
             return Err(format!("snapshot at {} is ahead of the current position {}", s.fed, self.fed()));
         }
+        self.check_snapshot(s)?;
         let swa_len = self.eng.kv_swa.borrow().length();
         if swa_len != s.state.1.len() {
             return Err(format!("sliding-window ring resized since the snapshot ({} -> {swa_len})", s.state.1.len()));
@@ -980,5 +1165,260 @@ impl Inkling {
             self.sam.observe_committed(t);
         }
         self.sam_upto = n;
+    }
+
+    /// Whether `restore` would take `s` as far as splices go: it fails when a splice after it edited before its end.
+    pub fn check_snapshot(&self, s: &Snapshot) -> Result<(), String> {
+        match stale_by(&self.splices, s.gen, s.fed) {
+            Some(at) => Err(format!("snapshot at {} was taken before a splice at {at}: its state is gone", s.fed)),
+            None => Ok(()),
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------------- splice
+
+    /// Most tokens after a splice's edit to recompute (default `EXT`, the window that saw the edit).
+    pub fn set_splice_seam(&mut self, n: usize) {
+        self.seam_cap = n;
+    }
+
+    /// Replace the `remove` fed tokens at `at` with `insert`, keeping the K/V of what follows instead of recomputing
+    /// it. Needs `at + remove <= fed()`.
+    ///
+    /// - The state at `at` is rebuilt from `base`, a snapshot at or before `at` (`None`: position 0): the engine
+    ///   keeps one sliding window and one conv state, at the end, so nothing at `at` survives otherwise. The tokens
+    ///   from `base` to `at` are fed again (`Spliced::refed`); with a mark at `at` that is none.
+    /// - Then `insert` and the seam, the first `min(seam, rest)` tokens after the edit (`set_splice_seam`), are
+    ///   prefilled at the current depth, in one feed.
+    /// - The full-attention K/V of the rest is moved on the GPU (Zero-RoPE: no position in it). Its sliding-window
+    ///   K/V in the last window and DSpark's context (K rotated by the shift) are moved too, and the end conv state
+    ///   and `f_rnn` are kept. That K/V was computed with the old tokens visible: approximate.
+    /// - History, synced passes (those above the depth fall back to the base's), SAM (rebuilt), `in_think`, the
+    ///   token buffer and DSpark's `ingested_pos` end as after a prefill of the new history.
+    ///
+    /// Snapshots taken before this at a position after `at` are refused by `restore` from now on.
+    pub fn splice(
+        &mut self,
+        base: Option<&Snapshot>,
+        at: usize,
+        remove: usize,
+        insert: &[u32],
+    ) -> Result<Spliced, String> {
+        let t0 = Instant::now();
+        let plan = SplicePlan::new(self.fed(), at, remove, insert.len(), self.seam_cap)?;
+        if remove == 0 && insert.is_empty() {
+            return Ok(Spliced { moved: 0, inserted: 0, seam: 0, refed: 0, ms: 0.0, fed: None });
+        }
+        if self.eng.tier_on() {
+            return Err("splice: not with the K/V disk tier".into());
+        }
+        let room = plan.fed_new.max(plan.fed) + 64;
+        if room > self.eng.max_ctx {
+            return Err(format!("context full: {room} > {}", self.eng.max_ctx));
+        }
+        let b_fed = match base {
+            Some(s) => {
+                self.check_snapshot(s)?;
+                if s.fed > at {
+                    return Err(format!("splice: base snapshot at {} is after the edit at {at}", s.fed));
+                }
+                let swa_len = self.eng.kv_swa.borrow().length();
+                if swa_len != s.state.1.len() {
+                    return Err(format!("sliding-window ring resized since the snapshot ({} -> {swa_len})", s.state.1.len()));
+                }
+                s.fed
+            }
+            None => 0,
+        };
+        let seam_end = at + remove + plan.seam;
+        let feed: Vec<u32> =
+            self.hist[b_fed..at].iter().chain(insert).chain(&self.hist[at + remove..seam_end]).copied().collect();
+        let reaches_end = plan.moved() == 0;
+        if feed.is_empty() && reaches_end {
+            return Err("splice: cuts the end and computes nothing to take the last logits from; rewind instead".into());
+        }
+        let shift = plan.shift();
+        self.eng.reserve(room, true);
+        let (swa_slots, full_slots) = depth_slots(&self.eng, self.loops);
+
+        // 1. Save what the base and the feed overwrite: the moved tail's ring rows and draft context, end states.
+        let ring = plan.ring_keep(self.eng.swa_cap.get());
+        let ring_rows = read_ring(&self.eng, &swa_slots, plan.old(ring.start), ring.len());
+        let cs_end = self.eng.snapshot_cs();
+        let ds_saved = match self.ds.as_ref().filter(|_| self.use_dspark) {
+            Some(ds) => {
+                let rows: Vec<(Range<usize>, Vec<u16>)> = (ds.ctx_caps().iter().enumerate())
+                    .map(|(l, &cap)| {
+                        let r = plan.ring_keep(cap);
+                        let rows = ds.read_ctx_rows(l, plan.old(r.start), r.len());
+                        (r, rows)
+                    })
+                    .collect();
+                Some((rows, ds.frnn()))
+            }
+            None => None,
+        };
+
+        // 2. Move the tail's full-attention K/V before the feed can overwrite its old rows.
+        move_full_rows(&self.eng, &full_slots, plan.old(plan.moved_from), plan.moved_from, plan.moved());
+
+        // 3. The state at the base. Passes it had not synced are mirrored up, as `set_loops` does on a raise.
+        let synced_b = match base {
+            Some(s) => {
+                self.eng.restore(&s.state);
+                if let Some(ds) = self.ds.as_mut().filter(|_| self.use_dspark) {
+                    if !s.ds_ctx.is_empty() {
+                        ds.restore_ctx(&s.ds_ctx);
+                    }
+                    ds.ingested_pos = s.fed;
+                    ds.first_ingested_pos = if s.fed == 0 { usize::MAX } else { s.ds_first };
+                }
+                s.synced
+            }
+            None => {
+                self.eng.reset();
+                if let Some(ds) = self.ds.as_mut().filter(|_| self.use_dspark) {
+                    ds.reset();
+                }
+                [0; 6]
+            }
+        };
+        for p in 1..self.loops.min(6) {
+            if synced_b[p] < b_fed {
+                self.eng.mirror_pass_kv_cs_range(synced_b[p], b_fed - synced_b[p], p - 1, p + 1, true);
+            }
+        }
+
+        // 4. Feed the refed part, the insert and the seam at the current depth.
+        self.apply_loops(self.loops);
+        let fed = if feed.is_empty() { None } else { Some(self.run_prefill(b_fed, &feed, t0)) };
+
+        // 5. The moved tail's ring rows and draft context at their new positions; the end states back.
+        write_ring(&self.eng, &swa_slots, ring.start, ring.len(), &ring_rows);
+        if !reaches_end {
+            self.eng.restore_cs(&cs_end);
+        }
+        if let Some((rows, frnn)) = ds_saved {
+            let ds = self.ds.as_mut().expect("saved above");
+            for (l, (r, rows)) in rows.iter().enumerate() {
+                ds.write_ctx_rows_shifted(l, r.start, r.len(), rows, shift);
+            }
+            if !reaches_end {
+                ds.set_frnn(&frnn);
+            }
+            ds.ingested_pos = plan.fed_new;
+            if ds.first_ingested_pos == usize::MAX {
+                ds.first_ingested_pos = 0;
+            }
+        }
+
+        // 6. Bookkeeping, as after a prefill of the new history.
+        let removed: Vec<u32> = self.hist.splice(at..at + remove, insert.iter().copied()).collect();
+        self.eng.set_tokens(plan.moved_from, &self.hist[plan.moved_from..]);
+        for p in 0..6 {
+            self.synced[p] = if p < self.loops { plan.fed_new } else { synced_b[p] };
+        }
+        if self.static_len > at {
+            self.static_len = if self.static_len >= at + remove { self.static_len - remove + insert.len() } else { at + insert.len() };
+        }
+        self.rebuild_sam();
+        self.fix_think(at, insert, &removed);
+        self.splices.push(at);
+        Ok(Spliced {
+            moved: plan.moved(),
+            inserted: insert.len(),
+            seam: plan.seam,
+            refed: at - b_fed,
+            ms: t0.elapsed().as_secs_f64() * 1e3,
+            fed: if reaches_end { fed } else { None },
+        })
+    }
+
+    /// `Some(true)` for a thinking opener, `Some(false)` for a text opener or a message end: the tokens
+    /// `update_think` acts on.
+    fn think_marker(&self, t: u32) -> Option<bool> {
+        if t == self.think_id {
+            Some(true)
+        } else if t == self.text_id || t == self.end_msg_id {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// `in_think` follows the last marker in the history. A marker after the edit still decides it; otherwise it now
+    /// comes from the inserted tokens, or from before the edit when a removed marker decided it.
+    fn fix_think(&mut self, at: usize, insert: &[u32], removed: &[u32]) {
+        let after = &self.hist[at + insert.len()..];
+        if after.iter().any(|&t| self.think_marker(t).is_some()) {
+            return;
+        }
+        if insert.iter().any(|&t| self.think_marker(t).is_some()) {
+            self.update_think(insert);
+        } else if removed.iter().any(|&t| self.think_marker(t).is_some()) {
+            let last = self.hist[..at].iter().rev().find_map(|&t| self.think_marker(t));
+            self.think.in_think = last == Some(true);
+            self.think.dyn_scale = 0.0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splice_plan_positions() {
+        // Remove 1,500 tokens at 200 of 12,000, seam 1,024.
+        let p = SplicePlan::new(12_000, 200, 1_500, 0, EXT).unwrap();
+        assert_eq!((p.fed_new, p.rest, p.seam, p.moved_from, p.moved()), (10_500, 10_300, 1_024, 1_224, 9_276));
+        assert_eq!(p.old(p.moved_from), 200 + 1_500 + 1_024);
+        assert_eq!(p.old(p.fed_new - 1), 11_999);
+        assert_eq!(p.ring_keep(EXT), 9_476..10_500);
+        // Insert 300 at 6,000: the tail moves right.
+        let p = SplicePlan::new(12_000, 6_000, 0, 300, EXT).unwrap();
+        assert_eq!((p.fed_new, p.shift(), p.moved_from, p.old(p.moved_from)), (12_300, 300, 7_324, 7_024));
+        // An edit in the last window: everything after it is recomputed, nothing moves.
+        let p = SplicePlan::new(12_000, 11_300, 200, 0, EXT).unwrap();
+        assert_eq!((p.seam, p.moved(), p.ring_keep(EXT).len()), (500, 0, 0));
+        // Seam 0: the moved part starts right after the insert.
+        let p = SplicePlan::new(1_000, 100, 10, 5, 0).unwrap();
+        assert_eq!((p.moved_from, p.moved(), p.ring_keep(64)), (105, 890, 931..995));
+        assert!(SplicePlan::new(100, 90, 11, 0, EXT).is_err());
+        assert!(SplicePlan::new(100, 0, 100, 0, EXT).is_err());
+    }
+
+    /// Every moved position a ring keeps had its old position in the old ring, and in the moved range.
+    #[test]
+    fn splice_ring_rows_come_from_the_old_ring() {
+        for (fed, at, remove, ins, seam) in
+            [(12_000, 200, 1_500, 0, 1_024), (12_000, 6_000, 0, 300, 64), (3_000, 2_500, 400, 900, 0), (900, 10, 5, 0, 256)]
+        {
+            let p = SplicePlan::new(fed, at, remove, ins, seam).unwrap();
+            for cap in [64, EXT, 32_768] {
+                let r = p.ring_keep(cap);
+                assert!(r.len() <= cap);
+                for q in r {
+                    let o = p.old(q);
+                    assert!(o >= fed.saturating_sub(cap) && o < fed, "{p:?} cap {cap}: {q} <- {o}");
+                    assert!(o >= at + remove + p.seam);
+                    assert_eq!(q as i64 - o as i64, p.shift());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn snapshots_after_a_splice_point_are_stale() {
+        let splices = [5_000, 200];
+        // Taken before both splices: valid only at or before the lowest edit.
+        assert_eq!(stale_by(&splices, 0, 200), None);
+        assert_eq!(stale_by(&splices, 0, 201), Some(200));
+        assert_eq!(stale_by(&splices, 0, 6_000), Some(5_000));
+        // Taken between them: only the second counts.
+        assert_eq!(stale_by(&splices, 1, 4_000), Some(200));
+        assert_eq!(stale_by(&splices, 1, 150), None);
+        // Taken after both.
+        assert_eq!(stale_by(&splices, 2, 9_000), None);
     }
 }

@@ -281,6 +281,35 @@ fn parse_safetensors_header(s: &str) -> Result<HashMap<String, StTensorInfo>, St
 #[inline]
 fn bf16_to_f32(u: u16) -> f32 { f32::from_bits((u as u32) << 16) }
 
+/// `(cos, sin)` per pair of the draft's NeoX RoPE (`k_ds_qk_norm_rope`: theta 1e6, pair `(i, i + HD/2)`) for an
+/// angle of `shift` positions.
+pub(crate) fn ds_rope_table(shift: i64) -> Vec<(f32, f32)> {
+    (0..HD / 2)
+        .map(|i| {
+            let ang = shift as f64 * 1.0e6f64.powf(-((2 * i) as f64) / HD as f64);
+            (ang.cos() as f32, ang.sin() as f32)
+        })
+        .collect()
+}
+
+/// One fp16 head row rotated by a `ds_rope_table`, as the kernel rotates it.
+pub(crate) fn ds_rope_rotate(row: &[u16], out: &mut [u16], rot: &[(f32, f32)]) {
+    let half = HD / 2;
+    for (j, &(c, s)) in rot.iter().enumerate() {
+        let (x1, x2) = (f16_to_f32(row[j]), f16_to_f32(row[j + half]));
+        out[j] = crate::kv_share::f32_to_f16(x1 * c - x2 * s);
+        out[j + half] = crate::kv_share::f32_to_f16(x2 * c + x1 * s);
+    }
+}
+
+#[inline]
+fn f16_to_f32(h: u16) -> f32 {
+    let sg = if h & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+    let e = ((h >> 10) & 31) as i32;
+    let m = (h & 1023) as f32;
+    if e == 0 { sg * m * 2f32.powi(-24) } else { sg * (1.0 + m / 1024.0) * 2f32.powi(e - 15) }
+}
+
 #[inline]
 fn f32_to_f16(v: f32) -> u16 {
     let bits = v.to_bits();
@@ -818,6 +847,67 @@ impl DSpark {
         unsafe {
             let dst = (self.act_h.contents().as_ptr() as *mut u8).add(self.off_frnn * 2);
             std::ptr::copy_nonoverlapping(frnn.as_ptr(), dst, frnn.len());
+        }
+    }
+
+    /// The `f_rnn` row (`E` halves, as bytes): the draft state from the last ingested token.
+    pub fn frnn(&self) -> Vec<u8> {
+        let src = unsafe { (self.act_h.contents().as_ptr() as *const u8).add(self.off_frnn * 2) };
+        unsafe { std::slice::from_raw_parts(src, E * 2) }.to_vec()
+    }
+
+    pub fn set_frnn(&mut self, frnn: &[u8]) {
+        assert_eq!(frnn.len(), E * 2);
+        unsafe {
+            let dst = (self.act_h.contents().as_ptr() as *mut u8).add(self.off_frnn * 2);
+            std::ptr::copy_nonoverlapping(frnn.as_ptr(), dst, frnn.len());
+        }
+    }
+
+    /// Each draft layer's context ring size in positions (the entry of `pos` sits at `pos % cap`).
+    pub fn ctx_caps(&self) -> Vec<usize> {
+        self.layers.iter().map(|l| l.ctx_cap).collect()
+    }
+
+    /// Context K/V of positions `[pos0, pos0 + n)` of `layer` (`n <= cap`), as `[2][NKV][n][HD]` halves.
+    pub fn read_ctx_rows(&self, layer: usize, pos0: usize, n: usize) -> Vec<u16> {
+        let l = &self.layers[layer];
+        assert!(n <= l.ctx_cap);
+        let src = l.kv_cache.contents().as_ptr() as *const u16;
+        let mut out = vec![0u16; 2 * NKV * n * HD];
+        for kv in 0..2 {
+            for h in 0..NKV {
+                for i in 0..n {
+                    let s = ((kv * NKV + h) * l.ctx_cap + (pos0 + i) % l.ctx_cap) * HD;
+                    let d = ((kv * NKV + h) * n + i) * HD;
+                    unsafe { std::ptr::copy_nonoverlapping(src.add(s), out.as_mut_ptr().add(d), HD) };
+                }
+            }
+        }
+        out
+    }
+
+    /// Write rows from `read_ctx_rows` at positions `[pos0, pos0 + n)`, `shift` positions from where they were read.
+    /// V is position-free. K was stored rotated by its position (`k_ds_qk_norm_rope`: NeoX pairs `(i, i + 64)`,
+    /// theta 1e6), so it is rotated on by `shift`.
+    pub fn write_ctx_rows_shifted(&mut self, layer: usize, pos0: usize, n: usize, rows: &[u16], shift: i64) {
+        let l = &self.layers[layer];
+        assert!(n <= l.ctx_cap && rows.len() == 2 * NKV * n * HD);
+        let rot = ds_rope_table(shift);
+        let dst = l.kv_cache.contents().as_ptr() as *mut u16;
+        for kv in 0..2 {
+            for h in 0..NKV {
+                for i in 0..n {
+                    let s = ((kv * NKV + h) * n + i) * HD;
+                    let d = ((kv * NKV + h) * l.ctx_cap + (pos0 + i) % l.ctx_cap) * HD;
+                    let out = unsafe { std::slice::from_raw_parts_mut(dst.add(d), HD) };
+                    if kv == 1 || shift == 0 {
+                        out.copy_from_slice(&rows[s..s + HD]);
+                    } else {
+                        ds_rope_rotate(&rows[s..s + HD], out, &rot);
+                    }
+                }
+            }
         }
     }
 
@@ -4177,6 +4267,26 @@ pub fn generate_batch_spec_independent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A K row stored at position `p`, rotated on by `d`, equals the row stored at `p + d` (fp16 rounding aside).
+    #[test]
+    fn ds_rope_shift_matches_rotation_at_new_position() {
+        let raw: Vec<u16> = (0..HD).map(|i| crate::kv_share::f32_to_f16(((i * 37 % 19) as f32 - 9.0) / 7.0)).collect();
+        let at = |p: i64| {
+            let mut o = vec![0u16; HD];
+            ds_rope_rotate(&raw, &mut o, &ds_rope_table(p));
+            o
+        };
+        for (p, d) in [(0i64, 5i64), (12_000, -1_500), (700, 300), (9_000, 0)] {
+            let mut shifted = vec![0u16; HD];
+            ds_rope_rotate(&at(p), &mut shifted, &ds_rope_table(d));
+            let want = at(p + d);
+            for j in 0..HD {
+                let (a, b) = (f16_to_f32(shifted[j]), f16_to_f32(want[j]));
+                assert!((a - b).abs() < 4e-3, "p {p} d {d} j {j}: {a} vs {b}");
+            }
+        }
+    }
 
     #[test]
     fn test_safetensors_header_parser() {
