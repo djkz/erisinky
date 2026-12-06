@@ -1087,6 +1087,7 @@ impl Inkling {
             for (b, r) in &ranges {
                 let (blk, _) = keys.block(*b)?;
                 if !blk.dspark_taps.is_empty() {
+                    assert_eq!(blk.dspark_taps.len(), 4 * blk.toks.len() * E, "paste_ranges: taps are [4][n_toks][E]");
                     let fb = keys.file_buf(&self.eng, *b).expect("every block has a buffer here");
                     ds.encode_ingest_rows_at(&e, fb, keys.file(*b).1.taps_off, blk.toks.len(), r.clone(), pos);
                 }
