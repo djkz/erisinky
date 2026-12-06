@@ -1196,8 +1196,8 @@ fn prefill_range(eng: &Engine, toks: &[u32], p0: usize, logits_end: bool) {
 }
 
 /// Extract Full-attention KV for logical positions `[pos0 .. pos0 + len)` into `[n_full][2][NKV][len][HD]`.
-fn extract_full_kv_range(eng: &Engine, pos0: usize, len: usize) -> Vec<u16> {
-    let full_slots: Vec<usize> = (0..N_SLOT).filter(|&s| !eng.slot_kind[s].0).collect();
+pub(crate) fn extract_full_kv_range(eng: &Engine, pos0: usize, len: usize) -> Vec<u16> {
+    let full_slots: Vec<usize> = (0..eng.n_slot).filter(|&s| !eng.slot_kind[s].0).collect();
     let nf = full_slots.len();
     let cap = eng.full_cap.get();
     let kv = eng.kv_full.borrow();
@@ -1219,9 +1219,9 @@ fn extract_full_kv_range(eng: &Engine, pos0: usize, len: usize) -> Vec<u16> {
 }
 
 /// Extract SWA KV for logical positions `[pos0 .. pos0 + len)` (requires `len <= EXT`) into `[n_swa][2][NKV][len][HD]`.
-fn extract_swa_kv_range(eng: &Engine, pos0: usize, len: usize) -> Vec<u16> {
+pub(crate) fn extract_swa_kv_range(eng: &Engine, pos0: usize, len: usize) -> Vec<u16> {
     assert!(len <= EXT);
-    let swa_slots: Vec<usize> = (0..N_SLOT).filter(|&s| eng.slot_kind[s].0).collect();
+    let swa_slots: Vec<usize> = (0..eng.n_slot).filter(|&s| eng.slot_kind[s].0).collect();
     let ns = swa_slots.len();
     let cap = eng.swa_cap.get();
     let kv = eng.kv_swa.borrow();
@@ -1246,8 +1246,8 @@ fn extract_swa_kv_range(eng: &Engine, pos0: usize, len: usize) -> Vec<u16> {
 }
 
 /// Write Full-attention KV slice `[n_full][2][NKV][len][HD]` into `eng.kv_full` at `[pos0 .. pos0 + len)`.
-fn write_full_kv_range(eng: &Engine, pos0: usize, len: usize, data: &[u16]) {
-    let full_slots: Vec<usize> = (0..N_SLOT).filter(|&s| !eng.slot_kind[s].0).collect();
+pub(crate) fn write_full_kv_range(eng: &Engine, pos0: usize, len: usize, data: &[u16]) {
+    let full_slots: Vec<usize> = (0..eng.n_slot).filter(|&s| !eng.slot_kind[s].0).collect();
     let cap = eng.full_cap.get();
     let kv = eng.kv_full.borrow();
     let dst = kv.contents().as_ptr() as *mut u16;
@@ -1267,8 +1267,8 @@ fn write_full_kv_range(eng: &Engine, pos0: usize, len: usize, data: &[u16]) {
 
 /// Write SWA KV slice `[n_swa][2][NKV][len][HD]` into `eng.kv_swa` at ring positions `(pos0 + i) % swa_cap`.
 /// CRITICAL: Properly realigns ring indices when Agent `i` has prefix length `L_i != L_0`!
-fn write_swa_kv_range(eng: &Engine, pos0: usize, len: usize, data: &[u16]) {
-    let swa_slots: Vec<usize> = (0..N_SLOT).filter(|&s| eng.slot_kind[s].0).collect();
+pub(crate) fn write_swa_kv_range(eng: &Engine, pos0: usize, len: usize, data: &[u16]) {
+    let swa_slots: Vec<usize> = (0..eng.n_slot).filter(|&s| eng.slot_kind[s].0).collect();
     let cap = eng.swa_cap.get();
     let kv = eng.kv_swa.borrow();
     let dst = kv.contents().as_ptr() as *mut u16;
@@ -1302,7 +1302,7 @@ fn overlay_sparse_diffs_into_engine(
     if positions.is_empty() {
         return;
     }
-    let full_slots: Vec<usize> = (0..N_SLOT).filter(|&s| !eng.slot_kind[s].0).collect();
+    let full_slots: Vec<usize> = (0..eng.n_slot).filter(|&s| !eng.slot_kind[s].0).collect();
     let fcap = eng.full_cap.get();
     let fkv = eng.kv_full.borrow();
     let fdst = fkv.contents().as_ptr() as *mut u16;
@@ -1328,7 +1328,7 @@ fn overlay_sparse_diffs_into_engine(
     drop(fkv);
 
     let tail_start = s_len.saturating_sub(swa_tail_len);
-    let swa_slots: Vec<usize> = (0..N_SLOT).filter(|&s| eng.slot_kind[s].0).collect();
+    let swa_slots: Vec<usize> = (0..eng.n_slot).filter(|&s| eng.slot_kind[s].0).collect();
     let scap = eng.swa_cap.get();
     let skv = eng.kv_swa.borrow();
     let sdst = skv.contents().as_ptr() as *mut u16;
@@ -1375,7 +1375,7 @@ fn apply_kvcomm_offsets_on_gpu(
     });
 
     // Pack all Full-slot offsets `[nf][N_DIST_BUCKETS][2][NKV][HD]` into one compact fp16 GPU buffer
-    let full_slots: Vec<usize> = (0..N_SLOT).filter(|&s| !eng.slot_kind[s].0).collect();
+    let full_slots: Vec<usize> = (0..eng.n_slot).filter(|&s| !eng.slot_kind[s].0).collect();
     let nf = full_slots.len();
     let stride_slot = N_DIST_BUCKETS * 2 * NKV * HD;
     let mut full_ofs_h = vec![0u16; nf * stride_slot];
@@ -1397,7 +1397,7 @@ fn apply_kvcomm_offsets_on_gpu(
     });
 
     // Pack and apply SWA tail offsets `[ns][1][2][NKV][HD]` together with Full slots in ONE GPU command buffer
-    let swa_slots: Vec<usize> = (0..N_SLOT).filter(|&s| eng.slot_kind[s].0).collect();
+    let swa_slots: Vec<usize> = (0..eng.n_slot).filter(|&s| eng.slot_kind[s].0).collect();
     let ns = swa_slots.len();
     let s_stride = 2 * NKV * HD;
     let mut swa_ofs_h = vec![0u16; ns * s_stride];
@@ -3229,4 +3229,402 @@ pub fn run_kv_share_probe(eng: &Engine, tk: &Tokenizer, decode_steps: usize) {
     eng.release_batch();
     eng.tail.set(prev_tail);
     println!("\n[kv_share] TokenDance + KVCOMM empirical probe complete.");
+}
+
+// ============================================================================================================
+// Content-Addressed Zero-RoPE `.zrk` KV Cache (1L..5L cross-depth pack & paste)
+// ============================================================================================================
+
+/// Content-addressed Zero-RoPE KV block for an unmodified file capsule (FP16 KV + SWA tail + conv state + DSpark taps).
+pub struct CachedZeroRopeKv {
+    pub toks: Vec<u32>,
+    pub full_kv: Vec<u16>,
+    pub swa_tail_kv: Vec<u16>,
+    pub swa_tail_len: usize,
+    pub end_cs: Vec<u8>,
+    pub dspark_taps: Vec<u16>,
+    pub bytes_used: usize,
+}
+
+/// Per-episode content-addressed Zero-RoPE KV cache keyed by `(fnv1a(text), n_slot, pack_loops)`,
+/// optionally backed by a shared on-disk `.zrk` directory so multiple seats / Phase-2 rewinds /
+/// parallel swarm workers can Zero-RoPE paste indexed repo files with zero recomputation.
+pub struct ZeroRopeKvCache {
+    entries: HashMap<(u64, usize, usize), CachedZeroRopeKv>,
+    order: Vec<(u64, usize, usize)>,
+    total_bytes: usize,
+    max_bytes: usize,
+    disk_dir: Option<std::path::PathBuf>,
+}
+
+impl ZeroRopeKvCache {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: Vec::new(),
+            total_bytes: 0,
+            max_bytes,
+            disk_dir: None,
+        }
+    }
+
+    pub fn with_disk_dir(max_bytes: usize, dir: impl Into<std::path::PathBuf>) -> Self {
+        let p = dir.into();
+        let _ = std::fs::create_dir_all(&p);
+        Self {
+            entries: HashMap::new(),
+            order: Vec::new(),
+            total_bytes: 0,
+            max_bytes,
+            disk_dir: Some(p),
+        }
+    }
+
+    fn disk_path(&self, key: (u64, usize, usize)) -> Option<std::path::PathBuf> {
+        self.disk_dir
+            .as_ref()
+            .map(|d| d.join(format!("{:016x}_s{}_l{}.zrk", key.0, key.1, key.2)))
+    }
+
+    fn write_disk(&self, key: (u64, usize, usize), blk: &CachedZeroRopeKv) {
+        let Some(dst) = self.disk_path(key) else { return; };
+        if dst.exists() {
+            return;
+        }
+        let tmp = dst.with_extension(format!("zrk.tmp.{}", std::process::id()));
+        let mut buf: Vec<u8> = Vec::with_capacity(64 + blk.bytes_used);
+        buf.extend_from_slice(b"ZRK1");
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&(blk.toks.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(blk.full_kv.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(blk.swa_tail_kv.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(blk.swa_tail_len as u64).to_le_bytes());
+        buf.extend_from_slice(&(blk.end_cs.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(blk.dspark_taps.len() as u64).to_le_bytes());
+        unsafe {
+            buf.extend_from_slice(std::slice::from_raw_parts(blk.toks.as_ptr() as *const u8, blk.toks.len() * 4));
+            buf.extend_from_slice(std::slice::from_raw_parts(blk.full_kv.as_ptr() as *const u8, blk.full_kv.len() * 2));
+            buf.extend_from_slice(std::slice::from_raw_parts(blk.swa_tail_kv.as_ptr() as *const u8, blk.swa_tail_kv.len() * 2));
+            buf.extend_from_slice(&blk.end_cs);
+            buf.extend_from_slice(std::slice::from_raw_parts(blk.dspark_taps.as_ptr() as *const u8, blk.dspark_taps.len() * 2));
+        }
+        if std::fs::write(&tmp, &buf).is_ok() {
+            let _ = std::fs::rename(&tmp, &dst);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    fn read_disk(&self, key: (u64, usize, usize)) -> Option<CachedZeroRopeKv> {
+        let p = self.disk_path(key)?;
+        let raw = std::fs::read(&p).ok()?;
+        if raw.len() < 56 || &raw[0..4] != b"ZRK1" {
+            return None;
+        }
+        let read_u64 = |off: usize| -> usize {
+            u64::from_le_bytes(raw[off..off + 8].try_into().unwrap()) as usize
+        };
+        let n_toks = read_u64(8);
+        let n_full = read_u64(16);
+        let n_swa = read_u64(24);
+        let swa_tail_len = read_u64(32);
+        let n_cs = read_u64(40);
+        let n_taps = read_u64(48);
+        let need = 56 + n_toks * 4 + n_full * 2 + n_swa * 2 + n_cs + n_taps * 2;
+        if raw.len() != need {
+            return None;
+        }
+        let mut off = 56usize;
+        let mut toks = vec![0u32; n_toks];
+        unsafe {
+            std::ptr::copy_nonoverlapping(raw.as_ptr().add(off), toks.as_mut_ptr() as *mut u8, n_toks * 4);
+        }
+        off += n_toks * 4;
+        let mut full_kv = vec![0u16; n_full];
+        unsafe {
+            std::ptr::copy_nonoverlapping(raw.as_ptr().add(off), full_kv.as_mut_ptr() as *mut u8, n_full * 2);
+        }
+        off += n_full * 2;
+        let mut swa_tail_kv = vec![0u16; n_swa];
+        unsafe {
+            std::ptr::copy_nonoverlapping(raw.as_ptr().add(off), swa_tail_kv.as_mut_ptr() as *mut u8, n_swa * 2);
+        }
+        off += n_swa * 2;
+        let end_cs = raw[off..off + n_cs].to_vec();
+        off += n_cs;
+        let mut dspark_taps = vec![0u16; n_taps];
+        unsafe {
+            std::ptr::copy_nonoverlapping(raw.as_ptr().add(off), dspark_taps.as_mut_ptr() as *mut u8, n_taps * 2);
+        }
+        let bytes_used = n_full * 2 + n_swa * 2 + n_cs + n_taps * 2 + n_toks * 4;
+        Some(CachedZeroRopeKv {
+            toks,
+            full_kv,
+            swa_tail_kv,
+            swa_tail_len,
+            end_cs,
+            dspark_taps,
+            bytes_used,
+        })
+    }
+
+    pub fn hash_bytes(b: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &byte in b {
+            h ^= byte as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    pub fn get(&self, key: (u64, usize, usize)) -> Option<&CachedZeroRopeKv> {
+        self.entries.get(&key)
+    }
+
+    pub fn get_or_load(&mut self, key: (u64, usize, usize)) -> Option<&CachedZeroRopeKv> {
+        if !self.entries.contains_key(&key) {
+            if let Some(blk) = self.read_disk(key) {
+                self.insert_mem_only(key, blk);
+            }
+        }
+        self.entries.get(&key)
+    }
+
+    fn insert_mem_only(&mut self, key: (u64, usize, usize), blk: CachedZeroRopeKv) {
+        if blk.bytes_used > self.max_bytes {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes_used);
+            self.order.retain(|k| k != &key);
+        }
+        while self.total_bytes + blk.bytes_used > self.max_bytes && !self.order.is_empty() {
+            let evict = self.order.remove(0);
+            if let Some(old) = self.entries.remove(&evict) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes_used);
+            }
+        }
+        self.total_bytes += blk.bytes_used;
+        self.order.push(key);
+        self.entries.insert(key, blk);
+    }
+
+    pub fn insert(&mut self, key: (u64, usize, usize), blk: CachedZeroRopeKv) {
+        self.write_disk(key, &blk);
+        self.insert_mem_only(key, blk);
+    }
+}
+
+/// Split a prompt or `session start` handoff bundle into alternating `(slice, is_cacheable_file_body)`
+/// segments along line-anchored `<<< KV_MOUNT <path> >>>\n` ... `\n<<< END_KV_MOUNT <path> >>>` delimiters.
+/// Matching the exact path and line anchor avoids false splits if a mounted source file itself contains
+/// the literal string `"<<< KV_MOUNT "`.
+pub fn split_kv_mount_segments(text: &str) -> Vec<(&str, bool)> {
+    let mut segs: Vec<(&str, bool)> = Vec::new();
+    let mut cur = 0usize;
+    let mut scan = 0usize;
+    while scan < text.len() {
+        let Some(rel_start) = text[scan..].find("<<< KV_MOUNT ") else { break; };
+        let m_start = scan + rel_start;
+        // Require line start (m_start == 0, preceded by '\n', or immediately after `<|content_text|>`)
+        if m_start > 0
+            && text.as_bytes()[m_start - 1] != b'\n'
+            && !text[..m_start].ends_with("<|content_text|>")
+        {
+            scan = m_start + 13;
+            continue;
+        }
+        let Some(rel_nl) = text[m_start..].find('\n') else { break; };
+        let hdr_line = text[m_start..m_start + rel_nl].trim_end_matches('\r');
+        let Some(path) = hdr_line.strip_prefix("<<< KV_MOUNT ").and_then(|s| s.strip_suffix(" >>>")) else {
+            scan = m_start + rel_nl + 1;
+            continue;
+        };
+        let body_start = m_start + rel_nl + 1;
+        let end_marker = format!("\n<<< END_KV_MOUNT {path} >>>");
+        let Some(rel_end) = text[body_start..].find(&end_marker) else {
+            scan = body_start;
+            continue;
+        };
+        let body_end = body_start + rel_end + 1; // keep trailing '\n' inside body, marker starts right after
+        if body_start > cur {
+            segs.push((&text[cur..body_start], false));
+        }
+        if body_end > body_start {
+            segs.push((&text[body_start..body_end], true));
+        }
+        cur = body_end;
+        scan = body_end + end_marker.len() - 1;
+    }
+    if cur < text.len() {
+        segs.push((&text[cur..], false));
+    }
+    segs
+}
+
+/// Prefill or Zero-RoPE `.ikv`-paste a sequence of `(text, cacheable)` segments starting at `start_pos`.
+/// Returns `(next_tok, total_toks, pasted_toks, cached_new_toks, all_toks)`.
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_or_paste_segmented(
+    eng: &Engine,
+    ds: &mut crate::dspark::DSpark,
+    cache: &mut ZeroRopeKvCache,
+    tk: &Tokenizer,
+    start_pos: usize,
+    n_loops: usize,
+    prefix_toks: &[u32],
+    segments: &[(&str, bool)],
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    rng: &mut u64,
+) -> (Option<u32>, usize, usize, usize, Vec<u32>) {
+    prefill_or_paste_segmented_with_pack_depth(
+        eng, ds, cache, tk, start_pos, n_loops, n_loops, prefix_toks, segments, temp, top_p, top_k, rng,
+    )
+}
+
+/// Same as `prefill_or_paste_segmented`, with an explicit `pack_loops` (`1..=n_loops`) for cacheable
+/// `<<< KV_MOUNT ... >>>` file segments: when `pack_loops < n_loops` (e.g. `pack_loops == 1`), cacheable
+/// file slabs are prefilled at `pack_loops` (4x cheaper at 1L!) and immediately mirrored up to `n_loops`
+/// via `<0.2 ms` `mirror_pass_kv_cs_range` so downstream `4L`/`5L` passes can attend over them seamlessly.
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_or_paste_segmented_with_pack_depth(
+    eng: &Engine,
+    ds: &mut crate::dspark::DSpark,
+    cache: &mut ZeroRopeKvCache,
+    tk: &Tokenizer,
+    start_pos: usize,
+    n_loops: usize,
+    pack_loops: usize,
+    prefix_toks: &[u32],
+    segments: &[(&str, bool)],
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    rng: &mut u64,
+) -> (Option<u32>, usize, usize, usize, Vec<u32>) {
+    let mut cur_pos = start_pos;
+    let mut all_toks: Vec<u32> = Vec::new();
+    let mut pasted_toks = 0usize;
+    let mut cached_new_toks = 0usize;
+    let mut next_tok: Option<u32> = None;
+    let eff_pack_l = pack_loops.clamp(1, n_loops);
+
+    if !prefix_toks.is_empty() {
+        all_toks.extend_from_slice(prefix_toks);
+        let is_only = segments.is_empty();
+        next_tok = crate::dspark::prefill_dense_append_with_dspark_taps(
+            eng, ds, cur_pos, prefix_toks, is_only, temp, top_p, top_k, rng, None,
+        );
+        cur_pos += prefix_toks.len();
+    }
+
+    let can_cache = !eng.kv8;
+    let n_segs = segments.len();
+    for (idx, &(seg_txt, cacheable)) in segments.iter().enumerate() {
+        if seg_txt.is_empty() {
+            continue;
+        }
+        let is_last = idx + 1 == n_segs;
+        let use_cache = can_cache && cacheable && !is_last && seg_txt.len() >= 256;
+        let key = (ZeroRopeKvCache::hash_bytes(seg_txt.as_bytes()), eng.n_slot, eff_pack_l);
+
+        if use_cache {
+            if let Some(blk) = cache.get_or_load(key) {
+                let len = blk.toks.len();
+                eng.reserve(cur_pos + len + 64, true);
+                eng.set_tokens(cur_pos, &blk.toks);
+                write_full_kv_range(eng, cur_pos, len, &blk.full_kv);
+                let tail_pos = cur_pos + len.saturating_sub(blk.swa_tail_len);
+                if blk.swa_tail_len > 0 {
+                    write_swa_kv_range(eng, tail_pos, blk.swa_tail_len, &blk.swa_tail_kv);
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        blk.end_cs.as_ptr(),
+                        eng.cs.contents().as_ptr() as *mut u8,
+                        blk.end_cs.len().min(eng.cs.length()),
+                    );
+                }
+                if eff_pack_l < n_loops {
+                    eng.mirror_pass_kv_cs_range(cur_pos, len, eff_pack_l - 1, n_loops, true);
+                }
+                let tbuf = eng.gpu.buffer_with(unsafe {
+                    std::slice::from_raw_parts(
+                        blk.dspark_taps.as_ptr() as *const u8,
+                        blk.dspark_taps.len() * 2,
+                    )
+                });
+                ds.ingest_context_kv(eng, &tbuf, len, 0, len, cur_pos, false);
+                all_toks.extend_from_slice(&blk.toks);
+                cur_pos += len;
+                pasted_toks += len;
+                continue;
+            }
+        }
+
+        let toks = tk.encode(seg_txt, true);
+        if toks.is_empty() {
+            continue;
+        }
+        let len = toks.len();
+        if use_cache && len >= 64 {
+            let mut taps_f16: Vec<u16> = Vec::new();
+            let saved_lc = eng.loopcd_cfg();
+            let saved_moe = eng.per_pass_moe.get();
+            if eff_pack_l < n_loops {
+                eng.set_loops(eff_pack_l);
+                if eff_pack_l < 3 {
+                    eng.set_loopcd(crate::loopcd::LoopCdCfg::off());
+                    eng.per_pass_moe.set(None);
+                }
+            }
+            let nt = crate::dspark::prefill_dense_append_with_dspark_taps(
+                eng, ds, cur_pos, &toks, is_last, temp, top_p, top_k, rng, Some(&mut taps_f16),
+            );
+            if eff_pack_l < n_loops {
+                eng.mirror_pass_kv_cs_range(cur_pos, len, eff_pack_l - 1, n_loops, true);
+                eng.set_loops(n_loops);
+                eng.set_loopcd(saved_lc);
+                eng.per_pass_moe.set(saved_moe);
+            }
+            if is_last {
+                next_tok = nt;
+            }
+            let full_kv = extract_full_kv_range(eng, cur_pos, len);
+            let swa_tail_len = len.min(EXT);
+            let swa_tail_kv = extract_swa_kv_range(eng, cur_pos + len - swa_tail_len, swa_tail_len);
+            let cs_len = eng.cs.length();
+            let mut end_cs = vec![0u8; cs_len];
+            unsafe {
+                std::ptr::copy_nonoverlapping(eng.cs.contents().as_ptr() as *const u8, end_cs.as_mut_ptr(), cs_len);
+            }
+            let bytes_used = full_kv.len() * 2 + swa_tail_kv.len() * 2 + end_cs.len() + taps_f16.len() * 2 + len * 4;
+            cache.insert(
+                key,
+                CachedZeroRopeKv {
+                    toks: toks.clone(),
+                    full_kv,
+                    swa_tail_kv,
+                    swa_tail_len,
+                    end_cs,
+                    dspark_taps: taps_f16,
+                    bytes_used,
+                },
+            );
+            cached_new_toks += len;
+        } else {
+            let nt = crate::dspark::prefill_dense_append_with_dspark_taps(
+                eng, ds, cur_pos, &toks, is_last, temp, top_p, top_k, rng, None,
+            );
+            if is_last {
+                next_tok = nt;
+            }
+        }
+        all_toks.extend_from_slice(&toks);
+        cur_pos += len;
+    }
+
+    (next_tok, cur_pos - start_pos, pasted_toks, cached_new_toks, all_toks)
 }

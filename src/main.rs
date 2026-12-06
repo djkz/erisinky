@@ -115,7 +115,7 @@ struct Opts {
     think_compress: f32, think_compress_set: bool, think_compress_dir: Option<String>, think_compress_coda: bool,
     turbo: String, spec_relax: Option<f32>, spec_ears: Option<f32>, spec_typical: Option<(f32, f32)>, spec_min_p: Option<f32>,
     draft_temp: Option<f32>, moe_topk: Option<u8>, moe_budget: Option<u8>, moe_pin_k: Option<u8>,
-    moe_mass: Option<u8>, moe_renorm_k2: Option<u8>, moe_renorm_damp: Option<u8>, dn_q4: bool, dn_q4_wht: bool,
+    moe_mass: Option<u8>, moe_renorm_k2: Option<u8>, moe_renorm_damp: Option<u8>, moe_sticky: Option<f32>, dn_q4: bool, dn_q4_wht: bool,
     ws_patch: String, n_pass: usize,
     loop_cd: String, loop_cd_omega: f32, loop_cd_alpha: f32, loop_cd_pass: usize, loop_cd_no_coda: bool,
 }
@@ -139,7 +139,7 @@ fn parse() -> (String, Opts) {
                        think_compress: 0.0, think_compress_set: false, think_compress_dir: None, think_compress_coda: false,
                        turbo: String::new(), spec_relax: None, spec_ears: None, spec_typical: None, spec_min_p: None,
                        draft_temp: None, moe_topk: None, moe_budget: None, moe_pin_k: None,
-                       moe_mass: None, moe_renorm_k2: None, moe_renorm_damp: None, dn_q4: false, dn_q4_wht: false,
+                       moe_mass: None, moe_renorm_k2: None, moe_renorm_damp: None, moe_sticky: None, dn_q4: false, dn_q4_wht: false,
                        ws_patch: String::new(), n_pass: engine::N_PASS,
                        loop_cd: "off".into(), loop_cd_omega: 0.5, loop_cd_alpha: 0.0, loop_cd_pass: 0, loop_cd_no_coda: false };
     while let Some(a) = args.next() {
@@ -181,6 +181,7 @@ fn parse() -> (String, Opts) {
             "--moe-mass" => o.moe_mass = Some(v().parse().expect("moe-mass")),
             "--moe-renorm-k2" => o.moe_renorm_k2 = Some(v().parse().expect("moe-renorm-k2")),
             "--moe-renorm-damp" => o.moe_renorm_damp = Some(v().parse().expect("moe-renorm-damp")),
+            "--moe-sticky" => o.moe_sticky = Some(v().parse().expect("moe-sticky")),
             "--dn-q4" => o.dn_q4 = true,
             "--dn-q4-wht" => { o.dn_q4 = true; o.dn_q4_wht = true; }
             "--ws-patch" => { o.ws_patch = v(); o.spec_explicit = true; }
@@ -399,8 +400,12 @@ fn apply_turbo_opts(
     ds.accept_policy = pol;
     ds.draft_temp_scale = dt;
     eng.verify_moe.set(moe);
+    if let Some(eps) = o.moe_sticky {
+        let u = (eps / 0.005f32).round().clamp(0.0, 255.0) as u8;
+        eng.moe_sticky_eps_u8.set(u);
+    }
     if let Some(p) = pool { p.verify_moe = moe; }
-    eng.n_pass_override.set(o.n_pass.clamp(1, engine::N_PASS));
+    eng.n_pass_override.set(o.n_pass.clamp(1, eng.max_passes));
     let resolved_default_patch = default_ws_patch.map(|dp| {
         let fname = std::path::Path::new(dp).file_name().and_then(|s| s.to_str()).unwrap_or("ws_2pass_p0_loopcd.ipatch");
         models::find_sidecar(&[fname]).unwrap_or_else(|| dp.to_string())
@@ -506,6 +511,8 @@ fn apply_think_compress_opts(o: &Opts, eng: &Engine, tk: &Tokenizer) -> Option<S
                 think_id,
                 end_msg_id,
                 text_id,
+                dyn_mode: false,
+                extend_scale: 0.0,
             });
             eprintln!(
                 "[inkling] enabled Thinking-Only L17 compression ({}, scale={:.2}, dir=`{src}`, 0.000% outside thinking)",
