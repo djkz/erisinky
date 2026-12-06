@@ -398,7 +398,9 @@ struct ScoreArgs { uint pages; uint nq; };
 kernel void k_bank_lse(device const half* kb [[buffer(0)]], device const half* qc [[buffer(1)]],
                        device float* lse [[buffer(2)]], constant LseArgs& a [[buffer(3)]],
                        uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                       uint ntg [[threads_per_threadgroup]]) {
+                       uint2 ntg2 [[threads_per_threadgroup]]) {
+    // Metal wants the grid-position attributes all scalar or all the same vector width: tgp is uint2.
+    const uint ntg = ntg2.x;
     threadgroup half4 ks[64 * 32];
     const uint page = tgp.x, g = tgp.y;
     const uint t0 = page * 64;
