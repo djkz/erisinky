@@ -497,6 +497,8 @@ pub struct DSpark {
     pub total_vram_bytes: usize,
     pub first_ingested_pos: usize,
     pub ingested_pos: usize,
+    /// `[4][ctx_chunk_cap][E]` f16 staging for `ingest_context_kv_host`, made on first use.
+    paste_stage: Option<Buf>,
 }
 
 impl DSpark {
@@ -810,6 +812,7 @@ impl DSpark {
             total_vram_bytes: total_vram,
             first_ingested_pos: usize::MAX,
             ingested_pos: 0,
+            paste_stage: None,
         })
     }
 
@@ -1289,6 +1292,30 @@ impl DSpark {
             cb.commit();
             cb.waitUntilCompleted();
             done += chunk;
+        }
+    }
+
+    /// `ingest_context_kv` of taps held in host memory (`[4][n_toks][E]` f16, a pasted block's), without `f_rnn`:
+    /// each chunk is copied into one reused chunk-sized staging buffer, so no block-sized buffer is made per call.
+    pub fn ingest_context_kv_host(&mut self, eng: &Engine, taps: &[u16], n_toks: usize, p0: usize) {
+        assert_eq!(taps.len(), 4 * n_toks * E, "ingest_context_kv_host: taps are [4][n_toks][E]");
+        let cap = self.ctx_chunk_cap;
+        let stage = self.paste_stage.get_or_insert_with(|| eng.gpu.buffer(4 * cap * E * 2)).clone();
+        let dst = stage.contents().as_ptr() as *mut u16;
+        let mut done = 0usize;
+        while done < n_toks {
+            let t = (n_toks - done).min(cap);
+            // `[4][t][E]`: the tap stride is the chunk's own length, as `prefill_dense_append_with_dspark_taps` stages.
+            for tap in 0..4 {
+                unsafe { std::ptr::copy_nonoverlapping(taps.as_ptr().add((tap * n_toks + done) * E), dst.add(tap * t * E), t * E) };
+            }
+            let cb = eng.gpu.cmd();
+            let e = Enc::new(&cb);
+            self.encode_ingest_context_kv_chunk(&e, &stage, t, 0, t, p0 + done, false);
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            done += t;
         }
     }
 

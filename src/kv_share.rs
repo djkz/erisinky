@@ -3757,11 +3757,7 @@ pub fn paste_zero_rope_block(
         eng.mirror_pass_kv_cs_range(cur_pos, len, pack_loops - 1, n_loops, true);
     }
     laps.lap("mirror");
-    let tbuf = eng.gpu.buffer_with(unsafe {
-        std::slice::from_raw_parts(blk.dspark_taps.as_ptr() as *const u8, blk.dspark_taps.len() * 2)
-    });
-    laps.lap("taps_buf");
-    ds.ingest_context_kv(eng, &tbuf, len, 0, len, cur_pos, false);
+    ds.ingest_context_kv_host(eng, blk.dspark_taps, len, cur_pos);
     laps.lap("ingest");
     laps.print();
 }
