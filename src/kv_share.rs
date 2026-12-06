@@ -1321,11 +1321,16 @@ pub(crate) fn extract_swa_kv_range(eng: &Engine, pos0: usize, len: usize) -> Vec
 
 /// Write Full-attention KV slice `[n_full][2][NKV][len][HD]` into `eng.kv_full` at `[pos0 .. pos0 + len)`.
 pub(crate) fn write_full_kv_range(eng: &Engine, pos0: usize, len: usize, data: &[u16]) {
+    write_full_kv_slots(eng, pos0, len, data, &|_| true);
+}
+
+/// `write_full_kv_range` of the slots `keep` accepts.
+fn write_full_kv_slots(eng: &Engine, pos0: usize, len: usize, data: &[u16], keep: &dyn Fn(usize) -> bool) {
     let full_slots: Vec<usize> = (0..eng.n_slot).filter(|&s| !eng.slot_kind[s].0).collect();
     let cap = eng.full_cap.get();
     let kv = eng.kv_full.borrow();
     let dst = kv.contents().as_ptr() as *mut u16;
-    for (fi, &slot) in full_slots.iter().enumerate() {
+    for (fi, &slot) in full_slots.iter().enumerate().filter(|(_, &s)| keep(s)) {
         let (_, _, kb, vb, _) = eng_kv_slot_bases(eng, slot);
         for (is_v, base) in [(0usize, kb), (1usize, vb)] {
             for g in 0..NKV {
@@ -1342,11 +1347,16 @@ pub(crate) fn write_full_kv_range(eng: &Engine, pos0: usize, len: usize, data: &
 /// Write SWA KV slice `[n_swa][2][NKV][len][HD]` into `eng.kv_swa` at ring positions `(pos0 + i) % swa_cap`.
 /// CRITICAL: Properly realigns ring indices when Agent `i` has prefix length `L_i != L_0`!
 pub(crate) fn write_swa_kv_range(eng: &Engine, pos0: usize, len: usize, data: &[u16]) {
+    write_swa_kv_slots(eng, pos0, len, data, &|_| true);
+}
+
+/// `write_swa_kv_range` of the slots `keep` accepts.
+fn write_swa_kv_slots(eng: &Engine, pos0: usize, len: usize, data: &[u16], keep: &dyn Fn(usize) -> bool) {
     let swa_slots: Vec<usize> = (0..eng.n_slot).filter(|&s| eng.slot_kind[s].0).collect();
     let cap = eng.swa_cap.get();
     let kv = eng.kv_swa.borrow();
     let dst = kv.contents().as_ptr() as *mut u16;
-    for (si, &slot) in swa_slots.iter().enumerate() {
+    for (si, &slot) in swa_slots.iter().enumerate().filter(|(_, &s)| keep(s)) {
         let (_, _, kb, vb, _) = eng_kv_slot_bases(eng, slot);
         for (is_v, base) in [(0usize, kb), (1usize, vb)] {
             for g in 0..NKV {
@@ -3379,8 +3389,6 @@ impl MappedZrk {
         if ptr == libc::MAP_FAILED {
             return None;
         }
-        // Start reading the whole file now; the paste's copies then mostly find it in memory.
-        unsafe { libc::madvise(ptr, len, libc::MADV_WILLNEED) };
         let mut m = MappedZrk { ptr: ptr as *mut u8, len, off: [0; 6], swa_tail_len: 0 };
         let raw = unsafe { std::slice::from_raw_parts(m.ptr, len) };
         let u = |off: usize| u64::from_le_bytes(raw[off..off + 8].try_into().unwrap()) as usize;
@@ -3721,6 +3729,18 @@ pub fn prefill_or_paste_segmented_with_pack_depth(
     (next_tok, cur_pos - start_pos, pasted_toks, cached_new_toks, all_toks)
 }
 
+/// Start reading `b` now (`MADV_WILLNEED`): for a mapped block the kernel fetches it while the paste copies what
+/// it asked for first. Advisory, and a no-op for memory already resident.
+fn willneed<T>(b: &[T]) {
+    if b.is_empty() {
+        return;
+    }
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let a = b.as_ptr() as usize / page * page;
+    let e = b.as_ptr() as usize + std::mem::size_of_val(b);
+    unsafe { libc::madvise(a as *mut libc::c_void, e - a, libc::MADV_WILLNEED) };
+}
+
 /// Paste a cached block at `cur_pos`: its tokens, full-attention K/V, the sliding-window tail, the conv state at its
 /// end (the whole `cs` buffer, every slot), then mirror pass `pack_loops - 1` up to `n_loops` and re-ingest DSpark's
 /// context K/V from the stored taps at the new positions. No logits and no `f_rnn` update: the caller feeds at least
@@ -3736,14 +3756,34 @@ pub fn paste_zero_rope_block(
     let len = blk.toks.len();
     let mut laps = Laps::new("paste");
     laps.note(|| format!("pos={cur_pos} len={len} full_cap={}", eng.full_cap.get()));
+    // The mirror below rewrites the loop slots of passes `pack_loops..n_loops` from pass `pack_loops - 1`, at the same
+    // positions the block covers: their bytes in the block are neither read nor written.
+    let mut mirrored = vec![false; eng.n_slot];
+    for pass in pack_loops.max(1)..n_loops {
+        for ip in LOOP_START..LOOP_END {
+            mirrored[crate::engine::slot_of(pass, ip)] = true;
+        }
+    }
+    let keep = |s: usize| !mirrored[s];
+    // Ask for every section the paste reads up front, so a mapped block's file is read ahead of the copies.
+    let (full_run, swa_run) = (2 * NKV * len * HD, 2 * NKV * blk.swa_tail_len * HD);
+    let kinds = |swa: bool| (0..eng.n_slot).filter(move |&s| eng.slot_kind[s].0 == swa);
+    for (fi, _) in kinds(false).enumerate().filter(|&(_, s)| keep(s)) {
+        willneed(&blk.full_kv[fi * full_run..(fi + 1) * full_run]);
+    }
+    for (si, _) in kinds(true).enumerate().filter(|&(_, s)| keep(s)) {
+        willneed(&blk.swa_tail_kv[si * swa_run..(si + 1) * swa_run]);
+    }
+    willneed(blk.end_cs);
+    willneed(blk.dspark_taps);
     eng.reserve(cur_pos + len + 64, true);
     laps.lap("reserve");
     eng.set_tokens(cur_pos, &blk.toks);
-    write_full_kv_range(eng, cur_pos, len, &blk.full_kv);
+    write_full_kv_slots(eng, cur_pos, len, &blk.full_kv, &keep);
     laps.lap("full");
     let tail_pos = cur_pos + len.saturating_sub(blk.swa_tail_len);
     if blk.swa_tail_len > 0 {
-        write_swa_kv_range(eng, tail_pos, blk.swa_tail_len, &blk.swa_tail_kv);
+        write_swa_kv_slots(eng, tail_pos, blk.swa_tail_len, &blk.swa_tail_kv, &keep);
     }
     unsafe {
         std::ptr::copy_nonoverlapping(
@@ -3823,6 +3863,12 @@ pub fn pack_zero_rope_block(
 #[cfg(test)]
 mod zrk_tests {
     use super::*;
+
+    #[test]
+    fn vm_counters_read_the_system_counters() {
+        // Zeros would mean the call failed, and every step would read as free of memory pressure.
+        assert!(vm_counters()[0] > 0, "no pageins since boot: host_statistics64 failed");
+    }
 
     #[test]
     fn ring_runs_cover_each_position_at_its_row_in_order() {
