@@ -477,8 +477,10 @@ impl Inkling {
         }
         let ctx = cfg.ctx.max(EXT).div_ceil(64) * 64;
         let eng = Engine::load_with_passes(&cfg.model, ctx, false, Some(5));
-        // Pin the sliding-window rings at their final size so `snapshot`/`restore` always copy the same layout.
-        eng.reserve(EXT.min(eng.max_ctx), false);
+        // Pin the K/V buffers at their final size: the sliding-window rings so `snapshot`/`restore` always copy the
+        // same layout, the full-attention rows so no feed ever regrows them. A regrow allocates a new buffer and
+        // copies every position before it (~48 KB each): 3.3 GB at 68K, on every paste that crosses the capacity.
+        eng.reserve(eng.max_ctx, false);
         let tk = Tokenizer::load(&eng.g);
         let ds = match &cfg.dspark {
             Some(p) => Some(DSpark::load(&eng, p, ctx, true)?),
