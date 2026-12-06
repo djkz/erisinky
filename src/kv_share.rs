@@ -1474,6 +1474,136 @@ pub(crate) fn paste_rows_host(
     }
 }
 
+/// One copy of a mount (`plan_mount`): `len` bytes from byte `src` of a block's `.zrk` file (zeros when `None`) to byte
+/// `dst` of the full-attention buffer, or of the sliding-window buffer when `swa`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MountOp {
+    pub swa: bool,
+    pub src: Option<usize>,
+    pub dst: usize,
+    pub len: usize,
+}
+
+/// Where a block's sections sit in its `.zrk` file (`MappedZrk::off`): its rows, stored tail rows, and the slots of
+/// each kind its full K/V and tail hold.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ZrkLayout {
+    pub n: usize,
+    pub tail: usize,
+    pub full_off: usize,
+    pub swa_off: usize,
+    pub taps_off: usize,
+    pub full_slots: usize,
+    pub swa_slots: usize,
+}
+
+/// Per engine slot, the slot of a block packed at `pack_loops` whose K/V it gets when pasted at depth `n_loops`: itself,
+/// or for the loop slots of passes `pack_loops..n_loops` (`mirrored_slots`), the same layer's slot of pass
+/// `pack_loops - 1`, which the mirror copies them from.
+pub(crate) fn paste_sources(n_slot: usize, n_loops: usize, pack_loops: usize) -> Vec<usize> {
+    let mut src: Vec<usize> = (0..n_slot).collect();
+    let pack = pack_loops.max(1);
+    for pass in pack..n_loops {
+        for ip in LOOP_START..LOOP_END {
+            src[crate::engine::slot_of(pass, ip)] = crate::engine::slot_of(pack - 1, ip);
+        }
+    }
+    src
+}
+
+/// The K/V copies of mounting `parts` (a block, its rows, and the block slot each engine slot takes: `paste_sources` of
+/// the block's pack depth) at positions from `p0` on, one list per part: what `paste_rows_host` of each part and then
+/// the mirror of its slots leave in the buffers, as copies from the files.
+/// - Full-attention rows: one copy per part, slot, K/V and group.
+/// - Sliding-window rows: only the mount's last `swa_cap` positions, which are all a ring keeps; every earlier row's
+///   ring row is rewritten by a later part. Split at the wrap and at the start of the stored tail: tail rows are
+///   copied, the rows before it zeroed.
+///
+/// No two copies write the same byte, so they may run in any order. In bytes, fp16. Conv state, tokens and DSpark are
+/// not here. `Err` when a block's slot counts are not the engine's.
+pub(crate) fn plan_mount(
+    kv: &KvHost,
+    parts: &[(ZrkLayout, std::ops::Range<usize>, &[usize])],
+    p0: usize,
+) -> Result<Vec<Vec<MountOp>>, String> {
+    let (full, swa) = (kv.slots(false), kv.slots(true));
+    let total: usize = parts.iter().map(|p| p.1.len()).sum();
+    let ring_from = (p0 + total).saturating_sub(kv.swa_cap);
+    let row = HD * 2;
+    let mut out = Vec::with_capacity(parts.len());
+    let mut pos = p0;
+    for (blk, r, src_of) in parts {
+        let (n, tl) = (blk.n, blk.tail);
+        assert!(r.start <= r.end && r.end <= n && tl <= n, "plan_mount: rows {r:?} of a {n}-row block, tail {tl}");
+        if blk.full_slots != full.len() || (tl > 0 && blk.swa_slots != swa.len()) {
+            return Err(format!(
+                "plan_mount: the block holds {} full-attention and {} sliding-window slots, the engine has {} and {}",
+                blk.full_slots,
+                blk.swa_slots,
+                full.len(),
+                swa.len()
+            ));
+        }
+        let mut ops = Vec::new();
+        for &s in &full {
+            let si = kv.slot_kind[src_of[s]];
+            if si.0 {
+                return Err(format!("plan_mount: full-attention slot {s} sourced from sliding-window slot {}", src_of[s]));
+            }
+            let (kb, vb, cap) = kv.bases(s);
+            for (is_v, base) in [(0usize, kb), (1usize, vb)] {
+                for g in 0..NKV {
+                    let src = blk.full_off + (((si.1 * 2 + is_v) * NKV + g) * n + r.start) * row;
+                    ops.push(MountOp { swa: false, src: Some(src), dst: (base + (g * cap + pos) * HD) * 2, len: r.len() * row });
+                }
+            }
+        }
+        // Rows of this range that end up in the ring.
+        let r0 = r.start.max(r.end.saturating_sub(kv.swa_cap)).max((r.start + ring_from).saturating_sub(pos)).min(r.end);
+        let tail0 = n - tl;
+        for &s in &swa {
+            let si = kv.slot_kind[src_of[s]];
+            if !si.0 {
+                return Err(format!("plan_mount: sliding-window slot {s} sourced from full-attention slot {}", src_of[s]));
+            }
+            let (kb, vb, cap) = kv.bases(s);
+            for (is_v, base) in [(0usize, kb), (1usize, vb)] {
+                for g in 0..NKV {
+                    let t_base = blk.swa_off + ((si.1 * 2 + is_v) * NKV + g) * tl * row;
+                    for (i, ring_row, k) in crate::engine::ring_runs(pos + r0 - r.start, r.end - r0, cap) {
+                        let (ra, rb) = (r0 + i, r0 + i + k);
+                        let dst = |rr: usize| (base + (g * cap + ring_row + rr - ra) * HD) * 2;
+                        let mid = tail0.clamp(ra, rb);
+                        if mid > ra {
+                            ops.push(MountOp { swa: true, src: None, dst: dst(ra), len: (mid - ra) * row });
+                        }
+                        if rb > mid {
+                            let src = t_base + (mid - tail0) * row;
+                            ops.push(MountOp { swa: true, src: Some(src), dst: dst(mid), len: (rb - mid) * row });
+                        }
+                    }
+                }
+            }
+        }
+        out.push(ops);
+        pos += r.len();
+    }
+    Ok(out)
+}
+
+/// Run `ops` on the host: copies from `file` (a block's whole `.zrk` file, mapped) into `kv`'s buffers.
+pub(crate) fn run_mount_ops_host(kv: &KvHost, file: *const u8, ops: &[MountOp]) {
+    for op in ops {
+        let dst = if op.swa { kv.swa as *mut u8 } else { kv.full as *mut u8 };
+        unsafe {
+            match op.src {
+                Some(s) => std::ptr::copy_nonoverlapping(file.add(s), dst.add(op.dst), op.len),
+                None => std::ptr::write_bytes(dst.add(op.dst), 0, op.len),
+            }
+        }
+    }
+}
+
 /// Overlay sparse exact-agent diff positions onto `eng.kv_full` and `eng.kv_swa` (for positions in live SWA tail).
 fn overlay_sparse_diffs_into_engine(
     eng: &Engine,
@@ -3521,6 +3651,21 @@ impl MappedZrk {
             bytes_used: self.len - 56,
         }
     }
+
+    /// The sections `plan_mount` copies from, as offsets into the file.
+    pub(crate) fn layout(&self) -> ZrkLayout {
+        let (n, tail) = ((self.off[1] - self.off[0]) / 4, self.swa_tail_len);
+        let per_slot = |rows: usize| (2 * NKV * rows * HD * 2).max(1);
+        ZrkLayout {
+            n,
+            tail,
+            full_off: self.off[1],
+            swa_off: self.off[2],
+            taps_off: self.off[4],
+            full_slots: (self.off[2] - self.off[1]) / per_slot(n),
+            swa_slots: (self.off[3] - self.off[2]) / per_slot(tail),
+        }
+    }
 }
 
 enum ZrkEntry {
@@ -4010,6 +4155,7 @@ mod zrk_tests {
     }
 
     /// Host K/V buffers of a small synthetic layout: full and sliding-window slots interleaved, small capacities.
+    #[derive(Clone)]
     struct Host {
         slot_kind: Vec<(bool, usize)>,
         full_cap: usize,
@@ -4022,8 +4168,10 @@ mod zrk_tests {
     impl Host {
         /// Filled with the same garbage for the same seed, so untouched bytes compare too.
         fn new(seed: u64) -> Host {
-            let slot_kind = vec![(true, 0), (false, 0), (true, 1), (true, 2), (false, 1)];
-            let (full_cap, swa_cap) = (1024, 64);
+            Host::with(vec![(true, 0), (false, 0), (true, 1), (true, 2), (false, 1)], 1024, 64, seed)
+        }
+
+        fn with(slot_kind: Vec<(bool, usize)>, full_cap: usize, swa_cap: usize, seed: u64) -> Host {
             let n_full = slot_kind.iter().filter(|k| !k.0).count();
             let n_swa = slot_kind.len() - n_full;
             let mut st = seed;
@@ -4071,8 +4219,20 @@ mod zrk_tests {
         let val = |sec: usize, s: usize, v: usize, g: usize, r: usize, d: usize| {
             (sec * 40_000 + s * 9_001 + v * 4_001 + g * 501 + r * 7 + d) as u16 | 1
         };
+        block_of(n, tail, 2, 3, &val)
+    }
+
+    /// A block of `n` rows for a layout of `nf` full and `ns` sliding-window slots, each value `val(section, slot, K/V,
+    /// group, row, dimension)`.
+    fn block_of(
+        n: usize,
+        tail: usize,
+        nf: usize,
+        ns: usize,
+        val: &dyn Fn(usize, usize, usize, usize, usize, usize) -> u16,
+    ) -> CachedZeroRopeKv {
         let mut full_kv = Vec::new();
-        for s in 0..2 {
+        for s in 0..nf {
             for v in 0..2 {
                 for g in 0..NKV {
                     for r in 0..n {
@@ -4082,7 +4242,7 @@ mod zrk_tests {
             }
         }
         let mut swa_tail_kv = Vec::new();
-        for s in 0..3 {
+        for s in 0..ns {
             for v in 0..2 {
                 for g in 0..NKV {
                     for r in n - tail..n {
@@ -4144,5 +4304,155 @@ mod zrk_tests {
             assert_eq!(h.ring_row(slot, 0, 6, 700 + r - 250), &want[..], "tail row {r} of slot {slot}");
         }
         assert_eq!(h.cs, blk.end_cs, "end conv state not pasted");
+    }
+
+    /// The engine's slot layout at 5 passes: sliding-window except layers 5, 11, 17 and 23.
+    fn real_slot_kind() -> Vec<(bool, usize)> {
+        let n_slot = N_PHYS + 4 * (LOOP_END - LOOP_START);
+        let (mut nf, mut ns) = (0, 0);
+        (0..n_slot)
+            .map(|s| {
+                let phys = if s < N_PHYS { s } else { LOOP_START + (s - N_PHYS) % (LOOP_END - LOOP_START) };
+                if phys % 6 == 5 {
+                    nf += 1;
+                    (false, nf - 1)
+                } else {
+                    ns += 1;
+                    (true, ns - 1)
+                }
+            })
+            .collect()
+    }
+
+    /// `Engine::mirror_pass_kv_cs_range`'s K/V part over host buffers.
+    fn mirror_host(kv: &KvHost, p0: usize, count: usize, src_pass: usize, loops: usize) {
+        use crate::engine::{ring_runs, slot_of};
+        for ip in LOOP_START..LOOP_END {
+            let s = slot_of(src_pass, ip);
+            let swa = kv.slot_kind[s].0;
+            let (skb, svb, cap) = kv.bases(s);
+            let base = if swa { kv.swa } else { kv.full };
+            let (from, n, ring) = if swa {
+                let n = count.min(cap);
+                (p0 + count - n, n, cap)
+            } else {
+                (p0, count, usize::MAX)
+            };
+            for pass in src_pass + 1..loops {
+                let (dkb, dvb, _) = kv.bases(slot_of(pass, ip));
+                for g in 0..NKV {
+                    for (_, row, k) in ring_runs(from, n, ring) {
+                        for (s, d) in [(skb, dkb), (svb, dvb)] {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    base.add(s + (g * cap + row) * HD),
+                                    base.add(d + (g * cap + row) * HD),
+                                    k * HD,
+                                )
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn mirrored_by(src_of: &[usize]) -> Vec<bool> {
+        src_of.iter().enumerate().map(|(s, &f)| f != s).collect()
+    }
+
+    #[test]
+    fn a_mount_plan_run_as_copies_leaves_what_the_host_paste_and_mirror_leave() {
+        let kinds = real_slot_kind();
+        let (nf, ns) = (kinds.iter().filter(|k| !k.0).count(), kinds.iter().filter(|k| k.0).count());
+        assert_eq!((nf, ns), (12, 60));
+        let mix = |sec: usize, s: usize, v: usize, g: usize, r: usize, d: usize| {
+            let mut x = (((((sec * 97 + s) * 3 + v) * 11 + g) * 4099 + r) * 131 + d) as u64;
+            x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            ((x >> 40) as u16) | 1
+        };
+        let dir = std::env::temp_dir().join(format!("zrk-mount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Block 0: a tail of 80 of 300 rows; block 1: its tail is every row.
+        let mut maps = Vec::new();
+        for (i, (n, tail)) in [(300usize, 80usize), (200, 200)].into_iter().enumerate() {
+            let key = (0x5150 + i as u64, kinds.len(), 1);
+            ZeroRopeKvCache::with_disk_dir(1 << 30, &dir).insert(key, block_of(n, tail, nf, ns, &|a, b, c, d, e, f| mix(a + 2 * i, b, c, d, e, f)));
+            maps.push(MappedZrk::open(&dir.join(format!("{:016x}_s{}_l1.zrk", key.0, kinds.len()))).expect("mapped"));
+        }
+        let lay: Vec<ZrkLayout> = maps.iter().map(|m| m.layout()).collect();
+        assert_eq!((lay[0].n, lay[0].tail, lay[0].full_slots, lay[0].swa_slots), (300, 80, nf, ns));
+        assert_eq!((lay[1].n, lay[1].tail), (200, 200));
+        let cases: Vec<(usize, Vec<(usize, std::ops::Range<usize>)>)> = vec![
+            // More rows than the ring: only the last 64 positions reach it, across a range boundary and the wrap.
+            (301, vec![(0, 10..50), (1, 0..30), (0, 230..300), (1, 150..200)]),
+            // Fewer rows than the ring: every range's ring rows, the tail's and the zeroed.
+            (100, vec![(0, 200..225), (1, 5..20), (0, 290..300)]),
+            // One range longer than the ring, ending mid-block.
+            (7, vec![(0, 0..150)]),
+        ];
+        let fresh = Host::with(kinds.clone(), 512, 64, 3);
+        for (p0, ranges) in cases {
+            // Loop depth, and each block's pack depth.
+            for (loops, packs) in [(4usize, [1usize, 1]), (4, [2, 2]), (4, [1, 3]), (5, [5, 5]), (1, [1, 1])] {
+                let what = format!("p0={p0} ranges={ranges:?} loops={loops} packs={packs:?}");
+                let src_of: Vec<Vec<usize>> = packs.iter().map(|&p| paste_sources(kinds.len(), loops, p)).collect();
+                let (mut host, mut plan) = (fresh.clone(), fresh.clone());
+                // Today's paste: each range's rows of the slots it keeps, then the mirror of the rest.
+                let mut pos = p0;
+                for (b, r) in &ranges {
+                    let (blk, pack) = (maps[*b].as_ref(), packs[*b]);
+                    let mirrored = mirrored_by(&src_of[*b]);
+                    paste_rows_host(&host.kv(), blk, r.start, r.end, pos, &|s| !mirrored[s], false);
+                    if pack < loops {
+                        mirror_host(&host.kv(), pos, r.len(), pack - 1, loops);
+                    }
+                    pos += r.len();
+                }
+                // The plan, run as copies from the mapped files.
+                let parts: Vec<(ZrkLayout, std::ops::Range<usize>, &[usize])> =
+                    ranges.iter().map(|(b, r)| (lay[*b], r.clone(), &src_of[*b][..])).collect();
+                let ops = plan_mount(&plan.kv(), &parts, p0).expect("plan");
+                for ((b, _), o) in ranges.iter().zip(&ops) {
+                    run_mount_ops_host(&plan.kv(), maps[*b].ptr, o);
+                }
+                assert!(host.full == plan.full, "{what}: full-attention K/V differ");
+                assert!(host.swa == plan.swa, "{what}: sliding-window rows differ");
+                assert!(host.full != fresh.full && host.swa != fresh.swa, "{what}: the paste wrote nothing");
+                // Whole rows, 4-byte aligned (a blit's offsets and sizes on macOS), no byte written twice.
+                let mut all: Vec<MountOp> = ops.concat();
+                for op in &all {
+                    assert!(op.len > 0 && op.len % (HD * 2) == 0 && op.dst % 4 == 0 && op.src.is_none_or(|s| s % 4 == 0), "{what}: {op:?}");
+                }
+                all.sort_by_key(|o| (o.swa, o.dst));
+                for w in all.windows(2) {
+                    assert!(w[0].swa != w[1].swa || w[0].dst + w[0].len <= w[1].dst, "{what}: {:?} overlaps {:?}", w[0], w[1]);
+                }
+                // A row block's first copy: slot 5 (full 0), K, group 0, from the block's first range row to `p0`.
+                let first = ops[0][0];
+                assert_eq!(first, MountOp { swa: false, src: Some(lay[ranges[0].0].full_off + ranges[0].1.start * HD * 2), dst: p0 * HD * 2, len: ranges[0].1.len() * HD * 2 });
+            }
+        }
+        // A block of another slot count is refused, not read past.
+        let mut small = lay[0];
+        small.full_slots = 2;
+        let src_of = paste_sources(kinds.len(), 4, 1);
+        assert!(plan_mount(&fresh.clone().kv(), &[(small, 0..10, &src_of[..])], 0).is_err());
+        drop(maps);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paste_sources_send_each_mirrored_loop_slot_to_its_layer_at_the_pack_depth() {
+        use crate::engine::slot_of;
+        let n_slot = N_PHYS + 4 * (LOOP_END - LOOP_START);
+        let src = paste_sources(n_slot, 4, 2);
+        for pass in 0..5 {
+            for ip in 0..N_PHYS {
+                let s = slot_of(pass, ip);
+                let want = if (2..4).contains(&pass) && (LOOP_START..LOOP_END).contains(&ip) { slot_of(1, ip) } else { s };
+                assert_eq!(src[s], want, "pass {pass} layer {ip}");
+            }
+        }
     }
 }
