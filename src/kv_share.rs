@@ -21,10 +21,27 @@ pub fn paste_timing() -> bool {
     *ON.get_or_init(|| std::env::var("ERISINKY_PASTE_TIMING").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
+/// System-wide memory-pressure counters, in pages: (pageins, decompressions, swapins). A GPU fault on a weight page
+/// the kernel dropped is a pagein; a touch of a compressed anonymous page is a decompression.
+fn vm_counters() -> [u64; 3] {
+    unsafe {
+        let mut s: libc::vm_statistics64 = std::mem::zeroed();
+        let mut n = libc::HOST_VM_INFO64_COUNT;
+        #[allow(deprecated)]
+        let host = libc::mach_host_self();
+        if libc::host_statistics64(host, libc::HOST_VM_INFO64, &mut s as *mut _ as libc::host_info64_t, &mut n) != 0 {
+            return [0; 3];
+        }
+        [s.pageins, s.decompressions, s.swapins]
+    }
+}
+
 /// The step times of one call under `paste_timing`, printed as one `[paste-timing] <what> step=ms ... total=ms` line.
-/// Off, it never reads the clock or formats anything.
+/// A step during which the system paged in, decompressed or swapped in adds `<step>_pgin=MB`, `_dcmp=MB`, `_swin=MB`.
+/// Off, it never reads the clock or the counters, and formats nothing.
 pub struct Laps {
     t: Option<(std::time::Instant, std::time::Instant)>,
+    vm: [u64; 3],
     line: String,
 }
 
@@ -32,9 +49,9 @@ impl Laps {
     pub fn new(what: &str) -> Laps {
         if paste_timing() {
             let now = std::time::Instant::now();
-            Laps { t: Some((now, now)), line: format!("[paste-timing] {what}") }
+            Laps { t: Some((now, now)), vm: vm_counters(), line: format!("[paste-timing] {what}") }
         } else {
-            Laps { t: None, line: String::new() }
+            Laps { t: None, vm: [0; 3], line: String::new() }
         }
     }
 
@@ -44,6 +61,15 @@ impl Laps {
             let now = std::time::Instant::now();
             self.line.push_str(&format!(" {name}={:.1}", (now - *last).as_secs_f64() * 1e3));
             *last = now;
+            let vm = vm_counters();
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+            for (i, tag) in ["pgin", "dcmp", "swin"].iter().enumerate() {
+                let d = vm[i].saturating_sub(self.vm[i]);
+                if d > 0 {
+                    self.line.push_str(&format!(" {name}_{tag}={}", (d * page) >> 20));
+                }
+            }
+            self.vm = vm;
         }
     }
 
