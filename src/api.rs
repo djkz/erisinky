@@ -9,6 +9,7 @@
 //! are in DSpark). `generate` takes an anchor token that sits, unfed, at `fed()`; it emits the anchor first through
 //! `on_token` and returns the token it stopped on as `pending` (emitted, not yet fed), exactly like `SpecStats`.
 
+pub use crate::bank::{BankKeys, BlockRef, PAGE as BANK_PAGE};
 use crate::dspark::{self, DSpark, L17CtrlCfg, L17CtrlState, L17Event};
 use crate::engine::{slot_of, Engine, ThinkSteerCfg, VerifyMoeOpt, E, EXT, HD, LOOP_END, LOOP_START, NKV, N_PHYS};
 use crate::kv_share::{self, ZeroRopeKvCache};
@@ -210,6 +211,8 @@ pub struct Inkling {
     /// Most tokens after a splice's edit it recomputes (`EXT` unless `set_splice_seam`).
     seam_cap: usize,
     splice_debug: SpliceDebug,
+    /// While a query capture is armed (`capture_next`): the engine's tail-trimming switch to put back after it.
+    capture_tail: Option<bool>,
 }
 
 /// Probe switches for bisecting `splice`; all off in use.
@@ -430,6 +433,19 @@ pub struct Pasted {
     pub prefilled: usize,
 }
 
+/// What `paste_ranges` fed: the ranges' tokens, in order.
+#[derive(Clone, Debug)]
+pub struct PastedRanges {
+    pub toks: Vec<u32>,
+    pub ms: f64,
+}
+
+/// Map the slot-0 keys of the `.zrk` blocks at `paths` (a memory bank's slabs, in order) for `Inkling::score_last` and
+/// `Inkling::paste_ranges`.
+pub fn bank_keys<P: AsRef<std::path::Path>>(paths: &[P]) -> Result<BankKeys, String> {
+    BankKeys::open(paths)
+}
+
 const L17_ASSET: &str = "varloop_think_effort_l17.f32";
 
 fn l17_path() -> Result<String, String> {
@@ -517,6 +533,7 @@ impl Inkling {
             splices: Vec::new(),
             seam_cap: EXT,
             splice_debug: SpliceDebug::default(),
+            capture_tail: None,
         };
         let info = ink.apply_policy(&cfg.policy)?;
         Ok((ink, info))
@@ -828,6 +845,135 @@ impl Inkling {
     /// Replace the paste cache (default: in memory, `ZRK_CACHE_BYTES`), e.g. with one backed by a `.zrk` directory.
     pub fn set_kv_cache(&mut self, cache: ZeroRopeKvCache) {
         self.zrk = cache;
+    }
+
+    // ----------------------------------------------------------------------------------------------- memory banks
+
+    /// Capture the queries of the next `n` positions fed (every full-attention slot), for `score_last`. Tail trimming
+    /// is off until then (a trimmed layer computes no queries for most rows). Needs the fp16 K/V and attention path.
+    pub fn capture_next(&mut self, n: usize) -> Result<(), String> {
+        if self.eng.kv8 || !self.eng.hgemm {
+            return Err("query capture needs the fp16 K/V cache and the fp16 attention path".into());
+        }
+        if n == 0 {
+            return Err("capture_next: no positions".into());
+        }
+        self.capture_tail.get_or_insert(self.eng.tail.get());
+        self.eng.tail.set(false);
+        self.eng.qcap_alloc_at(self.fed(), n);
+        Ok(())
+    }
+
+    /// Drop the query capture and put tail trimming back. Every later prefill past the captured positions would
+    /// trip the capture's bounds, so `score_last` always ends here.
+    pub fn capture_free(&mut self) {
+        self.eng.qcap_free();
+        if let Some(t) = self.capture_tail.take() {
+            self.eng.tail.set(t);
+        }
+    }
+
+    /// The captured rows of the last `n_last` fed tokens: (capture buffer, its rows, the first row).
+    fn captured(&self, n_last: usize) -> Result<(crate::metal::Buf, usize, usize), String> {
+        let (buf, ncap) = self.eng.qcap_buf().ok_or("score_last: no query capture (capture_next first)")?;
+        let (base, fed) = (self.eng.qcap_base.get(), self.fed());
+        if n_last == 0 || fed < base + n_last || fed > base + ncap {
+            return Err(format!("score_last: the last {n_last} of {fed} fed are not all in the capture of [{base}, {})", base + ncap));
+        }
+        Ok((buf, ncap, fed - n_last - base))
+    }
+
+    /// Per-page scores (`bank::PAGE` tokens, bank order) of the last `n_last` fed tokens' slot-0 queries (layer 5, pass
+    /// 0) over every key of `keys`: each query's exact attention share of each page (softmax over the bank and its
+    /// sink), summed over the queries. On the GPU (the CPU when `INK_BANK_CPU` is set). Frees the capture.
+    pub fn score_last(&mut self, n_last: usize, keys: &BankKeys) -> Result<Vec<f32>, String> {
+        let res = self.captured(n_last).and_then(|(buf, ncap, row0)| {
+            if std::env::var_os("INK_BANK_CPU").is_some() {
+                Ok(keys.score_cpu(&Self::queries(&buf, ncap, row0, n_last)))
+            } else {
+                keys.score_gpu(&self.eng, &buf, ncap, row0, n_last)
+            }
+        });
+        self.capture_free();
+        res
+    }
+
+    /// `score_last` on the GPU and on the CPU, with the milliseconds of each: (gpu, gpu ms, cpu, cpu ms). For checks.
+    pub fn score_last_both(&mut self, n_last: usize, keys: &BankKeys) -> Result<(Vec<f32>, f64, Vec<f32>, f64), String> {
+        let res = self.captured(n_last).and_then(|(buf, ncap, row0)| {
+            let t = Instant::now();
+            let gpu = keys.score_gpu(&self.eng, &buf, ncap, row0, n_last)?;
+            let gpu_ms = t.elapsed().as_secs_f64() * 1e3;
+            let t = Instant::now();
+            let cpu = keys.score_cpu(&Self::queries(&buf, ncap, row0, n_last));
+            Ok((gpu, gpu_ms, cpu, t.elapsed().as_secs_f64() * 1e3))
+        });
+        self.capture_free();
+        res
+    }
+
+    fn queries(buf: &crate::metal::Buf, ncap: usize, row0: usize, n: usize) -> crate::bank::Queries {
+        let cap = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr() as *const u8, buf.length()) };
+        crate::bank::Queries::from_capture(cap, ncap, row0..row0 + n)
+    }
+
+    /// Feed token ranges of bank blocks at `fed()`, in order, their K/V pasted from the files, as `prefill_cached`
+    /// pastes a whole block:
+    /// - full-attention K/V of every row; sliding-window rows from the block's stored tail where it covers them, zero
+    ///   elsewhere; the block's end conv state only when the last range ends at its block's end;
+    /// - the loop slots of passes above the block's pack depth mirrored up to `loops()`;
+    /// - DSpark's context K/V ingested from the block's taps for those rows.
+    ///
+    /// No logits and no DSpark `f_rnn`: feed at least one live token after it before generating (the caller feeds the
+    /// seam live). A whole block pasted this way writes exactly what `prefill_cached`'s paste of it writes.
+    pub fn paste_ranges(&mut self, keys: &BankKeys, ranges: &[(BlockRef, Range<usize>)]) -> Result<PastedRanges, String> {
+        let t0 = Instant::now();
+        if self.eng.kv8 {
+            return Err("paste_ranges: the K/V cache is 8-bit; bank blocks are fp16".into());
+        }
+        let mut n = 0;
+        for (b, r) in ranges {
+            let (blk, _) = keys.block(*b)?;
+            if r.start > r.end || r.end > blk.toks.len() {
+                return Err(format!("paste_ranges: rows {r:?} of block {} ({} rows)", b.0, blk.toks.len()));
+            }
+            n += r.len();
+        }
+        let p0 = self.begin_feed(n)?;
+        let loops = self.loops;
+        let mut toks = Vec::with_capacity(n);
+        let mut pos = p0;
+        for (i, (b, r)) in ranges.iter().enumerate() {
+            if r.is_empty() {
+                continue;
+            }
+            let (blk, pack) = keys.block(*b)?;
+            let pack = pack.clamp(1, loops);
+            let mirrored = kv_share::mirrored_slots(&self.eng, loops, pack);
+            let keep = |s: usize| !mirrored[s];
+            let end_cs = i + 1 == ranges.len() && r.end == blk.toks.len();
+            let rows = blk.toks.len();
+            for fi in 0..blk.full_kv.len() / (2 * NKV * rows * HD) {
+                for kv in 0..2 * NKV {
+                    let o = ((fi * 2 * NKV + kv) * rows + r.start) * HD;
+                    kv_share::willneed(&blk.full_kv[o..o + r.len() * HD]);
+                }
+            }
+            self.eng.reserve(pos + r.len() + 64, true);
+            self.eng.set_tokens(pos, &blk.toks[r.clone()]);
+            kv_share::paste_rows_host(&kv_share::KvHost::of(&self.eng), blk, r.start, r.end, pos, &keep, end_cs);
+            if pack < loops {
+                self.eng.mirror_pass_kv_cs_range(pos, r.len(), pack - 1, loops, end_cs);
+            }
+            if let Some(ds) = self.ds.as_mut().filter(|_| self.use_dspark && !blk.dspark_taps.is_empty()) {
+                ds.ingest_context_kv_host_rows(&self.eng, blk.dspark_taps, rows, r.clone(), pos);
+            }
+            toks.extend_from_slice(&blk.toks[r.clone()]);
+            pos += r.len();
+        }
+        self.apply_loops(self.loops);
+        self.commit_feed(p0, &toks);
+        Ok(PastedRanges { toks, ms: t0.elapsed().as_secs_f64() * 1e3 })
     }
 
     /// Checks a feed of `n` tokens at `fed()`, resets engine and DSpark at position 0, sets the depth. Returns `fed()`.

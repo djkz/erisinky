@@ -1298,16 +1298,23 @@ impl DSpark {
     /// `ingest_context_kv` of taps held in host memory (`[4][n_toks][E]` f16, a pasted block's), without `f_rnn`:
     /// each chunk is copied into one reused chunk-sized staging buffer, so no block-sized buffer is made per call.
     pub fn ingest_context_kv_host(&mut self, eng: &Engine, taps: &[u16], n_toks: usize, p0: usize) {
+        self.ingest_context_kv_host_rows(eng, taps, n_toks, 0..n_toks, p0);
+    }
+
+    /// `ingest_context_kv_host` of rows `rows` of a block's `[4][n_toks][E]` taps, at positions `p0..`.
+    pub fn ingest_context_kv_host_rows(&mut self, eng: &Engine, taps: &[u16], n_toks: usize, rows: std::ops::Range<usize>, p0: usize) {
         assert_eq!(taps.len(), 4 * n_toks * E, "ingest_context_kv_host: taps are [4][n_toks][E]");
+        assert!(rows.end <= n_toks, "ingest_context_kv_host_rows: rows past the block");
+        let (a, n_rows) = (rows.start, rows.len());
         let cap = self.ctx_chunk_cap;
         let stage = self.paste_stage.get_or_insert_with(|| eng.gpu.buffer(4 * cap * E * 2)).clone();
         let dst = stage.contents().as_ptr() as *mut u16;
         let mut done = 0usize;
-        while done < n_toks {
-            let t = (n_toks - done).min(cap);
+        while done < n_rows {
+            let t = (n_rows - done).min(cap);
             // `[4][t][E]`: the tap stride is the chunk's own length, as `prefill_dense_append_with_dspark_taps` stages.
             for tap in 0..4 {
-                unsafe { std::ptr::copy_nonoverlapping(taps.as_ptr().add((tap * n_toks + done) * E), dst.add(tap * t * E), t * E) };
+                unsafe { std::ptr::copy_nonoverlapping(taps.as_ptr().add((tap * n_toks + a + done) * E), dst.add(tap * t * E), t * E) };
             }
             let cb = eng.gpu.cmd();
             let e = Enc::new(&cb);

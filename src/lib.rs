@@ -1,4 +1,5 @@
 pub mod api;
+pub mod bank;
 pub mod batch;
 pub mod engine;
 pub mod gguf;

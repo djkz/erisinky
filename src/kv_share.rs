@@ -1319,22 +1319,58 @@ pub(crate) fn extract_swa_kv_range(eng: &Engine, pos0: usize, len: usize) -> Vec
     out
 }
 
+/// Where a paste writes on the host: the slot layout, the capacities, and the full-attention, sliding-window and
+/// conv-state buffers. Built from an engine (`of`, after any `reserve`: the pointers are the buffers' current ones), or
+/// over plain memory in tests.
+pub(crate) struct KvHost {
+    pub slot_kind: Vec<(bool, usize)>,
+    pub full_cap: usize,
+    pub swa_cap: usize,
+    pub full: *mut u16,
+    pub swa: *mut u16,
+    pub cs: *mut u8,
+    pub cs_len: usize,
+}
+
+impl KvHost {
+    pub(crate) fn of(eng: &Engine) -> KvHost {
+        KvHost {
+            slot_kind: eng.slot_kind.clone(),
+            full_cap: eng.full_cap.get(),
+            swa_cap: eng.swa_cap.get(),
+            full: eng.kv_full.borrow().contents().as_ptr() as *mut u16,
+            swa: eng.kv_swa.borrow().contents().as_ptr() as *mut u16,
+            cs: eng.cs.contents().as_ptr() as *mut u8,
+            cs_len: eng.cs.length(),
+        }
+    }
+
+    /// The slots of one kind (sliding-window or not), in slot order: index `i` of the result is the block's slot `i`.
+    fn slots(&self, swa: bool) -> Vec<usize> {
+        (0..self.slot_kind.len()).filter(|&s| self.slot_kind[s].0 == swa).collect()
+    }
+
+    /// K and V element offsets of `slot` in its buffer, and the slot's capacity (`eng_kv_slot_bases`).
+    fn bases(&self, slot: usize) -> (usize, usize, usize) {
+        let (swa, i) = self.slot_kind[slot];
+        let cap = if swa { self.swa_cap } else { self.full_cap };
+        (i * 2 * NKV * cap * HD, (i * 2 + 1) * NKV * cap * HD, cap)
+    }
+}
+
 /// Write Full-attention KV slice `[n_full][2][NKV][len][HD]` into `eng.kv_full` at `[pos0 .. pos0 + len)`.
 pub(crate) fn write_full_kv_range(eng: &Engine, pos0: usize, len: usize, data: &[u16]) {
-    write_full_kv_slots(eng, pos0, len, data, &|_| true);
+    write_full_kv_slots(&KvHost::of(eng), pos0, len, data, &|_| true);
 }
 
 /// `write_full_kv_range` of the slots `keep` accepts.
-fn write_full_kv_slots(eng: &Engine, pos0: usize, len: usize, data: &[u16], keep: &dyn Fn(usize) -> bool) {
-    let full_slots: Vec<usize> = (0..eng.n_slot).filter(|&s| !eng.slot_kind[s].0).collect();
-    let cap = eng.full_cap.get();
-    let kv = eng.kv_full.borrow();
-    let dst = kv.contents().as_ptr() as *mut u16;
-    for (fi, &slot) in full_slots.iter().enumerate().filter(|(_, &s)| keep(s)) {
-        let (_, _, kb, vb, _) = eng_kv_slot_bases(eng, slot);
+fn write_full_kv_slots(kv: &KvHost, pos0: usize, len: usize, data: &[u16], keep: &dyn Fn(usize) -> bool) {
+    let dst = kv.full;
+    for (fi, &slot) in kv.slots(false).iter().enumerate().filter(|(_, &s)| keep(s)) {
+        let (kb, vb, cap) = kv.bases(slot);
         for (is_v, base) in [(0usize, kb), (1usize, vb)] {
             for g in 0..NKV {
-                let d_off = base as usize + (g * cap + pos0) * HD;
+                let d_off = base + (g * cap + pos0) * HD;
                 let s_off = ((fi * 2 + is_v) * NKV + g) * len * HD;
                 unsafe {
                     std::ptr::copy_nonoverlapping(data.as_ptr().add(s_off), dst.add(d_off), len * HD);
@@ -1347,28 +1383,94 @@ fn write_full_kv_slots(eng: &Engine, pos0: usize, len: usize, data: &[u16], keep
 /// Write SWA KV slice `[n_swa][2][NKV][len][HD]` into `eng.kv_swa` at ring positions `(pos0 + i) % swa_cap`.
 /// CRITICAL: Properly realigns ring indices when Agent `i` has prefix length `L_i != L_0`!
 pub(crate) fn write_swa_kv_range(eng: &Engine, pos0: usize, len: usize, data: &[u16]) {
-    write_swa_kv_slots(eng, pos0, len, data, &|_| true);
+    write_swa_kv_slots(&KvHost::of(eng), pos0, len, data, &|_| true);
 }
 
 /// `write_swa_kv_range` of the slots `keep` accepts.
-fn write_swa_kv_slots(eng: &Engine, pos0: usize, len: usize, data: &[u16], keep: &dyn Fn(usize) -> bool) {
-    let swa_slots: Vec<usize> = (0..eng.n_slot).filter(|&s| eng.slot_kind[s].0).collect();
-    let cap = eng.swa_cap.get();
-    let kv = eng.kv_swa.borrow();
-    let dst = kv.contents().as_ptr() as *mut u16;
-    for (si, &slot) in swa_slots.iter().enumerate().filter(|(_, &s)| keep(s)) {
-        let (_, _, kb, vb, _) = eng_kv_slot_bases(eng, slot);
+fn write_swa_kv_slots(kv: &KvHost, pos0: usize, len: usize, data: &[u16], keep: &dyn Fn(usize) -> bool) {
+    let dst = kv.swa;
+    for (si, &slot) in kv.slots(true).iter().enumerate().filter(|(_, &s)| keep(s)) {
+        let (kb, vb, cap) = kv.bases(slot);
         for (is_v, base) in [(0usize, kb), (1usize, vb)] {
             for g in 0..NKV {
                 let s_base = ((si * 2 + is_v) * NKV + g) * len * HD;
                 for (i, row, k) in crate::engine::ring_runs(pos0, len, cap) {
-                    let d_off = base as usize + (g * cap + row) * HD;
+                    let d_off = base + (g * cap + row) * HD;
                     unsafe {
                         std::ptr::copy_nonoverlapping(data.as_ptr().add(s_base + i * HD), dst.add(d_off), k * HD);
                     }
                 }
             }
         }
+    }
+}
+
+/// The host part of pasting a whole block at `cur_pos` (`paste_zero_rope_block`): its full-attention K/V, its
+/// sliding-window tail, and its end conv state, for the slots `keep` accepts.
+fn paste_block_host(kv: &KvHost, blk: ZeroRopeKvRef<'_>, cur_pos: usize, keep: &dyn Fn(usize) -> bool) {
+    let len = blk.toks.len();
+    write_full_kv_slots(kv, cur_pos, len, blk.full_kv, keep);
+    let tail_pos = cur_pos + len.saturating_sub(blk.swa_tail_len);
+    if blk.swa_tail_len > 0 {
+        write_swa_kv_slots(kv, tail_pos, blk.swa_tail_len, blk.swa_tail_kv, keep);
+    }
+    unsafe { std::ptr::copy_nonoverlapping(blk.end_cs.as_ptr(), kv.cs, blk.end_cs.len().min(kv.cs_len)) };
+}
+
+/// The host part of pasting rows `[a, b)` of a block at `pos` (`Inkling::paste_ranges`), for the slots `keep` accepts:
+/// - full-attention K/V of every row;
+/// - sliding-window rows of the ring's last `swa_cap` positions: the block's own row where its stored tail has it
+///   (the tail is the block's last `swa_tail_len` rows), zero elsewhere (a stale row is worse than none);
+/// - the block's end conv state when `end_cs` (the caller sets it only when `b` is the block's end).
+///
+/// Rows `[0, len)` with `end_cs` write exactly what `paste_block_host` writes.
+pub(crate) fn paste_rows_host(
+    kv: &KvHost,
+    blk: ZeroRopeKvRef<'_>,
+    a: usize,
+    b: usize,
+    pos: usize,
+    keep: &dyn Fn(usize) -> bool,
+    end_cs: bool,
+) {
+    let n = blk.toks.len();
+    assert!(a <= b && b <= n, "paste_rows_host: rows [{a}, {b}) of a {n}-row block");
+    let rows = b - a;
+    for (fi, &slot) in kv.slots(false).iter().enumerate().filter(|(_, &s)| keep(s)) {
+        let (kb, vb, cap) = kv.bases(slot);
+        for (is_v, base) in [(0usize, kb), (1usize, vb)] {
+            for g in 0..NKV {
+                let s_off = (((fi * 2 + is_v) * NKV + g) * n + a) * HD;
+                let d_off = base + (g * cap + pos) * HD;
+                unsafe { std::ptr::copy_nonoverlapping(blk.full_kv.as_ptr().add(s_off), kv.full.add(d_off), rows * HD) };
+            }
+        }
+    }
+    let tl = blk.swa_tail_len;
+    let tail0 = n - tl;
+    for (si, &slot) in kv.slots(true).iter().enumerate().filter(|(_, &s)| keep(s)) {
+        let (kb, vb, cap) = kv.bases(slot);
+        // Only the last `cap` positions stay in the ring.
+        let r0 = a.max(b.saturating_sub(cap));
+        for (is_v, base) in [(0usize, kb), (1usize, vb)] {
+            for g in 0..NKV {
+                let t_base = ((si * 2 + is_v) * NKV + g) * tl * HD;
+                for r in r0..b {
+                    let d_off = base + (g * cap + (pos + r - a) % cap) * HD;
+                    unsafe {
+                        if r >= tail0 {
+                            let s = blk.swa_tail_kv.as_ptr().add(t_base + (r - tail0) * HD);
+                            std::ptr::copy_nonoverlapping(s, kv.swa.add(d_off), HD);
+                        } else {
+                            std::ptr::write_bytes(kv.swa.add(d_off), 0, HD);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if end_cs {
+        unsafe { std::ptr::copy_nonoverlapping(blk.end_cs.as_ptr(), kv.cs, blk.end_cs.len().min(kv.cs_len)) };
     }
 }
 
@@ -3358,11 +3460,11 @@ impl CachedZeroRopeKv {
 /// A `.zrk` file mapped read-only. A paste copies each section once, straight from the page cache into the engine;
 /// held in the cache, its pages are the file's, which the kernel can drop and read back rather than compress.
 /// `.zrk` files are only ever renamed into place or unlinked, never rewritten, so the mapping stays valid.
-struct MappedZrk {
-    ptr: *mut u8,
-    len: usize,
+pub(crate) struct MappedZrk {
+    pub(crate) ptr: *mut u8,
+    pub(crate) len: usize,
     /// Byte offsets of toks, full K/V, sliding-window tail, conv state, taps (and the end).
-    off: [usize; 6],
+    pub(crate) off: [usize; 6],
     swa_tail_len: usize,
 }
 
@@ -3378,7 +3480,7 @@ impl Drop for MappedZrk {
 
 impl MappedZrk {
     /// Map `path` and check its header against its length; `None` for a missing or malformed file.
-    fn open(path: &std::path::Path) -> Option<MappedZrk> {
+    pub(crate) fn open(path: &std::path::Path) -> Option<MappedZrk> {
         use std::os::fd::AsRawFd;
         let f = std::fs::File::open(path).ok()?;
         let len = f.metadata().ok()?.len() as usize;
@@ -3405,7 +3507,7 @@ impl MappedZrk {
         (m.off[5] == len && m.off[4] % 2 == 0).then_some(m)
     }
 
-    fn as_ref(&self) -> ZeroRopeKvRef<'_> {
+    pub(crate) fn as_ref(&self) -> ZeroRopeKvRef<'_> {
         let o = &self.off;
         let sec = |i: usize| unsafe { std::slice::from_raw_parts(self.ptr.add(o[i]), o[i + 1] - o[i]) };
         let u16s = |i: usize| unsafe { std::slice::from_raw_parts(self.ptr.add(o[i]) as *const u16, (o[i + 1] - o[i]) / 2) };
@@ -3731,7 +3833,7 @@ pub fn prefill_or_paste_segmented_with_pack_depth(
 
 /// Start reading `b` now (`MADV_WILLNEED`): for a mapped block the kernel fetches it while the paste copies what
 /// it asked for first. Advisory, and a no-op for memory already resident.
-fn willneed<T>(b: &[T]) {
+pub(crate) fn willneed<T>(b: &[T]) {
     if b.is_empty() {
         return;
     }
@@ -3739,6 +3841,19 @@ fn willneed<T>(b: &[T]) {
     let a = b.as_ptr() as usize / page * page;
     let e = b.as_ptr() as usize + std::mem::size_of_val(b);
     unsafe { libc::madvise(a as *mut libc::c_void, e - a, libc::MADV_WILLNEED) };
+}
+
+/// The slots a paste packed at `pack_loops` leaves to the mirror at depth `n_loops`: the loop slots of passes
+/// `pack_loops..n_loops`, rewritten from pass `pack_loops - 1` at the pasted positions. Their bytes in the block are
+/// neither read nor written.
+pub(crate) fn mirrored_slots(eng: &Engine, n_loops: usize, pack_loops: usize) -> Vec<bool> {
+    let mut mirrored = vec![false; eng.n_slot];
+    for pass in pack_loops.max(1)..n_loops {
+        for ip in LOOP_START..LOOP_END {
+            mirrored[crate::engine::slot_of(pass, ip)] = true;
+        }
+    }
+    mirrored
 }
 
 /// Paste a cached block at `cur_pos`: its tokens, full-attention K/V, the sliding-window tail, the conv state at its
@@ -3756,14 +3871,7 @@ pub fn paste_zero_rope_block(
     let len = blk.toks.len();
     let mut laps = Laps::new("paste");
     laps.note(|| format!("pos={cur_pos} len={len} full_cap={}", eng.full_cap.get()));
-    // The mirror below rewrites the loop slots of passes `pack_loops..n_loops` from pass `pack_loops - 1`, at the same
-    // positions the block covers: their bytes in the block are neither read nor written.
-    let mut mirrored = vec![false; eng.n_slot];
-    for pass in pack_loops.max(1)..n_loops {
-        for ip in LOOP_START..LOOP_END {
-            mirrored[crate::engine::slot_of(pass, ip)] = true;
-        }
-    }
+    let mirrored = mirrored_slots(eng, n_loops, pack_loops);
     let keep = |s: usize| !mirrored[s];
     // Ask for every section the paste reads up front, so a mapped block's file is read ahead of the copies.
     let (full_run, swa_run) = (2 * NKV * len * HD, 2 * NKV * blk.swa_tail_len * HD);
@@ -3779,20 +3887,8 @@ pub fn paste_zero_rope_block(
     eng.reserve(cur_pos + len + 64, true);
     laps.lap("reserve");
     eng.set_tokens(cur_pos, &blk.toks);
-    write_full_kv_slots(eng, cur_pos, len, &blk.full_kv, &keep);
-    laps.lap("full");
-    let tail_pos = cur_pos + len.saturating_sub(blk.swa_tail_len);
-    if blk.swa_tail_len > 0 {
-        write_swa_kv_slots(eng, tail_pos, blk.swa_tail_len, &blk.swa_tail_kv, &keep);
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            blk.end_cs.as_ptr(),
-            eng.cs.contents().as_ptr() as *mut u8,
-            blk.end_cs.len().min(eng.cs.length()),
-        );
-    }
-    laps.lap("swa_cs");
+    paste_block_host(&KvHost::of(eng), blk, cur_pos, &keep);
+    laps.lap("full_swa_cs");
     if pack_loops < n_loops {
         eng.mirror_pass_kv_cs_range(cur_pos, len, pack_loops - 1, n_loops, true);
     }
@@ -3911,5 +4007,142 @@ mod zrk_tests {
         std::fs::write(&p, &bytes[..bytes.len() - 1]).unwrap();
         assert!(ZeroRopeKvCache::with_disk_dir(1 << 20, &dir).get_or_load(key).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Host K/V buffers of a small synthetic layout: full and sliding-window slots interleaved, small capacities.
+    struct Host {
+        slot_kind: Vec<(bool, usize)>,
+        full_cap: usize,
+        swa_cap: usize,
+        full: Vec<u16>,
+        swa: Vec<u16>,
+        cs: Vec<u8>,
+    }
+
+    impl Host {
+        /// Filled with the same garbage for the same seed, so untouched bytes compare too.
+        fn new(seed: u64) -> Host {
+            let slot_kind = vec![(true, 0), (false, 0), (true, 1), (true, 2), (false, 1)];
+            let (full_cap, swa_cap) = (1024, 64);
+            let n_full = slot_kind.iter().filter(|k| !k.0).count();
+            let n_swa = slot_kind.len() - n_full;
+            let mut st = seed;
+            let mut rnd = move || {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (st >> 33) as u16
+            };
+            let full = (0..n_full * 2 * NKV * full_cap * HD).map(|_| rnd()).collect();
+            let swa = (0..n_swa * 2 * NKV * swa_cap * HD).map(|_| rnd()).collect();
+            let cs = (0..96).map(|_| rnd() as u8).collect();
+            Host { slot_kind, full_cap, swa_cap, full, swa, cs }
+        }
+
+        fn kv(&mut self) -> KvHost {
+            KvHost {
+                slot_kind: self.slot_kind.clone(),
+                full_cap: self.full_cap,
+                swa_cap: self.swa_cap,
+                full: self.full.as_mut_ptr(),
+                swa: self.swa.as_mut_ptr(),
+                cs: self.cs.as_mut_ptr(),
+                cs_len: self.cs.len(),
+            }
+        }
+
+        /// Offset of the row of `pos` (`pos % cap` in a ring) of `slot`, K (0) or V (1), group `g`.
+        fn row(&self, slot: usize, is_v: usize, g: usize, pos: usize) -> usize {
+            let (swa, i) = self.slot_kind[slot];
+            let cap = if swa { self.swa_cap } else { self.full_cap };
+            ((i * 2 + is_v) * NKV * cap + g * cap + pos % cap) * HD
+        }
+
+        fn full_row(&self, slot: usize, is_v: usize, g: usize, pos: usize) -> &[u16] {
+            &self.full[self.row(slot, is_v, g, pos)..][..HD]
+        }
+
+        fn ring_row(&self, slot: usize, is_v: usize, g: usize, pos: usize) -> &[u16] {
+            &self.swa[self.row(slot, is_v, g, pos)..][..HD]
+        }
+    }
+
+    /// A block of `n` rows for `Host`'s layout (2 full, 3 sliding-window slots), its tail the last `tail` rows; every
+    /// value tells its section, slot, K/V, group, row and dimension apart.
+    fn host_block(n: usize, tail: usize) -> CachedZeroRopeKv {
+        let val = |sec: usize, s: usize, v: usize, g: usize, r: usize, d: usize| {
+            (sec * 40_000 + s * 9_001 + v * 4_001 + g * 501 + r * 7 + d) as u16 | 1
+        };
+        let mut full_kv = Vec::new();
+        for s in 0..2 {
+            for v in 0..2 {
+                for g in 0..NKV {
+                    for r in 0..n {
+                        full_kv.extend((0..HD).map(|d| val(0, s, v, g, r, d)));
+                    }
+                }
+            }
+        }
+        let mut swa_tail_kv = Vec::new();
+        for s in 0..3 {
+            for v in 0..2 {
+                for g in 0..NKV {
+                    for r in n - tail..n {
+                        swa_tail_kv.extend((0..HD).map(|d| val(1, s, v, g, r, d)));
+                    }
+                }
+            }
+        }
+        let toks: Vec<u32> = (0..n as u32).collect();
+        let end_cs: Vec<u8> = (0..96).map(|i| 200 - i as u8).collect();
+        let bytes_used = full_kv.len() * 2 + swa_tail_kv.len() * 2 + end_cs.len() + n * 4;
+        CachedZeroRopeKv { toks, full_kv, swa_tail_kv, swa_tail_len: tail, end_cs, dspark_taps: Vec::new(), bytes_used }
+    }
+
+    #[test]
+    fn a_whole_block_pasted_as_rows_writes_exactly_what_the_block_paste_writes() {
+        // Shorter than the ring, longer than the tail and the ring, with and without a skipped (mirrored) slot.
+        for (n, tail) in [(40, 40), (300, 80)] {
+            for skip in [None, Some(2usize), Some(4)] {
+                let blk = host_block(n, tail);
+                let keep = |s: usize| Some(s) != skip;
+                let (mut a, mut b) = (Host::new(7), Host::new(7));
+                paste_block_host(&a.kv(), blk.as_ref(), 333, &keep);
+                paste_rows_host(&b.kv(), blk.as_ref(), 0, n, 333, &keep, true);
+                assert!(a.full == b.full, "n={n} skip={skip:?}: full-attention K/V differ");
+                assert!(a.swa == b.swa, "n={n} skip={skip:?}: sliding-window rows differ");
+                assert_eq!(a.cs, b.cs, "n={n} skip={skip:?}: conv state differs");
+                assert_ne!(a.full, Host::new(7).full, "the paste wrote nothing");
+            }
+        }
+    }
+
+    #[test]
+    fn rows_of_a_block_paste_their_kv_the_tail_rows_they_have_and_zero_ring_rows_without_one() {
+        let (n, tail) = (300, 80);
+        let blk = host_block(n, tail);
+        let before = Host::new(9);
+        // Mid-block rows: full rows from the block; the ring's rows for them zero (no stored tail); conv state kept.
+        let mut h = Host::new(9);
+        paste_rows_host(&h.kv(), blk.as_ref(), 10, 50, 500, &|_| true, false);
+        for (slot, fi) in [(1usize, 0usize), (4, 1)] {
+            for r in [10, 33, 49] {
+                let want: Vec<u16> = blk.full_kv[(((fi * 2 + 1) * NKV + 3) * n + r) * HD..][..HD].to_vec();
+                assert_eq!(h.full_row(slot, 1, 3, 500 + r - 10), &want[..], "slot {slot} row {r}");
+            }
+            assert_eq!(h.full_row(slot, 0, 0, 499), before.full_row(slot, 0, 0, 499), "a row before the range moved");
+            assert_eq!(h.full_row(slot, 0, 0, 540), before.full_row(slot, 0, 0, 540), "a row after the range moved");
+        }
+        for slot in [0, 2, 3] {
+            assert!(h.ring_row(slot, 0, 5, 500 + 39).iter().all(|&x| x == 0), "a mid-block ring row is not zero");
+        }
+        assert_eq!(h.cs, before.cs, "conv state changed without end_cs");
+        // The block's last rows: the ring rows are the stored tail's; the end conv state with `end_cs`.
+        let mut h = Host::new(9);
+        paste_rows_host(&h.kv(), blk.as_ref(), 250, 300, 700, &|_| true, true);
+        for (si, slot) in [(0usize, 0usize), (1, 2), (2, 3)] {
+            let r = 290;
+            let want: Vec<u16> = blk.swa_tail_kv[(((si * 2) * NKV + 6) * tail + (r - (n - tail))) * HD..][..HD].to_vec();
+            assert_eq!(h.ring_row(slot, 0, 6, 700 + r - 250), &want[..], "tail row {r} of slot {slot}");
+        }
+        assert_eq!(h.cs, blk.end_cs, "end conv state not pasted");
     }
 }

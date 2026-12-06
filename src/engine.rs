@@ -610,6 +610,8 @@ pub struct Engine {
     tier: Option<Tier>,
     /// dev: capture of the full-attention layers' prepared queries and sinks during a prefill (per slot: n x 24 x 128 fp16, n x 24 f32)
     pub(crate) qcap: RefCell<Option<(Buf, usize)>>,
+    /// first position the query capture holds (`qcap_alloc_at`)
+    pub(crate) qcap_base: std::cell::Cell<usize>,
     pub prune: RefCell<Option<Prune>>,
     pub persona: RefCell<Option<crate::persona::PersonaHook>>,
     pub verify_buf: RefCell<Option<DenseVerifyBuf>>,
@@ -876,7 +878,7 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), moe_sticky_eps_u8: std::cell::Cell::new(0), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), l17_probe_on: std::cell::Cell::new(false), l17_pair: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), qcap_base: std::cell::Cell::new(0), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), moe_sticky_eps_u8: std::cell::Cell::new(0), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), l17_probe_on: std::cell::Cell::new(false), l17_pair: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
@@ -2107,8 +2109,28 @@ impl Engine {
 
     // ======================================================================== dev: key eviction experiments
     pub fn qcap_alloc(&self, n: usize) {
+        self.qcap_alloc_at(0, n);
+    }
+    /// dev: capture positions `[base, base + n)` only (row `i` of the capture is position `base + i`)
+    pub fn qcap_alloc_at(&self, base: usize, n: usize) {
         let nf = self.slot_kind.iter().filter(|k| !k.0).count();
+        self.qcap_base.set(base);
         *self.qcap.borrow_mut() = Some((self.gpu.buffer(nf * n * (NH * HD / 2 + NH) * 4), n));
+    }
+    /// dev: a copy of the query capture and its position capacity (per full slot: `n x 24 x 128` fp16 queries, then
+    /// `n x 24` f32 sinks); `None` without `qcap_alloc`
+    pub fn qcap_read(&self) -> Option<(Vec<u8>, usize)> {
+        let qc = self.qcap.borrow();
+        let (b, n) = qc.as_ref()?;
+        Some((unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const u8, b.length()).to_vec() }, *n))
+    }
+    /// The capture buffer and its position capacity, for a kernel that reads it in place.
+    pub fn qcap_buf(&self) -> Option<(Buf, usize)> {
+        self.qcap.borrow().as_ref().map(|(b, n)| (b.clone(), *n))
+    }
+    /// dev: drop the query capture (every later prefill of a full-attention layer would write it)
+    pub fn qcap_free(&self) {
+        *self.qcap.borrow_mut() = None;
     }
     /// conv state and sliding-window rings, to rerun the same decode steps
     pub fn snapshot(&self) -> (Vec<u8>, Vec<u8>) {
@@ -3835,12 +3857,13 @@ impl Engine {
         };
         self.go(e, C_KVPREP, "k_kvprep_b", &ka, (t, NKV, 1), 128);
         if let (false, Some((qc, ncap))) = (l.swa, self.qcap.borrow().as_ref()) {
-            assert!(hatt && ts == 0 && p0 + t <= *ncap, "query capture needs the fp16 attention path, no tail trimming and room");
-            let (fi, per) = (self.slot_kind[slot].1, ncap * (NH * HD / 2 + NH));
+            let qb = self.qcap_base.get();
+            assert!(hatt && ts == 0 && p0 >= qb && p0 + t <= qb + *ncap, "query capture needs the fp16 attention path, no tail trimming and room");
+            let (fi, per, r0) = (self.slot_kind[slot].1, ncap * (NH * HD / 2 + NH), p0 - qb);
             e.buf(qc, 0, 3);
-            let a = DevCopyArgs { src: b.qp, dst: (fi * per + p0 * (NH * HD / 2)) as u32, n: (t * NH * HD / 2) as u32, pad: 0 };
+            let a = DevCopyArgs { src: b.qp, dst: (fi * per + r0 * (NH * HD / 2)) as u32, n: (t * NH * HD / 2) as u32, pad: 0 };
             self.go(e, C_KVPREP, "k_devcopy", &a, ((t * NH * HD / 2).div_ceil(1024), 1, 1), 1024);
-            let a = DevCopyArgs { src: b.sink, dst: (fi * per + ncap * (NH * HD / 2) + p0 * NH) as u32, n: (t * NH) as u32, pad: 0 };
+            let a = DevCopyArgs { src: b.sink, dst: (fi * per + ncap * (NH * HD / 2) + r0 * NH) as u32, n: (t * NH) as u32, pad: 0 };
             self.go(e, C_KVPREP, "k_devcopy", &a, ((t * NH).div_ceil(1024), 1, 1), 1024);
             self.bind_kv(e, false);
         }
