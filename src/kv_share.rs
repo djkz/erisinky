@@ -3377,6 +3377,12 @@ impl ZeroRopeKvCache {
         h
     }
 
+    /// Key hash of a token slice (FNV-1a over the little-endian `u32`s), for callers that hold exact tokens.
+    pub fn hash_toks(toks: &[u32]) -> u64 {
+        let bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+        Self::hash_bytes(&bytes)
+    }
+
     pub fn get(&self, key: (u64, usize, usize)) -> Option<&CachedZeroRopeKv> {
         self.entries.get(&key)
     }
@@ -3534,30 +3540,7 @@ pub fn prefill_or_paste_segmented_with_pack_depth(
         if use_cache {
             if let Some(blk) = cache.get_or_load(key) {
                 let len = blk.toks.len();
-                eng.reserve(cur_pos + len + 64, true);
-                eng.set_tokens(cur_pos, &blk.toks);
-                write_full_kv_range(eng, cur_pos, len, &blk.full_kv);
-                let tail_pos = cur_pos + len.saturating_sub(blk.swa_tail_len);
-                if blk.swa_tail_len > 0 {
-                    write_swa_kv_range(eng, tail_pos, blk.swa_tail_len, &blk.swa_tail_kv);
-                }
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        blk.end_cs.as_ptr(),
-                        eng.cs.contents().as_ptr() as *mut u8,
-                        blk.end_cs.len().min(eng.cs.length()),
-                    );
-                }
-                if eff_pack_l < n_loops {
-                    eng.mirror_pass_kv_cs_range(cur_pos, len, eff_pack_l - 1, n_loops, true);
-                }
-                let tbuf = eng.gpu.buffer_with(unsafe {
-                    std::slice::from_raw_parts(
-                        blk.dspark_taps.as_ptr() as *const u8,
-                        blk.dspark_taps.len() * 2,
-                    )
-                });
-                ds.ingest_context_kv(eng, &tbuf, len, 0, len, cur_pos, false);
+                paste_zero_rope_block(eng, ds, blk, cur_pos, n_loops, eff_pack_l);
                 all_toks.extend_from_slice(&blk.toks);
                 cur_pos += len;
                 pasted_toks += len;
@@ -3571,49 +3554,13 @@ pub fn prefill_or_paste_segmented_with_pack_depth(
         }
         let len = toks.len();
         if use_cache && len >= 64 {
-            let mut taps_f16: Vec<u16> = Vec::new();
-            let saved_lc = eng.loopcd_cfg();
-            let saved_moe = eng.per_pass_moe.get();
-            if eff_pack_l < n_loops {
-                eng.set_loops(eff_pack_l);
-                if eff_pack_l < 3 {
-                    eng.set_loopcd(crate::loopcd::LoopCdCfg::off());
-                    eng.per_pass_moe.set(None);
-                }
-            }
-            let nt = crate::dspark::prefill_dense_append_with_dspark_taps(
-                eng, ds, cur_pos, &toks, is_last, temp, top_p, top_k, rng, Some(&mut taps_f16),
+            let (nt, blk) = pack_zero_rope_block(
+                eng, ds, cur_pos, &toks, n_loops, eff_pack_l, is_last, temp, top_p, top_k, rng,
             );
-            if eff_pack_l < n_loops {
-                eng.mirror_pass_kv_cs_range(cur_pos, len, eff_pack_l - 1, n_loops, true);
-                eng.set_loops(n_loops);
-                eng.set_loopcd(saved_lc);
-                eng.per_pass_moe.set(saved_moe);
-            }
             if is_last {
                 next_tok = nt;
             }
-            let full_kv = extract_full_kv_range(eng, cur_pos, len);
-            let swa_tail_len = len.min(EXT);
-            let swa_tail_kv = extract_swa_kv_range(eng, cur_pos + len - swa_tail_len, swa_tail_len);
-            let cs_len = eng.cs.length();
-            let mut end_cs = vec![0u8; cs_len];
-            unsafe {
-                std::ptr::copy_nonoverlapping(eng.cs.contents().as_ptr() as *const u8, end_cs.as_mut_ptr(), cs_len);
-            }
-            let bytes_used = full_kv.len() * 2 + swa_tail_kv.len() * 2 + end_cs.len() + taps_f16.len() * 2 + len * 4;
-            cache.insert(
-                key,
-                CachedZeroRopeKv {
-                    toks: toks.clone(),
-                    full_kv,
-                    swa_tail_kv,
-                    swa_tail_len,
-                    end_cs,
-                    dspark_taps: taps_f16,
-                    bytes_used,
-                },
-            );
+            cache.insert(key, blk);
             cached_new_toks += len;
         } else {
             let nt = crate::dspark::prefill_dense_append_with_dspark_taps(
@@ -3628,4 +3575,98 @@ pub fn prefill_or_paste_segmented_with_pack_depth(
     }
 
     (next_tok, cur_pos - start_pos, pasted_toks, cached_new_toks, all_toks)
+}
+
+/// Paste a cached block at `cur_pos`: its tokens, full-attention K/V, the sliding-window tail, the conv state at its
+/// end (the whole `cs` buffer, every slot), then mirror pass `pack_loops - 1` up to `n_loops` and re-ingest DSpark's
+/// context K/V from the stored taps at the new positions. No logits and no `f_rnn` update: the caller feeds at least
+/// one live token after it before generating.
+pub fn paste_zero_rope_block(
+    eng: &Engine,
+    ds: &mut crate::dspark::DSpark,
+    blk: &CachedZeroRopeKv,
+    cur_pos: usize,
+    n_loops: usize,
+    pack_loops: usize,
+) {
+    let len = blk.toks.len();
+    eng.reserve(cur_pos + len + 64, true);
+    eng.set_tokens(cur_pos, &blk.toks);
+    write_full_kv_range(eng, cur_pos, len, &blk.full_kv);
+    let tail_pos = cur_pos + len.saturating_sub(blk.swa_tail_len);
+    if blk.swa_tail_len > 0 {
+        write_swa_kv_range(eng, tail_pos, blk.swa_tail_len, &blk.swa_tail_kv);
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            blk.end_cs.as_ptr(),
+            eng.cs.contents().as_ptr() as *mut u8,
+            blk.end_cs.len().min(eng.cs.length()),
+        );
+    }
+    if pack_loops < n_loops {
+        eng.mirror_pass_kv_cs_range(cur_pos, len, pack_loops - 1, n_loops, true);
+    }
+    let tbuf = eng.gpu.buffer_with(unsafe {
+        std::slice::from_raw_parts(blk.dspark_taps.as_ptr() as *const u8, blk.dspark_taps.len() * 2)
+    });
+    ds.ingest_context_kv(eng, &tbuf, len, 0, len, cur_pos, false);
+}
+
+/// Prefill `toks` at `cur_pos` in the live context (attending over everything before it) at `pack_loops`, with
+/// LoopCD and per-pass MoE off below 3 loops, mirror it up to `n_loops`, and capture it as a block to paste later.
+/// Leaves the engine at `n_loops` with the LoopCD / MoE settings it had. Returns the next token when `logits_end`.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_zero_rope_block(
+    eng: &Engine,
+    ds: &mut crate::dspark::DSpark,
+    cur_pos: usize,
+    toks: &[u32],
+    n_loops: usize,
+    pack_loops: usize,
+    logits_end: bool,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    rng: &mut u64,
+) -> (Option<u32>, CachedZeroRopeKv) {
+    let len = toks.len();
+    let mut taps_f16: Vec<u16> = Vec::new();
+    let saved_lc = eng.loopcd_cfg();
+    let saved_moe = eng.per_pass_moe.get();
+    if pack_loops < n_loops {
+        eng.set_loops(pack_loops);
+        if pack_loops < 3 {
+            eng.set_loopcd(crate::loopcd::LoopCdCfg::off());
+            eng.per_pass_moe.set(None);
+        }
+    }
+    let nt = crate::dspark::prefill_dense_append_with_dspark_taps(
+        eng, ds, cur_pos, toks, logits_end, temp, top_p, top_k, rng, Some(&mut taps_f16),
+    );
+    if pack_loops < n_loops {
+        eng.mirror_pass_kv_cs_range(cur_pos, len, pack_loops - 1, n_loops, true);
+        eng.set_loops(n_loops);
+        eng.set_loopcd(saved_lc);
+        eng.per_pass_moe.set(saved_moe);
+    }
+    let full_kv = extract_full_kv_range(eng, cur_pos, len);
+    let swa_tail_len = len.min(EXT);
+    let swa_tail_kv = extract_swa_kv_range(eng, cur_pos + len - swa_tail_len, swa_tail_len);
+    let cs_len = eng.cs.length();
+    let mut end_cs = vec![0u8; cs_len];
+    unsafe {
+        std::ptr::copy_nonoverlapping(eng.cs.contents().as_ptr() as *const u8, end_cs.as_mut_ptr(), cs_len);
+    }
+    let bytes_used = full_kv.len() * 2 + swa_tail_kv.len() * 2 + end_cs.len() + taps_f16.len() * 2 + len * 4;
+    let blk = CachedZeroRopeKv {
+        toks: toks.to_vec(),
+        full_kv,
+        swa_tail_kv,
+        swa_tail_len,
+        end_cs,
+        dspark_taps: taps_f16,
+        bytes_used,
+    };
+    (nt, blk)
 }

@@ -11,6 +11,7 @@
 
 use crate::dspark::{self, DSpark, L17CtrlCfg, L17CtrlState, L17Event};
 use crate::engine::{Engine, ThinkSteerCfg, VerifyMoeOpt, E, EXT};
+use crate::kv_share::{self, ZeroRopeKvCache};
 use crate::loopcd::LoopCdCfg;
 use crate::spec::DualSamDrafter;
 use crate::tokenizer::Tokenizer;
@@ -199,6 +200,8 @@ pub struct Inkling {
     hb_started: usize,
     whiteboard_swaps: usize,
     graceful_finishes: usize,
+    /// Content-addressed blocks for `prefill_cached`.
+    zrk: ZeroRopeKvCache,
 }
 
 /// The result of a prefill: the next position's logits, kept so the first token can be chosen later.
@@ -208,6 +211,26 @@ pub struct Fed {
     pub greedy: u32,
     pub logits: Vec<f32>,
     pub ms: f64,
+}
+
+/// Default size of the in-memory paste cache (the bench's).
+pub const ZRK_CACHE_BYTES: usize = 1536 * 1024 * 1024;
+/// Shortest block `prefill_cached` pastes or stores (the old path stores no segment under 64 tokens).
+pub const MIN_PASTE_TOKS: usize = 64;
+
+/// What `prefill_cached` did with each token: `pasted + packed + prefilled == toks.len()`.
+#[derive(Clone)]
+pub struct Pasted {
+    /// The last token's logits, as `prefill` returns them; `ms` covers the whole call.
+    pub fed: Fed,
+    /// Tokens whose K/V came from the cache.
+    pub pasted: usize,
+    /// Tokens computed at the pack depth in the live context (a miss).
+    pub packed: usize,
+    /// Whether the packed block went into the cache (`false` when it is larger than the cache).
+    pub stored: bool,
+    /// Tokens prefilled at the current depth: the last one, or all of them when the cache cannot be used.
+    pub prefilled: usize,
 }
 
 const L17_ASSET: &str = "varloop_think_effort_l17.f32";
@@ -291,6 +314,7 @@ impl Inkling {
             hb_started: 0,
             whiteboard_swaps: 0,
             graceful_finishes: 0,
+            zrk: ZeroRopeKvCache::new(ZRK_CACHE_BYTES),
         };
         let info = ink.apply_policy(&cfg.policy)?;
         Ok((ink, info))
@@ -526,15 +550,75 @@ impl Inkling {
     /// (`prefill_dense_append_with_dspark`, or `varloop_bench::prefill_append` without DSpark). The first new token
     /// is not chosen here: pass the returned `Fed` to `first_token` with the sampling of the `generate` call.
     pub fn prefill(&mut self, toks: &[u32]) -> Result<Fed, String> {
+        let t0 = Instant::now();
+        let p0 = self.begin_feed(toks.len())?;
+        let fed = self.run_prefill(p0, toks, t0);
+        self.commit_feed(p0, toks);
+        Ok(fed)
+    }
+
+    /// Feed `toks` at `fed()` like `prefill`, taking the K/V of all but the last token from the content-addressed
+    /// cache (`set_kv_cache`) when it holds them, as `kv_share::prefill_or_paste_segmented_with_pack_depth` does for
+    /// a `KV_MOUNT` file segment:
+    /// - The block is `toks[..n-1]`, keyed by its token hash, `eng.n_slot` and the pack depth
+    ///   (`pack_loops` clamped to `1..=loops()`).
+    /// - Hit: paste its K/V, sliding-window tail, end conv state and DSpark taps, mirrored up to `loops()`.
+    /// - Miss: compute it here, in the live context, at the pack depth, mirror it up, and store it.
+    /// - The last token is then prefilled at `loops()` with logits, as `prefill` does. A cached block has no logits
+    ///   and leaves DSpark's `f_rnn` alone, so this live token is what `first_token` and `generate` start from.
+    ///   It is also why the old path never caches its last segment.
+    ///
+    /// Without the cache (a `kv8` engine, no DSpark, or a block under `MIN_PASTE_TOKS`), every token is prefilled
+    /// as `prefill` would, and `Pasted::prefilled` says so. Bookkeeping (history, synced passes, SAM, dyn_think)
+    /// is `prefill`'s, so `generate`, `snapshot`/`restore` and later feeds behave as after a prefill.
+    pub fn prefill_cached(&mut self, toks: &[u32], pack_loops: usize) -> Result<Pasted, String> {
+        let t0 = Instant::now();
+        let p0 = self.begin_feed(toks.len())?;
+        let body = &toks[..toks.len() - 1];
+        let pack = pack_loops.clamp(1, self.loops);
+        let (mut pasted, mut packed, mut stored) = (0, 0, false);
+        let live = if self.eng.kv8 || !self.use_dspark || body.len() < MIN_PASTE_TOKS {
+            toks
+        } else {
+            let key = (ZeroRopeKvCache::hash_toks(body), self.eng.n_slot, pack);
+            let ds = self.ds.as_mut().expect("use_dspark implies a loaded DSpark");
+            // The stored tokens are compared, so a hash collision is a miss, never a wrong paste.
+            if self.zrk.get_or_load(key).is_some_and(|b| b.toks == body) {
+                let blk = self.zrk.get(key).expect("loaded above");
+                kv_share::paste_zero_rope_block(&self.eng, ds, blk, p0, self.loops, pack);
+                pasted = body.len();
+            } else {
+                let mut rng = 0u64;
+                let (_, blk) =
+                    kv_share::pack_zero_rope_block(&self.eng, ds, p0, body, self.loops, pack, false, 0.0, 1.0, 1, &mut rng);
+                self.zrk.insert(key, blk);
+                packed = body.len();
+                // `insert` drops a block larger than the cache.
+                stored = self.zrk.get(key).is_some();
+            }
+            self.apply_loops(self.loops);
+            &toks[body.len()..]
+        };
+        let fed = self.run_prefill(p0 + toks.len() - live.len(), live, t0);
+        self.commit_feed(p0, toks);
+        Ok(Pasted { fed, pasted, packed, stored, prefilled: live.len() })
+    }
+
+    /// Replace the paste cache (default: in memory, `ZRK_CACHE_BYTES`), e.g. with one backed by a `.zrk` directory.
+    pub fn set_kv_cache(&mut self, cache: ZeroRopeKvCache) {
+        self.zrk = cache;
+    }
+
+    /// Checks a feed of `n` tokens at `fed()`, resets engine and DSpark at position 0, sets the depth. Returns `fed()`.
+    fn begin_feed(&mut self, n: usize) -> Result<usize, String> {
         let p0 = self.fed();
-        if toks.is_empty() {
+        if n == 0 {
             return Err("prefill: no tokens".into());
         }
-        let end = p0 + toks.len();
+        let end = p0 + n;
         if end + 64 > self.eng.max_ctx {
             return Err(format!("context full: {end} + 64 > {}", self.eng.max_ctx));
         }
-        let t0 = Instant::now();
         if p0 == 0 {
             self.eng.reset();
             if let Some(ds) = self.ds.as_mut() {
@@ -542,6 +626,12 @@ impl Inkling {
             }
         }
         self.apply_loops(self.loops);
+        Ok(p0)
+    }
+
+    /// The GPU part of `prefill`: `toks` at `p0` with logits at the end.
+    fn run_prefill(&mut self, p0: usize, toks: &[u32], t0: Instant) -> Fed {
+        let end = p0 + toks.len();
         // temp 0 here only selects the GPU argmax (written to `token_at(end)`); no sampling and no RNG use.
         let greedy = if self.use_dspark {
             let ds = self.ds.as_mut().expect("use_dspark implies a loaded DSpark");
@@ -570,7 +660,12 @@ impl Inkling {
         if !self.use_dspark {
             self.eng.release_batch();
         }
-        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        Fed { greedy, logits, ms: t0.elapsed().as_secs_f64() * 1e3 }
+    }
+
+    /// The bookkeeping of a feed of `toks` at `p0`: history, synced passes, SAM, dyn_think.
+    fn commit_feed(&mut self, p0: usize, toks: &[u32]) {
+        let end = p0 + toks.len();
         self.hist.extend_from_slice(toks);
         for p in 0..self.loops.min(6) {
             self.synced[p] = end;
@@ -590,7 +685,6 @@ impl Inkling {
         }
         self.sam_upto = self.sam_upto.max(end);
         self.update_think(toks);
-        Ok(Fed { greedy, logits, ms })
     }
 
     /// The first token after a prefill, chosen as `prefill_dense_append_with_dspark` does: the GPU argmax at
