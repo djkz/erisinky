@@ -1,11 +1,12 @@
 //! A/B check of `paste_ranges`' two paths on a real bank. Loads the model (GPU): run by hand, never in tests.
 //!
-//! cargo run --release --example blit_mount_check -- [--zrk DIR] [--pins agy] [--ctx 65536] [--policy P]
+//! cargo run --release --example mount_check -- [--zrk DIR] [--pins agy] [--ctx 65536] [--policy P]
 //!     [--model PATH] [--dspark PATH] [--budget 8192] [--q 0,1,2]
 //!
 //! Per probe question: its best pages up to `--budget` tokens, merged into ranges (as `mem_attn_timing` picks them),
 //! are mounted twice, each time in a fresh context from the same snapshot (after a system message and
-//! `<|message_system|><|content_text|>`): by GPU blits (`paste_ranges_by(.., true)`), then by host copies (`.., false`).
+//! `<|message_system|><|content_text|>`): by the mount's plan (`paste_ranges_by(.., false)`), then row by row
+//! (`.., true`, the old paste).
 //! Before each, the full-attention rows to be compared are filled with a sentinel (a restore leaves them as they were).
 //! Right after each mount, compared by position (a difference names the position and the slots, by index among their
 //! kind):
@@ -15,8 +16,9 @@
 //! - DSpark's context K/V over the pasted positions.
 //!
 //! Then `<|end_message|>`, the question as a user message, `<|end_message|>` are fed live and the greedy token and a
-//! hash of the logits compared. Prints both paths' times. With `ERISINKY_PASTE_TIMING=1` each blit mount also prints
-//! its `[paste-timing] mount` line (encode, GPU blit and taps times, page-ins, bytes, which blocks were blitted).
+//! hash of the logits compared. Prints both paths' times (skewed by the order: the second mount finds the pages the
+//! first read; time each path in its own process with `mem_attn_timing`). With `ERISINKY_PASTE_TIMING=1` each plan
+//! mount also prints its `[paste-timing] mount` line.
 
 use inkling::api::{bank_keys, BankKeys, BlockRef, Inkling, LoadCfg, BANK_PAGE};
 use inkling::engine::{Engine, HD, NKV};
@@ -189,7 +191,7 @@ fn main() {
     ink.prefill(&system).unwrap();
     let base = ink.snapshot();
 
-    println!("q  ranges  rows   host_ms  blit_ms  full  ring  cs  dspark  greedy  logits");
+    println!("q  ranges  rows   host_ms  plan_ms  full  ring  cs  dspark  greedy  logits");
     let mut bad = 0;
     for qi in qs {
         let content = ink.encode(QUESTIONS[qi], false);
@@ -202,13 +204,13 @@ fn main() {
 
         let rows: usize = ranges.iter().map(|(_, r)| r.len()).sum();
         let mut runs = Vec::new();
-        // Blits first: anything they fail to write is the poison, or another question's rows, never the host's.
-        for blit in [true, false] {
+        // The plan first: anything it fails to write is the poison, or another question's rows, never the old paste's.
+        for host in [false, true] {
             ink.restore(&base).unwrap();
             ink.prefill(&[msys, ctext]).unwrap();
             let p0 = ink.fed();
             poison_full(&ink.eng, p0, p0 + rows);
-            let pasted = ink.paste_ranges_by(&keys, &ranges, blit).expect("paste_ranges");
+            let pasted = ink.paste_ranges_by(&keys, &ranges, host).expect("paste_ranges");
             let end = p0 + pasted.toks.len();
             let st = state(&ink, p0, end);
             let mut tail = vec![endm, muser, ctext];
@@ -246,7 +248,7 @@ fn main() {
             if h.3 == b.3 { "same".to_string() } else { format!("max|d|={max_diff:.3e}") },
         );
     }
-    println!("[blit-mount-check] {bad} question(s) differ");
+    println!("[mount-check] {bad} question(s) differ");
     if bad > 0 {
         std::process::exit(1);
     }

@@ -1134,34 +1134,6 @@ impl DSpark {
         p0: usize,
         update_frnn: bool,
     ) {
-        self.encode_ingest_context_kv_chunk_at(e, taps, 0, tap_stride, row_off, n_toks, p0, update_frnn);
-    }
-
-    /// `ingest_context_kv_host_rows` without the host copy: rows `rows` of a block's `[4][n_toks][E]` taps read where
-    /// they sit, at byte `taps_off` of `taps` (a mapped `.zrk` file's buffer), at positions `p0..`, in `ctx_chunk_cap`
-    /// chunks, all in `e`. No `f_rnn`.
-    pub fn encode_ingest_rows_at(&mut self, e: &Enc, taps: &Buf, taps_off: usize, n_toks: usize, rows: std::ops::Range<usize>, p0: usize) {
-        let mut done = 0usize;
-        while done < rows.len() {
-            let t = (rows.len() - done).min(self.ctx_chunk_cap);
-            self.encode_ingest_context_kv_chunk_at(e, taps, taps_off, n_toks, rows.start + done, t, p0 + done, false);
-            done += t;
-        }
-    }
-
-    /// `encode_ingest_context_kv_chunk` of taps at byte `taps_off` of `taps`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode_ingest_context_kv_chunk_at(
-        &mut self,
-        e: &Enc,
-        taps: &Buf,
-        taps_off: usize,
-        tap_stride: usize,
-        row_off: usize,
-        n_toks: usize,
-        p0: usize,
-        update_frnn: bool,
-    ) {
         if n_toks == 0 { return; }
         assert!(n_toks <= self.ctx_chunk_cap, "encode_ingest_context_kv_chunk exceeds ctx_chunk_cap");
         if self.first_ingested_pos == usize::MAX || p0 > self.ingested_pos || p0 < self.first_ingested_pos {
@@ -1178,7 +1150,7 @@ impl DSpark {
                 path_lo: 0, path_hi: 0, use_path: 0, pad0: 0,
             };
             e.pso(&self.psos["k_ds_mix_rmsnorm"]);
-            e.buf(taps, taps_off, 0);
+            e.buf(taps, 0, 0);
             e.buf(&layer.dflare_norm, 0, 1);
             e.buf(&self.act_h, 0, 2);
             e.bytes(&ma, 5);
@@ -1212,7 +1184,7 @@ impl DSpark {
                 path_lo: 0, path_hi: 0, use_path: 0, pad0: 0,
             };
             e.pso(&self.psos["k_ds_mix_rmsnorm"]);
-            e.buf(taps, taps_off, 0);
+            e.buf(taps, 0, 0);
             e.buf(&self.markov_dflare_norm, 0, 1);
             e.buf(&self.act_h, 0, 2);
             e.bytes(&ma, 5);

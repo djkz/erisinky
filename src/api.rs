@@ -927,11 +927,10 @@ impl Inkling {
     /// No logits and no DSpark `f_rnn`: feed at least one live token after it before generating (the caller feeds the
     /// seam live). A whole block pasted this way writes exactly what `prefill_cached`'s paste of it writes.
     ///
-    /// By GPU blits from the mapped files (`paste_ranges_by` with `blit`); `ERISINKY_PASTE_HOST=1` copies on the host
-    /// as before.
+    /// By the mount's plan of copies (`mount`); `ERISINKY_PASTE_HOST=1` pastes row by row as before.
     pub fn paste_ranges(&mut self, keys: &BankKeys, ranges: &[(BlockRef, Range<usize>)]) -> Result<PastedRanges, String> {
         let host = std::env::var("ERISINKY_PASTE_HOST").is_ok_and(|v| !v.is_empty() && v != "0");
-        self.paste_ranges_by(keys, ranges, !host)
+        self.paste_ranges_by(keys, ranges, host)
     }
 
     /// A hash per position of DSpark's context K/V over `pos` (`DSpark::ctx_kv_row_hashes`; empty without DSpark). For
@@ -940,9 +939,9 @@ impl Inkling {
         self.ds.as_ref().map_or(Vec::new(), |ds| ds.ctx_kv_row_hashes(pos))
     }
 
-    /// `paste_ranges`, by GPU blits from the mapped files when `blit` (`mount_blit`), else by host copies, row by row
-    /// (`paste_rows_host` and the mirror per range). Both leave the same bytes. For A/B checks.
-    pub fn paste_ranges_by(&mut self, keys: &BankKeys, ranges: &[(BlockRef, Range<usize>)], blit: bool) -> Result<PastedRanges, String> {
+    /// `paste_ranges` by the mount's plan (`mount`), or when `host` per range, row by row (`paste_rows_host`, then the
+    /// mirror). Both leave the same bytes. For A/B checks.
+    pub fn paste_ranges_by(&mut self, keys: &BankKeys, ranges: &[(BlockRef, Range<usize>)], host: bool) -> Result<PastedRanges, String> {
         let t0 = Instant::now();
         if self.eng.kv8 {
             return Err("paste_ranges: the K/V cache is 8-bit; bank blocks are fp16".into());
@@ -956,8 +955,8 @@ impl Inkling {
             n += r.len();
         }
         let p0 = self.begin_feed(n)?;
-        if blit {
-            let toks = self.mount_blit(keys, ranges, p0, n)?;
+        if !host {
+            let toks = self.mount(keys, ranges, p0, n)?;
             self.apply_loops(self.loops);
             self.commit_feed(p0, &toks);
             return Ok(PastedRanges { toks, ms: t0.elapsed().as_secs_f64() * 1e3 });
@@ -998,22 +997,21 @@ impl Inkling {
         Ok(PastedRanges { toks, ms: t0.elapsed().as_secs_f64() * 1e3 })
     }
 
-    /// The K/V, tokens, conv state and DSpark context of `paste_ranges` at `p0` (`n` rows in all), by GPU blits:
-    /// - one plan of copies (`kv_share::plan_mount`) from each block's mapped file into `kv_full` and the ring, the
-    ///   mirrored slots copied from the file too, run as one blit encoder in one command buffer over a no-copy buffer
-    ///   per block file (`BankKeys::file_buf`); a block Metal will not wrap has its copies run on the host;
-    /// - DSpark's context K/V ingested from the taps where they sit in the files, in a second command buffer committed
-    ///   right after (all on the host path, in order, if any block was not wrapped);
-    /// - tokens and the end conv state (and its mirror) on the host.
+    /// The K/V, tokens, conv state and DSpark context of `paste_ranges` at `p0` (`n` rows in all), from one plan of
+    /// copies (`kv_share::plan_mount`) out of the blocks' mapped files into `kv_full` and the ring, run on the host on
+    /// every core (`run_mount_ops_par`). Against the row-by-row paste it writes the ring only for the mount's last
+    /// `swa_cap` positions (every earlier ring row is overwritten by a later range anyway), copies the mirrored slots
+    /// from the files as whole runs, and copies in parallel.
     ///
-    /// `ERISINKY_PASTE_TIMING=1` prints one `[paste-timing] mount` line.
-    fn mount_blit(&mut self, keys: &BankKeys, ranges: &[(BlockRef, Range<usize>)], p0: usize, n: usize) -> Result<Vec<u32>, String> {
-        use objc2_foundation::NSRange;
-        let mut laps = kv_share::Laps::new("mount");
+    /// DSpark's taps, tokens and the end conv state (and its mirror) as the row-by-row paste does them. The pages read
+    /// are asked for first, one `MADV_WILLNEED` per merged page span. `ERISINKY_PASTE_TIMING=1` prints one
+    /// `[paste-timing] mount` line, with page-ins for every step.
+    fn mount(&mut self, keys: &BankKeys, ranges: &[(BlockRef, Range<usize>)], p0: usize, n: usize) -> Result<Vec<u32>, String> {
+        let mut laps = kv_share::Laps::with_pgin("mount");
         let loops = self.loops;
         let end_cs = ranges.last().is_some_and(|(b, r)| !r.is_empty() && keys.tokens(*b).is_ok_and(|t| r.end == t.len()));
         let ranges: Vec<(BlockRef, Range<usize>)> = ranges.iter().filter(|(_, r)| !r.is_empty()).cloned().collect();
-        // Once, before anything is encoded: a later grow would move the buffers the blits write.
+        // Once, before planning: the plan's offsets are in the buffers as they are now.
         self.eng.reserve(p0 + n + 64, true);
         laps.lap("reserve");
         let kv = kv_share::KvHost::of(&self.eng);
@@ -1024,83 +1022,71 @@ impl Inkling {
             ranges.iter().zip(&packs).map(|((b, r), &pack)| (keys.file(*b).1, r.clone(), &sources[pack - 1][..])).collect();
         let plan = kv_share::plan_mount(&kv, &parts, p0)?;
         laps.lap("plan");
-        // Start reading what the copies read.
-        for ((b, _), ops) in ranges.iter().zip(&plan) {
-            let file = keys.file(*b).0;
-            for op in ops {
-                if let Some(s) = op.src {
-                    kv_share::willneed(unsafe { std::slice::from_raw_parts(file.add(s), op.len) });
-                }
+        let ds_on = self.use_dspark && self.ds.is_some();
+        // What each block's file gives this mount: the copies' sources and, with DSpark, the taps rows, as page spans.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let row_taps = E * 2;
+        let mut reads: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
+        for ((b, r), ops) in ranges.iter().zip(&plan) {
+            let rd = reads.entry(b.0).or_default();
+            rd.extend(ops.iter().filter_map(|op| op.src.map(|s| (s, s + op.len))));
+            let (blk, _) = keys.block(*b)?;
+            if ds_on && !blk.dspark_taps.is_empty() {
+                assert_eq!(blk.dspark_taps.len(), 4 * blk.toks.len() * E, "paste_ranges: taps are [4][n_toks][E]");
+                let t0 = keys.file(*b).1.taps_off;
+                rd.extend((0..4).map(|t| t0 + (t * blk.toks.len() + r.start) * row_taps).map(|s| (s, s + r.len() * row_taps)));
+            }
+        }
+        let spans: std::collections::BTreeMap<usize, Vec<(usize, usize)>> =
+            reads.into_iter().map(|(b, rd)| (b, kv_share::page_spans(rd, page))).collect();
+        let (nspans, span_bytes) = (spans.values().map(Vec::len).sum::<usize>(), spans.values().flatten().map(|s| s.1 - s.0).sum::<usize>());
+        laps.lap("spans");
+        for (&b, sp) in &spans {
+            let file = keys.file(BlockRef(b)).0;
+            for &(lo, hi) in sp {
+                unsafe { libc::madvise(file.add(lo) as *mut libc::c_void, hi - lo, libc::MADV_WILLNEED) };
             }
         }
         laps.lap("willneed");
-
         let mut toks = Vec::with_capacity(n);
-        let (mut copied, mut zeroed, mut nops) = (0usize, 0usize, 0usize);
-        let mut host_blocks: Vec<usize> = Vec::new();
-        let cb = self.eng.gpu.cmd();
-        {
-            let full = self.eng.kv_full.borrow();
-            let swa = self.eng.kv_swa.borrow();
-            let enc = cb.blitCommandEncoder().ok_or("paste_ranges: no blit encoder")?;
-            let mut pos = p0;
-            for ((b, r), ops) in ranges.iter().zip(&plan) {
-                let btoks = &keys.tokens(*b)?[r.clone()];
-                self.eng.set_tokens(pos, btoks);
-                toks.extend_from_slice(btoks);
-                match keys.file_buf(&self.eng, *b) {
-                    Some(fb) => {
-                        for op in ops {
-                            let dst = if op.swa { &*swa } else { &*full };
-                            match op.src {
-                                Some(s) => unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(fb, s, dst, op.dst, op.len) },
-                                None => enc.fillBuffer_range_value(dst, NSRange::new(op.dst, op.len), 0),
-                            }
-                        }
-                    }
-                    None => {
-                        kv_share::run_mount_ops_host(&kv, keys.file(*b).0, ops);
-                        if !host_blocks.contains(&b.0) {
-                            host_blocks.push(b.0);
-                        }
-                    }
-                }
-                for op in ops {
-                    match op.src {
-                        Some(_) => copied += op.len,
-                        None => zeroed += op.len,
-                    }
-                }
-                nops += ops.len();
-                pos += r.len();
-            }
-            enc.endEncoding();
+        let mut pos = p0;
+        for (b, r) in &ranges {
+            let btoks = &keys.tokens(*b)?[r.clone()];
+            self.eng.set_tokens(pos, btoks);
+            toks.extend_from_slice(btoks);
+            pos += r.len();
         }
-        laps.lap("encode");
-
-        // DSpark's context K/V from the taps where they sit; all on the host path, in order, if a block has no buffer.
-        let ds_on = self.use_dspark && self.ds.is_some();
-        let taps_cb = (ds_on && host_blocks.is_empty()).then(|| self.eng.gpu.cmd());
-        if let (Some(tcb), Some(ds)) = (&taps_cb, self.ds.as_mut()) {
-            let e = crate::metal::Enc::new(tcb);
+        let (copied, zeroed, nops) = plan.iter().flatten().fold((0, 0, 0), |(c, z, k), op| {
+            if op.src.is_some() {
+                (c + op.len, z, k + 1)
+            } else {
+                (c, z + op.len, k + 1)
+            }
+        });
+        let jobs: Vec<(*const u8, &[kv_share::MountOp])> =
+            ranges.iter().zip(&plan).map(|((b, _), ops)| (keys.file(*b).0, &ops[..])).collect();
+        let threads = std::thread::available_parallelism().map_or(8, |t| t.get()).min(16);
+        kv_share::run_mount_ops_par(&kv, &jobs, threads);
+        laps.lap("copy");
+        if let Some(ds) = self.ds.as_mut().filter(|_| ds_on) {
             let mut pos = p0;
             for (b, r) in &ranges {
                 let (blk, _) = keys.block(*b)?;
                 if !blk.dspark_taps.is_empty() {
-                    assert_eq!(blk.dspark_taps.len(), 4 * blk.toks.len() * E, "paste_ranges: taps are [4][n_toks][E]");
-                    let fb = keys.file_buf(&self.eng, *b).expect("every block has a buffer here");
-                    ds.encode_ingest_rows_at(&e, fb, keys.file(*b).1.taps_off, blk.toks.len(), r.clone(), pos);
+                    ds.ingest_context_kv_host_rows(&self.eng, blk.dspark_taps, blk.toks.len(), r.clone(), pos);
                 }
                 pos += r.len();
             }
-            e.end();
         }
-        laps.lap("taps_encode");
-        cb.commit();
-        if let Some(tcb) = &taps_cb {
-            tcb.commit();
-        }
-        // The end conv state, while the GPU copies (the blits never touch `cs`).
+        laps.lap("taps");
+        let note = format!(
+            "ranges={} rows={n} ops={nops} copy_mb={:.1} zero_mb={:.1} spans={nspans} span_mb={:.1} threads={threads}",
+            ranges.len(),
+            copied as f64 / 1e6,
+            zeroed as f64 / 1e6,
+            span_bytes as f64 / 1e6
+        );
+        // The end conv state (no copy above touches `cs`).
         if end_cs {
             let (b, r) = ranges.last().expect("end_cs implies a range");
             let (blk, _) = keys.block(*b)?;
@@ -1111,46 +1097,8 @@ impl Inkling {
                 self.eng.mirror_pass_kv_cs_range(p0 + n - r.len(), 0, pack - 1, loops, true);
             }
         }
-        if let Some(tcb) = &taps_cb {
-            tcb.waitUntilCompleted();
-        }
-        cb.waitUntilCompleted();
-        laps.lap("gpu");
-        for (what, c) in [("blits", Some(&cb)), ("taps", taps_cb.as_ref())] {
-            if let Some(c) = c.filter(|c| c.status() != objc2_metal::MTLCommandBufferStatus::Completed) {
-                let err = c.error().map_or("no error given".to_string(), |e| e.localizedDescription().to_string());
-                return Err(format!("paste_ranges: the {what} command buffer failed: {err}"));
-            }
-        }
-        if ds_on && taps_cb.is_none() {
-            let ds = self.ds.as_mut().expect("ds_on");
-            let mut pos = p0;
-            for (b, r) in &ranges {
-                let (blk, _) = keys.block(*b)?;
-                if !blk.dspark_taps.is_empty() {
-                    ds.ingest_context_kv_host_rows(&self.eng, blk.dspark_taps, blk.toks.len(), r.clone(), pos);
-                }
-                pos += r.len();
-            }
-            laps.lap("taps_host");
-        }
-        let gpu_ms = |c: &crate::metal::CmdBuf| (c.GPUEndTime() - c.GPUStartTime()) * 1e3;
-        laps.note(|| {
-            format!(
-                "ranges={} rows={n} ops={nops} copy_mb={:.1} zero_mb={:.1} gpu_blit={:.1} gpu_taps={:.1} blocks_blit={} host_blocks={host_blocks:?}",
-                ranges.len(),
-                copied as f64 / 1e6,
-                zeroed as f64 / 1e6,
-                gpu_ms(&cb),
-                taps_cb.as_ref().map_or(0.0, gpu_ms),
-                {
-                    let mut bl: Vec<usize> = ranges.iter().map(|(b, _)| b.0).filter(|b| !host_blocks.contains(b)).collect();
-                    bl.sort_unstable();
-                    bl.dedup();
-                    bl.len()
-                }
-            )
-        });
+        laps.lap("cs");
+        laps.note(|| note);
         laps.print();
         Ok(toks)
     }

@@ -43,16 +43,23 @@ pub struct Laps {
     t: Option<(std::time::Instant, std::time::Instant)>,
     vm: [u64; 3],
     line: String,
+    /// Print `<step>_pgin` for every step, zero too.
+    every: bool,
 }
 
 impl Laps {
     pub fn new(what: &str) -> Laps {
         if paste_timing() {
             let now = std::time::Instant::now();
-            Laps { t: Some((now, now)), vm: vm_counters(), line: format!("[paste-timing] {what}") }
+            Laps { t: Some((now, now)), vm: vm_counters(), line: format!("[paste-timing] {what}"), every: false }
         } else {
-            Laps { t: None, vm: [0; 3], line: String::new() }
+            Laps { t: None, vm: [0; 3], line: String::new(), every: false }
         }
+    }
+
+    /// `new`, with `<step>_pgin` printed for every step.
+    pub fn with_pgin(what: &str) -> Laps {
+        Laps { every: true, ..Laps::new(what) }
     }
 
     /// Close step `name`: the time since the previous lap (or the start).
@@ -65,7 +72,7 @@ impl Laps {
             let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
             for (i, tag) in ["pgin", "dcmp", "swin"].iter().enumerate() {
                 let d = vm[i].saturating_sub(self.vm[i]);
-                if d > 0 {
+                if d > 0 || (self.every && i == 0) {
                     self.line.push_str(&format!(" {name}_{tag}={}", (d * page) >> 20));
                 }
             }
@@ -1591,17 +1598,67 @@ pub(crate) fn plan_mount(
     Ok(out)
 }
 
-/// Run `ops` on the host: copies from `file` (a block's whole `.zrk` file, mapped) into `kv`'s buffers.
-pub(crate) fn run_mount_ops_host(kv: &KvHost, file: *const u8, ops: &[MountOp]) {
+/// Run `ops` on the host: copies from `file` (a block's whole `.zrk` file, mapped) into the buffers at `full`, `swa`.
+fn run_ops(full: usize, swa: usize, file: usize, ops: &[MountOp]) {
     for op in ops {
-        let dst = if op.swa { kv.swa as *mut u8 } else { kv.full as *mut u8 };
+        let dst = (if op.swa { swa } else { full }) as *mut u8;
         unsafe {
             match op.src {
-                Some(s) => std::ptr::copy_nonoverlapping(file.add(s), dst.add(op.dst), op.len),
+                Some(s) => std::ptr::copy_nonoverlapping((file as *const u8).add(s), dst.add(op.dst), op.len),
                 None => std::ptr::write_bytes(dst.add(op.dst), 0, op.len),
             }
         }
     }
+}
+
+/// Every `(file, ops)` job's copies, from the mapped `.zrk` file into `kv`'s buffers, on up to `threads` threads, the ops cut into runs of about equal
+/// bytes. The plan's copies never overlap, so the threads write disjoint bytes, and their page faults on the files
+/// overlap.
+pub(crate) fn run_mount_ops_par(kv: &KvHost, jobs: &[(*const u8, &[MountOp])], threads: usize) {
+    let (full, swa) = (kv.full as usize, kv.swa as usize);
+    let total: usize = jobs.iter().flat_map(|(_, ops)| ops.iter()).map(|o| o.len).sum();
+    let share = total.div_ceil(threads.max(1)).max(1);
+    // One list of (file, ops) pieces per thread.
+    let mut work: Vec<Vec<(usize, &[MountOp])>> = vec![Vec::new()];
+    let mut acc = 0;
+    for &(file, ops) in jobs {
+        let mut start = 0;
+        for (i, op) in ops.iter().enumerate() {
+            acc += op.len;
+            if acc >= share {
+                work.last_mut().expect("one").push((file as usize, &ops[start..=i]));
+                work.push(Vec::new());
+                start = i + 1;
+                acc = 0;
+            }
+        }
+        if start < ops.len() {
+            work.last_mut().expect("one").push((file as usize, &ops[start..]));
+        }
+    }
+    std::thread::scope(|s| {
+        for w in &work {
+            s.spawn(move || {
+                for &(file, ops) in w {
+                    run_ops(full, swa, file, ops);
+                }
+            });
+        }
+    });
+}
+
+/// Byte ranges `[a, b)` of one file, widened to whole pages and merged where they overlap or touch, in order.
+pub(crate) fn page_spans(mut reads: Vec<(usize, usize)>, page: usize) -> Vec<(usize, usize)> {
+    reads.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in reads {
+        let (lo, hi) = (a / page * page, b.next_multiple_of(page));
+        match out.last_mut() {
+            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+            _ => out.push((lo, hi)),
+        }
+    }
+    out
 }
 
 /// Overlay sparse exact-agent diff positions onto `eng.kv_full` and `eng.kv_swa` (for positions in live SWA tail).
@@ -4409,20 +4466,19 @@ mod zrk_tests {
                     }
                     pos += r.len();
                 }
-                // The plan, run as copies from the mapped files.
+                // The plan, run as copies from the mapped files, on 3 threads.
                 let parts: Vec<(ZrkLayout, std::ops::Range<usize>, &[usize])> =
                     ranges.iter().map(|(b, r)| (lay[*b], r.clone(), &src_of[*b][..])).collect();
                 let ops = plan_mount(&plan.kv(), &parts, p0).expect("plan");
-                for ((b, _), o) in ranges.iter().zip(&ops) {
-                    run_mount_ops_host(&plan.kv(), maps[*b].ptr, o);
-                }
+                let jobs: Vec<(*const u8, &[MountOp])> = ranges.iter().zip(&ops).map(|((b, _), o)| (maps[*b].ptr as *const u8, &o[..])).collect();
+                run_mount_ops_par(&plan.kv(), &jobs, 3);
                 assert!(host.full == plan.full, "{what}: full-attention K/V differ");
                 assert!(host.swa == plan.swa, "{what}: sliding-window rows differ");
                 assert!(host.full != fresh.full && host.swa != fresh.swa, "{what}: the paste wrote nothing");
-                // Whole rows, 4-byte aligned (a blit's offsets and sizes on macOS), no byte written twice.
+                // Whole rows, and no byte written twice, so the threads may run the copies in any order.
                 let mut all: Vec<MountOp> = ops.concat();
                 for op in &all {
-                    assert!(op.len > 0 && op.len % (HD * 2) == 0 && op.dst % 4 == 0 && op.src.is_none_or(|s| s % 4 == 0), "{what}: {op:?}");
+                    assert!(op.len > 0 && op.len % (HD * 2) == 0, "{what}: {op:?}");
                 }
                 all.sort_by_key(|o| (o.swa, o.dst));
                 for w in all.windows(2) {
@@ -4440,6 +4496,14 @@ mod zrk_tests {
         assert!(plan_mount(&fresh.clone().kv(), &[(small, 0..10, &src_of[..])], 0).is_err());
         drop(maps);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_spans_widen_reads_to_pages_and_merge_overlapping_or_touching_ones() {
+        // Duplicates (a mirrored slot's run read twice), overlap within a page, touching pages, and a gap.
+        let reads = vec![(9000, 9100), (100, 200), (100, 200), (4000, 4200), (8192, 8200), (20000, 20001)];
+        assert_eq!(page_spans(reads, 4096), vec![(0, 12288), (16384, 20480)]);
+        assert!(page_spans(Vec::new(), 4096).is_empty());
     }
 
     #[test]

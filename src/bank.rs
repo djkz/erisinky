@@ -43,8 +43,6 @@ struct Block {
 pub struct BankKeys {
     /// Before `blocks`, so the buffers over the mappings go before the mappings do.
     gpu: RefCell<Option<GpuKeys>>,
-    /// Per block, made at its first mount: a no-copy buffer over its whole mapping (`None`: Metal would not wrap it).
-    files: Vec<std::cell::OnceCell<Option<Buf>>>,
     blocks: Vec<Block>,
     pages: usize,
 }
@@ -107,38 +105,13 @@ impl BankKeys {
             blocks.push(Block { path, map, n, pack, page0: pages });
             pages += n.div_ceil(PAGE);
         }
-        let files = blocks.iter().map(|_| std::cell::OnceCell::new()).collect();
-        Ok(BankKeys { blocks, pages, gpu: RefCell::new(None), files })
+        Ok(BankKeys { blocks, pages, gpu: RefCell::new(None) })
     }
 
     /// Block `b`'s mapped file: its first byte (page-aligned), and its sections' layout.
     pub(crate) fn file(&self, b: BlockRef) -> (*const u8, ZrkLayout) {
         let m = &self.blocks[b.0].map;
         (m.ptr as *const u8, m.layout())
-    }
-
-    /// A no-copy buffer over block `b`'s whole mapping (byte `i` of the file is byte `i` of the buffer), made on first
-    /// use; `None` when Metal will not wrap the mapping (then the mount copies on the host).
-    pub(crate) fn file_buf(&self, eng: &Engine, b: BlockRef) -> Option<&Buf> {
-        self.files[b.0]
-            .get_or_init(|| {
-                let m = &self.blocks[b.0].map;
-                let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-                // mmap maps whole pages, so the length rounded up to one is still mapped.
-                let len = m.len.next_multiple_of(page);
-                if len > eng.gpu.dev.maxBufferLength() {
-                    return None;
-                }
-                unsafe {
-                    eng.gpu.dev.newBufferWithBytesNoCopy_length_options_deallocator(
-                        std::ptr::NonNull::new(m.ptr as *mut std::ffi::c_void)?,
-                        len,
-                        MTLResourceOptions::StorageModeShared,
-                        None,
-                    )
-                }
-            })
-            .as_ref()
     }
 
     pub fn len(&self) -> usize {
