@@ -609,6 +609,10 @@ pub struct SeqState {
 impl SeqState {
     /// the dense verify taps buffer (`[4][8][E]` fp16) of this sequence
     pub fn taps(&self) -> Buf { self.verify_buf.borrow().as_ref().expect("verify buffers").taps.clone() }
+    pub fn set_tokens(&self, start: usize, toks: &[u32]) {
+        let p = self.toks.contents().as_ptr() as *mut i32;
+        for (i, &t) in toks.iter().enumerate() { unsafe { *p.add(start + i) = t as i32; } }
+    }
 }
 
 /// One sequence's rows in a dense verify block: its state and verify buffers, first position, token count, first block row.
@@ -2402,10 +2406,7 @@ impl Engine {
         }
     }
 
-    pub fn set_tokens(&self, start: usize, toks: &[u32]) {
-        let p = self.toks.contents().as_ptr() as *mut i32;
-        for (i, &t) in toks.iter().enumerate() { unsafe { *p.add(start + i) = t as i32; } }
-    }
+    pub fn set_tokens(&self, start: usize, toks: &[u32]) { self.seq.set_tokens(start, toks) }
     pub fn arena(&self, off: u32, n: usize) -> Vec<f32> {
         unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(off as usize), n).to_vec() }
     }

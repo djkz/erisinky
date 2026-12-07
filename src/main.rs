@@ -28,6 +28,7 @@ commands:
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
   bench             greedy prefill + decode benchmark (supports --fast / --spec / --dspark)
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
+  bench-multiseq    2 sequences through one dense DSpark verify (--prompts FILE: B=1 line 1, B=2 lines 1-2; --check)
   check-verify      verify Dense & Sparse small-T (T <= 8) speculative verification parity
   bench-verify      measure Dense & Sparse 128K verification cost curve across T = 1..8
   check-spec        verify 100% lossless bit-exact DSpark speculative decoding on Dense & Sparse
@@ -85,6 +86,7 @@ options:
   --peer-kv STR     auto-peer key=val list (e.g. 'code_18=831', multistream CLI)
   -p, --prompt TEXT prompt text (run/bench/batch/multistream)  -f FILE  read the prompt from a file
   --prompts FILE    file with one prompt per line (batch; bench-batch: stream i gets line i mod n)
+  --check           bench-multiseq: greedy, each stream vs its own single-stream dense DSpark run (first divergence)
   -b, --batch N     batch size or comma-separated sweep (e.g. -b 256 or -b 1,16,64,128,256)
   --shared          share prompt prefix KV cache across streams (batch/bench-batch/prof-batch)
   --independent     give each stream its own independent KV cache (bench-batch/prof-batch)
@@ -105,7 +107,7 @@ options:
 struct Opts {
     model: String, model_set: bool, prompt: String, n: usize, ctx: usize, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
     system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool,
-    batch: String, prompts_file: String, shared: bool, independent: bool, max_mem: Option<f64>,
+    batch: String, prompts_file: String, shared: bool, independent: bool, max_mem: Option<f64>, check: bool,
     adapter: String, adapter_set: bool, port: u16, ticks: usize, max_kv: usize, silence_penalty: f32,
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
@@ -126,7 +128,7 @@ fn parse() -> (String, Opts) {
     let mut o = Opts { model: String::new(), model_set: false, prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: 16384,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false,
-                       batch: "64".into(), prompts_file: String::new(), shared: false, independent: false, max_mem: None,
+                       batch: "64".into(), prompts_file: String::new(), shared: false, independent: false, max_mem: None, check: false,
                        adapter: DEFAULT_ADAPTER.into(), adapter_set: false, port: 8765, ticks: 96, max_kv: 4096, silence_penalty: 0.0,
                        interrupt: String::new(), interrupt_at: 14, peer_kv: String::new(), temp_set: false,
                        eris: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/eris/pass3_think/adapter_final.ilora".into(),
@@ -204,6 +206,7 @@ fn parse() -> (String, Opts) {
             "-b" | "--batch" => o.batch = v(),
             "--shared" => o.shared = true,
             "--independent" => o.independent = true,
+            "--check" => o.check = true,
             "--max-mem" => o.max_mem = Some(v().parse().expect("max-mem GiB")),
             "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
             "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
@@ -1293,6 +1296,11 @@ fn main() {
             else { o.dspark_on = false; }
             bench_batch(&o);
         }
+        "bench-multiseq" => {
+            o.dspark_on = true;
+            ensure_dspark_if_enabled(&mut o);
+            bench_multiseq(&o);
+        }
         "check-batch" => check_batch(&o),
         "prof-batch" => prof_batch(&o),
         "bench-offload" => {
@@ -1728,6 +1736,81 @@ fn bench_batch(o: &Opts) {
                  stats.gen_tokens, stats.gen_time.as_secs_f64() * 1e3, ms_step, agg, per,
                  stats.kv_bytes as f64 / 1048576.0, stats.cs_bytes as f64 / 1048576.0, stats.act_bytes as f64 / 1048576.0);
         drop(be);
+    }
+}
+
+/// `bench-multiseq`: B = 1 (prompt line 1) and B = 2 (lines 1-2) decoding through one dense DSpark verify block per step
+/// (`B * (K + 1) <= 8` rows). `--check`: greedy, each stream against its own single-stream dense DSpark run.
+fn bench_multiseq(o: &Opts) {
+    if !o.dspark_on { eprintln!("error: bench-multiseq needs a DSpark drafter (--dspark)"); std::process::exit(1) }
+    let mut eng = Engine::load(&o.model, o.ctx);
+    let tk = Tokenizer::load(&eng.g);
+    let n = if o.n_set { o.n } else { 256 };
+    let k = if o.spec_k > 0 { o.spec_k } else { 3 };
+    let lines: Vec<String> = if o.prompts_file.is_empty() { vec![o.prompt.clone()] } else {
+        std::fs::read_to_string(&o.prompts_file).expect("read prompts file")
+            .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+    };
+    if lines.is_empty() { eprintln!("error: no prompts in {}", o.prompts_file); std::process::exit(1) }
+    let prompts: Vec<Vec<u32>> = (0..2).map(|i| {
+        let p = &lines[i % lines.len()];
+        tk.encode(&if o.raw { p.clone() } else { first_turn(o, p) }, true)
+    }).collect();
+    let temp = if o.check || !o.temp_set { 0.0 } else { o.temp };
+    let ctx_need = prompts.iter().map(|p| p.len()).max().unwrap() + n + dspark::DS_BLOCK + 16;
+    assert!(ctx_need <= o.ctx, "context {} too small for {ctx_need}", o.ctx);
+    let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16)
+        .unwrap_or_else(|e| { eprintln!("error loading DSpark: {e}"); std::process::exit(1) });
+    println!("bench-multiseq (DSpark K={k}): prompts {:?} tok, gen {n} tok/stream, sampling={}{}",
+             prompts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+             if temp > 0.0 { format!("temp={temp}") } else { "greedy".into() }, if o.check { ", check" } else { "" });
+    let dec = |ids: &[u32]| -> String {
+        let bytes: Vec<u8> = ids.iter().flat_map(|&t| tk.decode_bytes(t)).collect();
+        String::from_utf8_lossy(&bytes).replace('\n', "\\n")
+    };
+
+    // --check references: each prompt alone on the existing single-stream dense DSpark path (same K, greedy)
+    let refs: Vec<Vec<u32>> = if !o.check { Vec::new() } else {
+        (0..2).map(|b| {
+            let mut rng = 42u64;
+            let f = dspark::prefill_dense_with_dspark(&eng, &mut ds, &prompts[b], 0.0, o.top_p, o.top_k, &mut rng);
+            let (toks, st) = dspark::generate_spec_dense(&eng, &mut ds, None, prompts[b].len(), f, n, k, 0.0, o.top_p, o.top_k, &mut rng, |_| true);
+            println!("  single-stream stream {b}: {} tok, E[L]={:.2}, ver {:.2} drf {:.2} ms/step",
+                     toks.len(), st.mean_accept_len(), st.verify_ms / st.steps.max(1) as f64, st.draft_ms / st.steps.max(1) as f64);
+            toks
+        }).collect()
+    };
+
+    for b_len in [1usize, 2] {
+        let mut seqs: Vec<engine::SeqState> = (0..b_len).map(|_| eng.new_seq()).collect();
+        let mut bds = dspark::BatchDSpark::new(&eng, b_len, k, ctx_need);
+        let mut rng = o.seed;
+        let t0 = std::time::Instant::now();
+        let mut starts = Vec::with_capacity(b_len);
+        for b in 0..b_len {
+            let f = dspark::prefill_seq_with_bds(&mut eng, &mut seqs[b], &ds, &mut bds, b, &prompts[b], n, temp, o.top_p, o.top_k, &mut rng);
+            starts.push((prompts[b].len(), f));
+        }
+        let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let (outs, st) = dspark::generate_multiseq_spec(&eng, &ds, &mut bds, &seqs, &starts, n, k, temp, o.top_p, o.top_k, o.seed, tk.eos, false);
+        let steps = st.steps.max(1) as f64;
+        println!(
+            "  B={b_len} | E[L]={:4.2} (acc {:4.1}%) | {:5} tok in {:3} steps ({:6.2} ms/step) -> {:6.1} tok/s ({:5.1}/stream) | ver {:5.2} drf {:5.2} ms/step | prefill {:.0} ms",
+            st.mean_accept_len(), st.accept_rate() * 100.0, st.gen_tokens, st.steps, st.gen_time_ms / steps,
+            st.agg_tps(), st.per_seq_tps(), st.verify_ms / steps, (st.draft_ms + st.commit_ms) / steps, prefill_ms,
+        );
+        for b in 0..b_len {
+            println!("    stream {b}: {}", dec(&outs[b][..outs[b].len().min(32)]));
+            if o.check {
+                let (got, exp) = (&outs[b], &refs[b]);
+                let m = got.len().min(exp.len()).min(n);
+                match (0..m).find(|&i| got[i] != exp[i]) {
+                    None => println!("    check stream {b}: identical to single-stream over {m} tokens"),
+                    Some(i) => println!("    check stream {b}: first divergence at token {i} of {m}: got {} {:?}, single-stream {} {:?}",
+                                        got[i], dec(&[got[i]]), exp[i], dec(&[exp[i]])),
+                }
+            }
+        }
     }
 }
 
