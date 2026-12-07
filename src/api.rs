@@ -1367,10 +1367,9 @@ impl Inkling {
 
     /// Main decodes on its single DSpark path while `riders` ride along, one token each per main step: every verify
     /// block holds main's anchor and drafts and then one row per rider (`dspark::Ride`). `main` and each rider are
-    /// (session, anchor) as `step_many` takes them. Main runs the single path, under the engine's hook as `generate`
-    /// (and a one-job `step_many`) does; each rider under the hook passed with it, `None` meaning none, never the
-    /// engine's (as `step_many_with`). Up to `max` tokens each, the anchor counted. Returns main's `GenOut`, then one
-    /// per rider.
+    /// (session, anchor) as `step_many` takes them. Main computes under no adapter, each rider under the hook passed
+    /// with it (`None`: none), as `step_many_with` takes them. Up to `max` tokens each, the anchor counted. Returns
+    /// main's `GenOut`, then one per rider.
     ///
     /// - Main's tokens and steps are `generate`'s: its rows compute as its single verify, its drafter ingests its own
     ///   taps, its SAM observes its tokens. A rider's are its T = 1 verify chain's (as `step_many`'s), its dyn_think per
@@ -1381,9 +1380,10 @@ impl Inkling {
     ///
     /// Refused (`Err`, before anything runs): no drafter in the policy, spec K 0 (`AdaptiveK`: its K follows the
     /// verify time, which the riders change) or K + 1 + riders over the block's 8 rows, `+l17_ctrl` (its events change
-    /// main's depth inside the call), riders at main's depth not all, a session twice, a query capture armed, a feature
-    /// the multi verify does not run (`Engine::multi_verify_blocker`), a hook that merges a router LoRA in a block with
-    /// another hook or none.
+    /// main's depth inside the call), riders at main's depth not all, a session twice, main's or a rider's context full,
+    /// a query capture armed, a feature the multi verify does not run (`Engine::multi_verify_blocker`), the engine
+    /// holding an adapter hook (as `step_many` with several jobs: pass each rider's), a rider hook that merges a router
+    /// LoRA (main's row is under none, and the multi verify routes a block's rows together).
     pub fn step_ride(
         &mut self,
         main: (SessionId, u32),
@@ -1414,7 +1414,17 @@ impl Inkling {
         if self.capture_tail.is_some() {
             return Err("step_ride: a query capture is armed".into());
         }
-        let loops = self.sess(main.0 .0).ok_or_else(|| format!("step_ride: no session {}", main.0 .0))?.loops;
+        if self.eng.persona.borrow().is_some() {
+            return Err("step_ride: the engine holds an adapter hook; take it out and pass each rider's".into());
+        }
+        if let Some(h) = riders.iter().filter_map(|r| r.2).find(|h| h.merges_router()) {
+            return Err(format!("step_ride: adapter `{}` merges a router LoRA, which batches with no other adapter (main's row is under none)", h.ad0.name));
+        }
+        let ms = self.sess(main.0 .0).ok_or_else(|| format!("step_ride: no session {}", main.0 .0))?;
+        let (loops, p0) = (ms.loops, ms.hist.len());
+        if ms.ctx.saturating_sub(p0 + 16 + 64) == 0 {
+            return Err(format!("step_ride: session {} context full at {p0} of {}", main.0 .0, ms.ctx));
+        }
         let mut starts = Vec::with_capacity(riders.len());
         let mut rngs = Vec::with_capacity(riders.len());
         for (i, &(id, anchor, _)) in riders.iter().enumerate() {
@@ -1432,16 +1442,6 @@ impl Inkling {
             }
             starts.push((p0, anchor, m));
             rngs.push(ss.rng);
-        }
-        {
-            let slot = self.eng.persona.borrow();
-            let hooks: Vec<Option<&PersonaHook>> = std::iter::once(slot.as_ref()).chain(riders.iter().map(|r| r.2)).collect();
-            let ptr = |h: &Option<&PersonaHook>| h.map(|h| h as *const PersonaHook);
-            if hooks.iter().any(|h| ptr(h) != ptr(&hooks[0])) {
-                if let Some(h) = hooks.iter().flatten().find(|h| h.merges_router()) {
-                    return Err(format!("step_ride: adapter `{}` merges a router LoRA, which batches with no other adapter", h.ad0.name));
-                }
-            }
         }
         self.switch(main.0)?;
         // The engine's features follow the depth (`apply_loops`): check them at main's.

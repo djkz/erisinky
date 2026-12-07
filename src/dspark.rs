@@ -2284,8 +2284,8 @@ impl DynThink {
 
 /// Sessions riding along main's `generate_spec_dense_varloop` (`api::Inkling::step_ride`). Every verify block holds
 /// main's rows first (anchor and drafts, so its taps and top-64 rows sit where the single verify puts them), then one
-/// row per active rider: the rider's next token at its own position, under its own adapter hook (main's rows under the
-/// engine's). Each rider accepts its one token per step as `step_many` does (greedy its top id; sampled from its row's
+/// row per active rider: the rider's next token at its own position, under its own adapter hook or none (main's rows
+/// under none; the engine holds no hook). Each rider accepts its one token per step as `step_many` does (greedy its top id; sampled from its row's
 /// top 64 with its own RNG), with dyn_think per rider; its row is committed with main's next commit. A rider stops
 /// after `keep` returns false or at its `max` tokens (the anchor counted); from then on main's blocks go without it,
 /// and with no rider left they are main's single verify.
@@ -2368,10 +2368,10 @@ impl<'a> Ride<'a> {
             }
             eng.think_steer_scales.set(sc);
         }
-        let slot = eng.persona.borrow();
         let mut jobs = vec![(&eng.seq, p0, t)];
         jobs.extend(self.rows.iter().map(|&r| (self.seqs[r], self.pos[r], 1)));
-        let mut hooks = vec![slot.as_ref()];
+        // main under no adapter: `step_ride` refuses while the engine holds one
+        let mut hooks = vec![None];
         hooks.extend(self.rows.iter().map(|&r| self.hooks[r]));
         eng.encode_verify_tokens_dense_multi_hooks(e, &jobs, &hooks, true);
     }

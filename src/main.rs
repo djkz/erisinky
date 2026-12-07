@@ -2384,14 +2384,14 @@ fn bench_ride(o: &Opts) {
     };
     let ts_cfg = ink.eng.think_steer_cfg.get();
     let steer = dspark::think_steer_on(&ts_cfg);
-    // The current session's T = 1 dense verify chain from `a`, n tokens or to EOS: (tokens, steered steps).
-    let chain = |ink: &mut Inkling, a: u32| -> (Vec<u32>, usize) {
-        let (mut toks, mut cur, mut pos, mut steered) = (vec![a], a, ink.fed(), 0usize);
+    // The current session's T = 1 dense verify chain from `a`, n tokens or to EOS: (tokens, first steered step).
+    let chain = |ink: &mut Inkling, a: u32| -> (Vec<u32>, Option<usize>) {
+        let (mut toks, mut cur, mut pos, mut steered) = (vec![a], a, ink.fed(), None);
         let mut dt = dspark::DynThink::start(Some(ink.l17_state()), &ts_cfg, a);
         while toks.len() < n && cur != eos {
             if steer {
                 let sc = dt.steer(&ts_cfg, true);
-                steered += (sc != 0.0) as usize;
+                if sc != 0.0 { steered.get_or_insert(toks.len() - 1); }
                 ink.eng.think_steer_scales.set([sc; 8]);
             }
             let (t64, _) = ink.eng.verify_tokens_dense(pos, &[cur], false);
@@ -2406,6 +2406,22 @@ fn bench_ride(o: &Opts) {
         (toks, steered)
     };
 
+    // Warm-up, untimed: a first generate and a first step_ride with a rider (pipeline builds, first allocations).
+    {
+        let m = base(&mut ink);
+        let rid = ink.fork_session(m, ctx).expect("fork_session");
+        let a0 = ask(&mut ink, &mut held, m, 0, false);
+        let a1 = ask(&mut ink, &mut held, rid, max_r.min(1), false);
+        let g = ink.step_ride((m, a0), &[], 16, &s, &mut |_, _| true).expect("warm-up generate").remove(0);
+        if let Some(a) = g.pending.or(g.next) {
+            if let Err(e) = ink.step_ride((m, a), &[(rid, a1, None)], 16, &s, &mut |_, _| true) {
+                println!("  warm-up step_ride refused: {e}");
+            }
+        }
+        ink.drop_session(rid).unwrap();
+        ink.drop_session(m).unwrap();
+    }
+
     // References: main alone on generate; each rider question's T=1 chain (question 1 also under the persona).
     let id = base(&mut ink);
     let a = ask(&mut ink, &mut held, id, 0, false);
@@ -2416,8 +2432,9 @@ fn bench_ride(o: &Opts) {
     let alone_tps = (g.toks.len() - 1) as f64 / (g.wall_ms * 1e-3);
     println!("  main alone, generate: {} tok in {:.0} ms, {} steps ({:.2} ms/step) -> {alone_tps:.1} tok/s",
              g.toks.len() - 1, g.wall_ms, g.steps, g.wall_ms / g.steps.max(1) as f64);
-    let main_ref = g.toks;
-    let mut chains: Vec<[Vec<u32>; 2]> = vec![[Vec::new(), Vec::new()]; max_r + 1];
+    let (main_ref, alone_steps) = (g.toks, g.steps);
+    // per question: (chain, first steered step) without and with the persona
+    let mut chains: Vec<[(Vec<u32>, Option<usize>); 2]> = vec![Default::default(); max_r + 1];
     for (q, ch) in chains.iter_mut().enumerate().skip(1) {
         for on in [false, true] {
             if on && (q != 1 || held.is_none()) { continue; }
@@ -2429,14 +2446,14 @@ fn bench_ride(o: &Opts) {
             ink.switch(main_id).unwrap();
             slot(&ink, &mut held, false);
             ink.drop_session(id).unwrap();
-            let st = if steer { format!(", steered {steered} of {} steps", toks.len() - 1) } else { String::new() };
+            let st = if steer { format!(", first steered step {steered:?}") } else { String::new() };
             println!("  question {q}{}: T=1 chain {} tok{st}", if on { " under the adapter" } else { "" }, toks.len() - 1);
-            ch[on as usize] = toks;
+            ch[on as usize] = (toks, steered);
         }
     }
     if held.is_some() {
         println!("  question 1: T=1 chain with the adapter vs without: {} (must differ, else the adapter rider proves nothing)",
-                 first_div(&chains[1][1], &chains[1][0]));
+                 first_div(&chains[1][1].0, &chains[1][0].0));
     }
 
     // The arms: per rider, under the persona or not.
@@ -2475,10 +2492,17 @@ fn bench_ride(o: &Opts) {
         println!("  {r} riders [{tag}]: main {main_toks} tok in {:.0} ms, {} steps ({:.2} ms/step) -> {tps:.1} tok/s ({vs_solo}, {:.3}x alone) | riders {:?} tok -> {:.1} tok/s each | aggregate {:.1} tok/s",
                  g.wall_ms, g.steps, g.wall_ms / g.steps.max(1) as f64, tps / alone_tps, rider_toks,
                  rider_toks.iter().sum::<usize>() as f64 / r.max(1) as f64 / (call_ms * 1e-3), all as f64 / (call_ms * 1e-3));
-        println!("    main vs generate alone: {}", first_div(&g.toks, &main_ref));
+        println!("    main vs generate alone: {} | steps {} vs {alone_steps} alone (equal: its drafter ingested its own taps)",
+                 first_div(&g.toks, &main_ref), g.steps);
         for (i, (x, &on)) in res[1..].iter().zip(ons).enumerate() {
-            let c = &chains[i + 1][on as usize];
-            println!("    rider {} ({}) vs its T=1 chain: {} | pending {:?}", i + 1, if on { "adapter" } else { "none" },
+            let (c, st) = &chains[i + 1][on as usize];
+            let steered = match st {
+                Some(p) if *p + 1 < x.toks.len() => format!(" | steered from token {p} (reached)"),
+                Some(p) => format!(" | steered only from token {p} (not reached: dyn_think unexercised)"),
+                None if steer => " | chain never steered".into(),
+                None => String::new(),
+            };
+            println!("    rider {} ({}) vs its T=1 chain: {} | pending {:?}{steered}", i + 1, if on { "adapter" } else { "none" },
                      first_div(&x.toks, &c[..x.toks.len().min(c.len())]), x.pending.is_some());
         }
     }
