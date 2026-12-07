@@ -9,6 +9,37 @@ Review doc covering experiments for **`TML-d24-varloop-research` (`Q8_HYBRID`, M
 
 ---
 
+## 0. Triage Summary — DO NOW / PARKED / DO NOT DO
+
+### ✅ SHIP / DO NOW
+* **Exp 1c — Lossless DSpark (`varloop-mtp-scale300-best-acc.safetensors`):** Proven **`+3.50%` `tok/step`** (`+2.27%` clean 3-take median `tok/s`) on `4L` and **`+2.12%` `tok/step`** on `5L`, all 4 unseen categories positive, `12/12` bit-exact lossless. Ready for tonight's benchmarks (and scalable to 1,000+ prompts on `rig`).
+* **Exp 2 — Span-Level `4L → 5L` Escalation:** Cheap to test on **≥ 20 tasks × 2 seeds** (park `step_ride` riders during `5L` spans).
+* **Exp 3 — Multi-Stream Ride-Along (`step_ride` at fixed `4L` + fixed `spec_k`):** Already built; measured Main at `0.89–0.91×` with 1 rider (`K + 1 + riders <= 8`). Note trade-off: higher Main DSpark acceptance speeds up Main and gives riders fewer tokens per Main token.
+* **Archivist 2-Hop Recall Specialist (next phase after core benchmarks):** Explicit `Extract → Bridge-Query → Join` trained on `memory.db` 2-hop pairs (deployable on `rig` at `250–300 t/s` or as an attention/controller `.ilora` on Mac).
+
+### ⏸️ PARKED (Real Upside, Later Phase or Blocked)
+* **Exp 5 — Margin-Weighted Cross-Loop Self-Distillation (`4L → 3L`):** Blocked on wiring MoE expert LoRA into `encode_verify_layer` ([src/engine.rs](file:///Users/tima/erisinky-wt/exp-lab/src/engine.rs#L4880-L4926)) — or test attention/controller-only LoRA later.
+* **Exp 6 (Scoped) — Early Reasoning-Spiral Detector (`rig` → Mac CPU):** Only genuinely new classifier candidate worth trying later.
+* **`128 → 64` Permutation-Aligned Expert Merging (`HC-SMoE` / `MC-SMoE`):** Parked solely as a future `rig` experiment (`91–95%` routing mass, `18.3 → ~10.0 GiB` Q8_HYBRID fits on `rig` 16 GB 4080; must pass ≥ 20 tasks × 2 seeds). Never prune the Mac's 128 experts (free in 48 GB RAM).
+* **2-Layer Look-Ahead Sketch Prefetch for `--kv-disk`:** Only needed if context ever spills past Mac RAM.
+
+### ❌ DO NOT DO (Eliminated — Do Not Revisit)
+| Dead-End | Exact Reason Eliminated |
+|---|---|
+| **Rigid Pinned-8 Micro-Agents (Exp 4)** | Measured via `examples/expert_hist.rs` (`552,960` slots): Top-8 carries only **`35.8%` All / `38.0%` Code** (min `21.8%` @ `blk.04`), throwing away `>62%` of routing mass + blocked by per-row masking & verify MoE LoRA. |
+| **Stacking Span `5L` (`+l17_ctrl`) Mid-Step With `step_ride`** | `step_ride` explicitly refuses `+l17_ctrl`, mismatched rider depths, and `AdaptiveK`. Must park riders at span boundaries. |
+| **Per-Token `emargin` Depth Switching Under DSpark** | Incompatible with DSpark `K+1` batch verify; old harness also showed per-token `emargin` was a dead end on AIME25 (`6/10` vs `8/10`). |
+| **Floodgates Token-Level (`1L → 4L`) Speculation on 128-Expert MoE** | `T=4` fans out to `~27–29` experts (`3.69 GB/sweep`, `12.10 GB` miss refill) → needs `p ≈ 83%` just to break even vs plain `B=1` (`0.78×` measured). |
+| **Wavefront Staggered Loop Pipelining Across Agents** | M5 Max L2/SLC (`~48–96 MB`) cannot hold `150–770 MB` layers across passes; loses `4×` batching on prelude/coda/`lm_head` (`0.80–0.86×` slower). |
+| **Per-Layer MoE Routing/Masking on Apple Neural Engine (ANE)** | GPU router takes `~15 µs` in-buffer; CoreML/ANE IPC costs `300–1,000 µs` × 60 visits (`+18–60 ms`/tok) and shares the same RAM bus. |
+| **Redundant `blk.17` Depth MLP / CoreML ANE Wrapper** | `varloop_think_effort_l17.f32` already routes from `blk.17`, and a 1–5M MLP runs in µs on CPU with zero CoreML dependency. |
+| **Rotating Out / Evicting Base Experts Inside Top-8 Router** | Causes router collapse + long-tail "plot-twist" lobotomy for `<0.8%` VRAM saved per expert; on 48 GB Mac all 128 experts cost `0%` extra decode bandwidth. |
+| **Uniform `5L` as Self-Distillation Teacher** | Uniform `5L` over-iterates easy tokens; any future cross-loop teacher must use `4L` or margin-gated `5L` rescues (`w_t = 0` when `5L` margin drops). |
+| **Optimistic DSpark Pre-Training on `rig` Without Mac Taps** | DSpark reads 4 internal DFlare hidden-state taps `[4, L, 2304]`; must harvest real traces from Mac (`harvest-dspark`). |
+| **Replacing Stock NVIDIA Driver on `rig` With `nvdriver`** | Untested on Ada/RTX 4080 desktop + Wayland; multi-GPU P2P unlocks don't help a single 4080. |
+
+---
+
 ## 1. Tiny POC Dataset (`lab/poc_bench.json` — For DSpark Pipeline & Per-Token Acceptance Only)
 
 | Domain | Train (`lab/train_prompts.txt`) | Holdout (`lab/holdout_prompts.txt`) |
