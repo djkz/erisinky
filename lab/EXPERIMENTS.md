@@ -60,14 +60,14 @@ Review doc covering experiments for **`TML-d24-varloop-research` (`Q8_HYBRID`, M
 
 ---
 
-### Exp 4 — Pinned-8 Coding/Math Micro-Agent (`WEAKEST IDEA — GATED ON HISTOGRAM FIRST`)
-* **Hypothesis:** Restricting side agents to the top-8 most frequent coding/math experts per layer would give a `~2.0B` non-embd (`2.82 GiB` Q8) sub-model with high batch overlap *(unmeasured back-of-the-envelope projection: `~280–335 t/s` aggregate for standalone `B=4` on Mac, or `~110–400 t/s` standalone on `rig` 4080)*.
-* **Major blockers:**
-  1. Per-token routing means most tokens lose their best experts when restricted to 8 static experts.
-  2. Healing the 8 experts via LoRA hits the **exact same `encode_verify_layer` MoE LoRA blocker as Exp 5**.
-  3. The engine cannot mask routing per row in `step_ride` today.
-  4. Overlap between rider experts and Main's active experts is **unmeasured**.
-* **Go/No-Go Gate:** Run a cheap per-layer expert-frequency histogram first. **If the top 8 experts per layer do not carry most of the routing mass (and overlap strongly with Main), drop Exp 4.**
+### Exp 4 — Pinned-8 Coding/Math Micro-Agent (`KILLED BY HISTOGRAM GATE`)
+* **Go/No-Go Diagnostic (`examples/expert_hist.rs`, 4L, 12 unseen Holdout prompts × 96 tok = `552,960` routing slots):**
+  * **All 12 Holdout:** `top8 = 35.8%` (min `21.8%` @ `blk.04` / max `57.7%` @ `blk.17`), `top16 = 52.4%`, `top24 = 63.5%`, `top32 = 71.8%`, `top64 = 91.1%`
+  * **Code + Domain (6):** `top8 = 38.0%` (min `23.8%` / max `58.8%`), `top16 = 55.2%`, `top24 = 66.6%`, `top32 = 75.1%`, `top64 = 93.2%`
+  * **Math (4):** `top8 = 43.7%`, `top16 = 60.8%`, `top24 = 72.0%`, `top32 = 79.8%`, `top64 = 95.4%`
+  * **Cross-domain (`Code Top-K` on Math):** `Code Top-8 = 37.5%`, `Code Top-16 = 53.4%` (strong shared coding/math core).
+* **Verdict — KILL Rigid Pinned-8:** Top-8 only captures `35.8%–38.0%` of routing mass (throwing away `>62%`, up to `78%` on `blk.04`). Not worth fighting per-row masking or MoE LoRA blockers.
+* **Unexpected side finding (parked for later):** **Top-64 (half of the 128 experts)** retains **`91.1%` All / `93.2%` Code / `95.4%` Math** routing mass (`97.9%` on `blk.17`!), shrinking `Q8_HYBRID` from `18.3 GiB → ~10.0 GiB` (fits inside `rig`'s `15.6 GiB` RTX 4080 at full `Q8_HYBRID` precision without dropping to `Q3_K_XL`). Worth revisiting only if we ever want a standalone Inkling worker on `rig`.
 
 ---
 
@@ -130,3 +130,7 @@ Background (rig):  Continuous Exp 1 DSpark fine-tuning on broad replay + repo tr
 * **General (2 unseen Travel/FR-DE Translation):** `270 → 267` steps | `1.896 → 1.918` (**`+1.12%`**)
 
 *(Interleaved thermal steady-state Take 2 & Take 3 both confirmed the real wall-clock win: `63.99 → 65.30` `+2.05%` and `64.31 → 65.77` `+2.27%`. Checkpoint saved at `/Users/tima/erisinky-wt/exp-lab/lab/results/varloop-mtp-scale300-best-acc.safetensors` and `rig:/data/dspark/varloop-mtp-scale300-best-acc.safetensors`.)*
+
+### D. `5L` Cross-Depth Transfer Check (`5L+ws5p+loopcd:0.25+dspark`, `12` Unseen Holdout, `3,072` tokens)
+* **Stock `varloop-mtp.safetensors`:** `1,207` steps (`2.545 tok/step`)
+* **`4L`-trained `varloop-mtp-scale300-best-acc.safetensors`:** **`1,182` steps (`2.599 tok/step`, `-25` steps = `+2.12%` lossless, 12/12 bit-exact)** — ALL 4 categories positive (`Code +2.15%`, `Math +2.01%`, `Domain +4.20%`, `General +1.10%`). Safe for `5L` spans without separate `5L` retraining.
