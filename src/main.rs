@@ -2048,9 +2048,7 @@ fn harvest_dspark(o: &Opts) {
                 ids.extend(di.iter().map(|&x| x as i32));
                 tids.extend(ti.iter().map(|&x| x as i32));
                 tvals.extend_from_slice(tv);
-                for j in 0..k {
-                    same_top1 += (di[j] as i32 == shard.topk_ids[(ni * k + j) * 64]) as usize;
-                }
+                same_top1 += di.iter().enumerate().filter(|&(j, &x)| x as i32 == shard.topk_ids[(ni * k + j) * 64]).count();
                 first_ok += (di[0] as i64 == shard.tok_ids[anchors[ni] + 1]) as usize;
             }
             let t = [
