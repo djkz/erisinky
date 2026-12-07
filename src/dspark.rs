@@ -2160,6 +2160,8 @@ pub struct L17CtrlCfg {
     pub wave_allowed: bool,
     pub hb_interval: usize,
     pub hb_toks: usize,
+    /// Lower depth for Drop/Spike hysteresis (0 or 3 = classic 3L<->4L; 4 = span 4L<->5L).
+    pub low_loops: usize,
 }
 
 pub struct L17CtrlState {
@@ -3015,18 +3017,20 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                         };
                         lst.last_lm_frac = lm_frac;
                         let cur_passes = eng.n_pass_override.get().clamp(1, eng.max_passes);
+                        let low_l = lcfg.low_loops.max(3);
+                        let hi_l = low_l + 1;
                         let is_uncertain = lm_frac > 0.14 || (lcfg.spike_delta > 0.0 && lst.ema_delta > lcfg.spike_delta);
                         if is_uncertain {
                             lst.low_cert_streak += emit_count;
                         } else {
                             lst.low_cert_streak = lst.low_cert_streak.saturating_sub(emit_count * 2);
                         }
-                        if cur_passes >= 4 && !lst.in_heartbeat && lm_frac >= 0.08 && bcos >= lcfg.basin_cos {
+                        if cur_passes >= hi_l && !lst.in_heartbeat && lm_frac >= 0.08 && bcos >= lcfg.basin_cos {
                             lst.gray_stall_toks += emit_count;
                         } else if lm_frac < 0.06 || bcos < lcfg.basin_cos - 0.01 {
                             lst.gray_stall_toks = lst.gray_stall_toks.saturating_sub(emit_count * 2);
                         }
-                        if cur_passes == 3 {
+                        if cur_passes == low_l {
                             if lm_frac >= 0.08 || bcos >= 0.980 {
                                 lst.gray_or_stall_3l += emit_count;
                             } else if lm_frac < 0.06 && bcos < 0.975 {
@@ -3050,8 +3054,8 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                         }
                         // Priority 1: Pure L17-geometry Whiteboard Swap (no blind token-count wall on healthy runs!)
                         if lcfg.wave_allowed && lst.wave_think_toks >= lcfg.min_wave_toks {
-                            let stall_hi = cur_passes >= 4 && !lst.in_heartbeat && lst.low_cert_streak >= 384 && bcos >= lcfg.basin_cos;
-                            let stall_gray = cur_passes >= 4 && !lst.in_heartbeat && lst.gray_stall_toks >= 640 && bcos >= lcfg.basin_cos;
+                            let stall_hi = cur_passes >= hi_l && !lst.in_heartbeat && lst.low_cert_streak >= 384 && bcos >= lcfg.basin_cos;
+                            let stall_gray = cur_passes >= hi_l && !lst.in_heartbeat && lst.gray_stall_toks >= 640 && bcos >= lcfg.basin_cos;
                             let stall_basin = lst.basin_lock_toks >= 2048 && bcos >= 0.988;
                             let emerg_cap = lcfg.max_wave_toks > 0 && lst.wave_think_toks >= lcfg.max_wave_toks && bcos >= 0.975;
                             if stall_hi || stall_gray || stall_basin || emerg_cap {
@@ -3063,13 +3067,13 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                             stats.l17_event = L17Event::GracefulFinish;
                             stop = true;
                         }
-                        // Priority 2: Resolve brief 4L Heartbeat Check-In (stay at 4L if 4L disagrees/uncertain, else free zero-mirror DropTo3L!)
-                        if !stop && cur_passes >= 4 && lst.in_heartbeat && lst.stay_toks >= lcfg.hb_toks.max(32) {
-                            let need_4l = lm_frac >= 0.10
+                        // Priority 2: Resolve brief hi_l Heartbeat Check-In (stay at hi_l if uncertain, else free zero-mirror DropTo low_l!)
+                        if !stop && cur_passes >= hi_l && lst.in_heartbeat && lst.stay_toks >= lcfg.hb_toks.max(32) {
+                            let need_hi = lm_frac >= 0.10
                                 || (lcfg.drop_delta > 0.0 && lst.ema_delta >= lcfg.drop_delta)
                                 || (bcos >= lcfg.basin_cos && lm_frac >= 0.08);
                             lst.in_heartbeat = false;
-                            if need_4l {
+                            if need_hi {
                                 lst.n_hb_pro += 1;
                             } else {
                                 lst.n_hb_ret += 1;
@@ -3078,8 +3082,8 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                                 stop = true;
                             }
                         }
-                        // Priority 3: At full 4L (at ANY token count), converged -> zero-mirror Drop to 3L!
-                        if !stop && cur_passes >= 4 && !lst.in_heartbeat && lst.stay_toks >= 192 && dt.seen >= 192 {
+                        // Priority 3: At hi_l (at ANY token count), converged -> zero-mirror Drop to low_l!
+                        if !stop && cur_passes >= hi_l && !lst.in_heartbeat && lst.stay_toks >= 192 && dt.seen >= 192 {
                             if lm_frac < 0.06 && (lcfg.drop_delta <= 0.0 || lst.ema_delta < lcfg.drop_delta) {
                                 lst.n_drops += 1;
                                 lst.gray_or_stall_3l = 0;
@@ -3087,8 +3091,8 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                                 stop = true;
                             }
                         }
-                        // Priority 4: At 3L -> fast uncertainty spike to full 4L, OR gray-zone/basin Heartbeat Check-In!
-                        if !stop && cur_passes == 3 {
+                        // Priority 4: At low_l -> fast uncertainty spike to hi_l, OR gray-zone/basin Heartbeat Check-In!
+                        if !stop && cur_passes == low_l {
                             if lst.stay_toks >= 128 && dt.seen >= 128 && (lm_frac > 0.14 || (lcfg.spike_delta > 0.0 && lst.ema_delta > lcfg.spike_delta)) {
                                 lst.in_heartbeat = false;
                                 lst.n_spikes += 1;

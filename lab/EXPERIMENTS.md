@@ -13,14 +13,23 @@ Review doc covering experiments for **`TML-d24-varloop-research` (`Q8_HYBRID`, M
 
 ### ✅ SHIP / DO NOW
 * **Exp 1c — Lossless DSpark (`varloop-mtp-scale300-best-acc.safetensors`):** Proven **`+3.50%` `tok/step`** (`+2.27%` clean 3-take median `tok/s`) on `4L` and **`+2.12%` `tok/step`** on `5L`, all 4 unseen categories positive, `12/12` bit-exact lossless. Ready for tonight's benchmarks (and scalable to 1,000+ prompts on `rig`).
-* **Exp 2 — Span-Level `4L → 5L` Escalation:** Cheap to test on **≥ 20 tasks × 2 seeds** (park `step_ride` riders during `5L` spans).
+* **Exp 7 — Archivist 2-Hop Recall Protocol (`EVIDENCE → JOIN → ANSWER`, zero-think):** **PROVEN & SHIP NOW** on 24 real `memory.db` 2-hop questions × 2 seeds (`48` evals/arm, `~4.1K` mounted tokens with `Gold_A` outside the 1,024-tok SWA window): **`91.7%` (`44/48`)** vs Direct no-think **`66.7%` (`32/48`, `+25.0 pp`)** and Direct + low thinking **`77.1%` (`37/48`, `+14.6 pp`)**, at **`3.22s`** (`1.7×` faster than thinking) and **`97.8 tok/s`** (`+10%` vs Direct). `100%` on `join_math` (`16/16`), `join_synthesis` (`16/16`), and `supersede` (`4/4`); `FactA = FactB = 95.8%` (completely eliminates SWA distance drop). Next: verify on official multi-hop recall benchmark (LongMemEval / LoCoMo) and test whether a lightweight Archivist LoRA / specialist is even needed.
+* **Exp 2 — Span-Level `4L ↔ 5L` Escalation (`5L+...+l17_ctrl`):** **EARLY-STOPPED & PARKED** after **26 completed pairs (`52` interleaved runs)** on AIME25 + MATH L4/L5:
+  * Corrected accuracy: `plain_4L` **`20/26` (`76.9%`)** vs `span_4L5L` **`21/26` (`80.8%`)** — **identical `20/21` (`95.2%`) non-truncated accuracy**!
+  * Discordant flips: `1` (`4L` only) vs `2` (`5L` only), **100% of them 8,192-tok cap truncation boundary jitter** (`McNemar p = 1.00`, zero finite wrong→right rescues across 26 pairs).
+  * Speed & compatibility: `plain_4L` **`86.47 tok/s`** vs `span_4L5L` **`80.65 tok/s` (`-6.7%`, `avgL = 4.228`)**, and `+l17_ctrl` is incompatible with `step_ride`.
+  * **Root cause exposed:** `5/6` (`4L`) and `4/5` (`5L`) failures were **8K thinking-cap truncations**, not missing 5th-loop depth — confirming that **graceful thinking-close / context-reserve** (also identified in `harness-port.md` LCB12) is the real fix, while **plain `4L` + Exp 1c tuned DSpark** stays our clean default.
 * **Exp 3 — Multi-Stream Ride-Along (`step_ride` at fixed `4L` + fixed `spec_k`):** Already built; measured Main at `0.89–0.91×` with 1 rider (`K + 1 + riders <= 8`). Note trade-off: higher Main DSpark acceptance speeds up Main and gives riders fewer tokens per Main token.
-* **Archivist 2-Hop Recall Specialist (next phase after core benchmarks):** Explicit `Extract → Bridge-Query → Join` trained on `memory.db` 2-hop pairs (deployable on `rig` at `250–300 t/s` or as an attention/controller `.ilora` on Mac).
 
-### ⏸️ PARKED (Real Upside, Later Phase or Blocked)
+### ⏸️ PARKED / FUTURE WORK (Real Upside, Later Phase or Blocked)
+* **`rig` 16 GB RTX 4080 Fast 3L Worker (`Famelos-Hive-Q4-RWHT128`):** External reference [famelos.com/inkling-hive/inkling-consumer-q4.html](https://famelos.com/inkling-hive/inkling-consumer-q4.html) (Zack Frank, Dec 7 2026; HF `godspede/Inkling-2-Mini-Hive-GGUF`, GH `inkling-llama-hive`) demonstrates a **`13.78 GiB` pure-4-bit rotated quant (`RWHT128`: `IQ4_NL` Core, `IQ4_XS` outer gate/up, `IQ4_NL` down, `Q6_K` attn)** cutting BF16 KL `-58.5%` vs stock `IQ4_NL` (`0.00465`, `80/80` top-1, `94.5%` GSM8K, `85.4%` HumanEval+ @ `effort=0`) running **`~103 tok/s @ 8K` / `63 tok/s @ 128K` / `52 tok/s @ 256K`** on 16 GB VRAM (simulated on 3090 Ti; expect `~78–85 tok/s` on 4080 717 GB/s) with `2.3–2.6 GiB` VRAM free via:
+  1. **Split-Brain Coda Offload:** Independently confirms our `expert_hist.rs` routing asymmetry — Prelude scatters broadly (`top8=21.8%` @ `blk.04`), Coda (L18–L23) concentrates on a tiny hot set (`4.7–6.9×` fewer PCIe misses when offloading 4–6 Coda layers instead of Prelude; Core active working set `47.9%` code / `37.2%` prose matching our `top64 = 91–95%`).
+  2. **`RWHT128` 3-bit inversion lesson:** Rotating 3-bit (`IQ3_S`) *hurts* KL (`0.00667 → 0.00739`); stay pure 4-bit when applying Hadamard rotation.
+  3. **Zero-code PCIe DMA & KV flags:** `--load-mode none` (pinned `CUDA_Host` RAM -> ~2× offloaded speed), `INKLING_KV_TYPE_SWA=q4_0` (`+176 MiB` VRAM, 50%-depth needle pass @ 230K), `p45-dedup` (1 physical MoE cache per looped layer, not 3 copies), and cache-aware draft block size `B`.
+  4. **Practical use for us:** Lets `rig` (16 GB 4080) serve a fast stock 3L Inkling 2 Mini batch/sidecar worker without needing `128→64` expert pruning; also a clean blueprint if we ever quantize `varloop` to 4-bit for `rig` or dual-resident Mac runs (Mac stays `Q8_HYBRID` 18.3 GiB as primary).
 * **Exp 5 — Margin-Weighted Cross-Loop Self-Distillation (`4L → 3L`):** Blocked on wiring MoE expert LoRA into `encode_verify_layer` ([src/engine.rs](file:///Users/tima/erisinky-wt/exp-lab/src/engine.rs#L4880-L4926)) — or test attention/controller-only LoRA later.
 * **Exp 6 (Scoped) — Early Reasoning-Spiral Detector (`rig` → Mac CPU):** Only genuinely new classifier candidate worth trying later.
-* **`128 → 64` Permutation-Aligned Expert Merging (`HC-SMoE` / `MC-SMoE`):** Parked solely as a future `rig` experiment (`91–95%` routing mass, `18.3 → ~10.0 GiB` Q8_HYBRID fits on `rig` 16 GB 4080; must pass ≥ 20 tasks × 2 seeds). Never prune the Mac's 128 experts (free in 48 GB RAM).
+* **`128 → 64` Permutation-Aligned Expert Merging (`HC-SMoE` / `MC-SMoE`):** Parked (lower priority now that `Famelos-Hive-Q4-RWHT128` fits 16 GB `rig` at full 128 experts; still interesting later if we specifically want `Q8_HYBRID` `varloop` at `~10 GiB` on `rig`). Must pass ≥ 20 tasks × 2 seeds; never prune the Mac's 128 experts.
 * **2-Layer Look-Ahead Sketch Prefetch for `--kv-disk`:** Only needed if context ever spills past Mac RAM.
 
 ### ❌ DO NOT DO (Eliminated — Do Not Revisit)
@@ -165,3 +174,64 @@ Background (rig):  Continuous Exp 1 DSpark fine-tuning on broad replay + repo tr
 ### D. `5L` Cross-Depth Transfer Check (`5L+ws5p+loopcd:0.25+dspark`, `12` Unseen Holdout, `3,072` tokens)
 * **Stock `varloop-mtp.safetensors`:** `1,207` steps (`2.545 tok/step`)
 * **`4L`-trained `varloop-mtp-scale300-best-acc.safetensors`:** **`1,182` steps (`2.599 tok/step`, `-25` steps = `+2.12%` lossless, 12/12 bit-exact)** — ALL 4 categories positive (`Code +2.15%`, `Math +2.01%`, `Domain +4.20%`, `General +1.10%`). Safe for `5L` spans without separate `5L` retraining.
+
+---
+
+## 5. Exp 7 — Archivist 2-Hop Recall A/B/C (`24` Real `memory.db` Questions × `2` Seeds = `48` Evals/Arm)
+
+Mounted 5 real episodes per question (`[Gold_A, Dist_1, Dist_2, Dist_3, Gold_B]`, `~4.1K` tokens, placing `Gold_A` outside the 1,024-tok SWA window), evaluated single-load via [`examples/eval_batch_api.rs`](file:///Users/tima/erisinky-wt/exp-lab/examples/eval_batch_api.rs) using `4L+ws5p+dspark+loopcd:0.25` + `varloop-mtp-scale300-best-acc.safetensors` ([`lab/results/archivist_24x2.json`](file:///Users/tima/erisinky-wt/exp-lab/lab/results/archivist_24x2.json)).
+
+| Arm | Mode | **FULL 2-Hop** | FactA (outside SWA) | FactB (inside SWA) | 1-Fact Only | Neither | Avg Gen | Avg Time | Speed |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Direct (no-think)** | Direct prompt (`<\|content_text\|>`) | **32/48 (66.7%)** | 34/48 (70.8%) | 40/48 (83.3%) | 10 | 6 | 141.8 tok | 1.60s | 88.6 tok/s |
+| **Direct + Thinking** | `effort=low` + `+dyn_think` | **37/48 (77.1%)** | 38/48 (79.2%) | 46/48 (95.8%) | 10 | 1 | 501.7 tok | 5.52s | 90.8 tok/s |
+| **Archivist (no-think)** | `EVIDENCE → JOIN → ANSWER` | **44/48 (91.7%)** | **46/48 (95.8%)** | **46/48 (95.8%)** | **4** | **0** | 314.8 tok | **3.22s** | **97.8 tok/s** |
+
+* **By category (Direct → Direct+Think → Archivist):**
+  * `join_math`: `68.8%` → `87.5%` → **`100.0%` (`16/16`)**
+  * `join_synthesis`: `87.5%` → `100.0%` → **`100.0%` (`16/16`)**
+  * `supersede`: `50.0%` → `100.0%` → **`100.0%` (`4/4`)**
+  * `causal`: `41.7%` → `25.0%` → **`66.7%` (`8/12`)** *(the 4 misses were 2 cap-at-384 truncations on `q10` and 2 strict regex misses on `q14` where the exact fix was named)*
+* **Takeaway:** Pulling distant `Gold_A` into `EVIDENCE:` places both facts inside the live 1,024-tok SWA window before joining, completely eliminating the SWA distance drop (`FactA = FactB = 95.8%`), beating `Direct + Thinking` by **`+14.6 pp`** at **`1.7×` lower latency** and **`+10%` higher `tok/s`** (structured output boosts DSpark acceptance).
+
+---
+
+## 6. Exp 7b — Real-Bank KV-Rewrite Iterative Whiteboard Archivist (`examples/eval_archivist_wb.rs`)
+
+Zero-RoPE KV-rewrite loop (`paste_ranges` 16K unseen episodes → `128`-tok `<think>` warmup → extract compact `FACTS:` + crisp 1-line `SEARCH:` bridge terms → **evict 16K KV** → re-query remaining unseen bank with `score_last(Q + SEARCH)` → stop on `NONE`/`DONE` → final `JOIN → ANSWER` strictly from the compact Whiteboard inside the 1,024-tok SWA window). Both arms run on the exact same bank, GPU attention scorer (`sink=2, λ=0, budget=16384`), and tuned `varloop-mtp-scale300-best-acc.safetensors`.
+
+### A. `transcript_3day` M01–M15 on Real Pre-Packed 333K `agy` Bank (`25` slabs, `798` episodes, `39.4 ms` map)
+Receipt: [`lab/results/wb_agy15_ab.json`](file:///Users/tima/erisinky-wt/exp-lab/lab/results/wb_agy15_ab.json) (deterministic `BENCHMARK_QUESTIONS` grader from `memory_lab/eval_memory.py`).
+
+| Arm | Pass (M01–M15) | Fact Groups Hit | Avg Rounds | Avg Wall |
+|---|---:|---:|---:|---:|
+| **`single_pass`** (16K + 128-tok `<think>`) | **4 / 15 (26.7%)** | **26 / 67 (38.8%)** | 1.00 | 12.5 s |
+| **`wb_archivist`** (zero-shot, KV-rewrite) | **6 / 15 (40.0%, `+2`)** | **32 / 67 (47.8%, `+9.0 pp`)** | 3.80 | 44.7 s |
+
+*(Zero-shot `wb_archivist` beat both `single_pass` (`26/67`) and the old `memory_varloop_4l_s006` adapter (`30/67` in `harness-port.md`) with zero adapter; diagnosing verbose 5K-char whiteboards diluting `score_last` led directly to the compact `FACTS:` + 1-line `SEARCH:` fix tested below.)*
+
+### B. Official LongMemEval-S `0/5` Multi-Session Counting Wall (Full 125K-Token, 45–49-Session Haystacks — Zero Oracle Cheating!)
+Receipt: [`lab/results/wb_lme_ms5_ab.json`](file:///Users/tima/erisinky-wt/exp-lab/lab/results/wb_lme_ms5_ab.json) (the exact 5 multi-session questions from `ids20.txt` that scored **`0/5` across all 6 arms `a..f`** in `longmemeval.md`). Each 125K bank was packed once and both arms ran on the exact same packed bank.
+
+| Question | Gold Sessions | `single_pass` Mounted | `single_pass` Answer | **`wb_archivist` Mounted** | **`wb_archivist` Answer (Zero-Shot)** |
+|---|---:|---:|---|---:|---|
+| `0a995998` (clothing pickup/return, gold=`3`) | 3 | `1/3` | ❌ refused | **`3/3`** | ✅ **PASS** (`3 items...`, `20.4s`) |
+| `c4a1ceb8` (citrus fruits in cocktails, gold=`3`) | 4 | `1/4` | ❌ refused | **`4/4`** | ❌ base refused to extract (`12.9s`) |
+| `80ec1f4f` (museums/galleries in Feb, gold=`2`) | 3 | `1/3` | ❌ refused | **`3/3`** | ✅ **PASS** (`2 different...`, `27.8s`) |
+| `00ca467f` (doctor appts in Mar, gold=`2`) | 3 | `3/3` | ❌ refused | **`3/3`** | ❌ extracted `1` of `2` (`27.3s`) |
+| `a9f6b44c` (bikes serviced in Mar, gold=`2`) | 3 | `0/3` | ❌ refused | **`2/3`** | ❌ base refused to extract (`11.0s`) |
+| **TOTAL (5 hard multi-session)** | **16** | **`6/16` (`37.5%`), `1/5` all-gold** | **`0 / 5` (`0%`)** | **`15/16` (`93.8%`!), `4/5` all-gold (`80%`!)** | **`2 / 5` (`40%`) zero-shot** |
+
+* **Diagnosis & Post-Baseline Next Step (Oracle-Verified Whiteboard Archivist `.ilora`):**
+  * The KV-rewrite `FACTS: + SEARCH:` loop **already cracked the 125K multi-session retrieval wall (`37.5% → 93.8%` gold sessions recovered, `1/5 → 4/5` all-gold mounted, `0/5 → 2/5` answers zero-shot)**.
+  * All 3 remaining misses (`c4a1ceb8` 4/4 mounted, `00ca467f` 3/3 mounted, `a9f6b44c` 2/3 mounted) are purely **base-model extraction/over-refusal inside noisy 16K mounts**.
+  * **After overnight baselines:** Add a `<0.1 ms` mechanical Oracle verifier gate in Rust (admits a Whiteboard bullet ONLY if `ep_id` is currently mounted + key verbatim span exists in that episode) and train an attention-only **Archivist `.ilora`** on the 450 strictly disjoint LongMemEval training questions (`500 - 50` holdout) rewarding (1) Oracle-admitted grounded facts / zero over-refusal, (2) 2nd-order `SEARCH:` gold-session pull, (3) stopping precision (`SEARCH: DONE`), and (4) exact final answer from the clean Whiteboard.
+
+---
+
+## 7. Exp 2 — Span-Level `4L ↔ 5L` Escalation (`5L+...+l17_ctrl`, Early-Stopped & Parked)
+Receipt: [`lab/results/span45_20x2.raw.jsonl`](file:///Users/tima/erisinky-wt/exp-lab/lab/results/span45_20x2.raw.jsonl) (`26` completed interleaved pairs = `52` runs across AIME25 + MATH L4/L5, `varloop-mtp-scale300-best-acc.safetensors`).
+* **Corrected paired accuracy:** `plain_4L` **`20/26` (`76.9%`)** vs `span_4L5L` **`21/26` (`80.8%`)** — **identical `20/21` (`95.2%`) non-truncated accuracy**.
+* **Discordant flips:** `1` (`4L` only) vs `2` (`5L` only), **100% artificial 8,192-tok cap boundary jitter** (`McNemar p = 1.00`, zero finite wrong→right rescues).
+* **Throughput:** `plain_4L` **`86.47 tok/s`** vs `span_4L5L` **`80.65 tok/s` (`-6.7%`, `avgL = 4.228`)**, incompatible with `step_ride`.
+* **Decision:** Keep **plain `4L` + Exp 1c tuned DSpark** (`varloop-mtp-scale300-best-acc.safetensors`) for tonight's overnight benchmarks; never impose artificial 8K thinking caps on reasoning benchmarks (use 16K–32K + graceful thinking-close with answer reserve).

@@ -913,8 +913,10 @@ impl Inkling {
         self.base_loops = info.loops;
         self.base_lc = self.eng.loopcd_cfg();
         self.base_moe = self.eng.per_pass_moe.get();
-        self.cur.loops = info.loops;
-        self.apply_loops(info.loops);
+        // For span-level 4L<->5L (`5L+...+l17_ctrl`), start at 4L and escalate lazily to 5L on sustained L17 uncertainty!
+        let init_loops = if self.l17.is_some() && info.loops >= 5 { 4 } else { info.loops };
+        self.cur.loops = init_loops;
+        self.apply_loops(init_loops);
         Ok(info)
     }
 
@@ -1997,8 +1999,9 @@ impl Inkling {
             match ev {
                 L17Event::None => break,
                 L17Event::DropTo3L => {
-                    if self.cur.loops > 3 {
-                        self.set_loops(3);
+                    let low = if self.base_loops >= 5 { 4 } else { 3 };
+                    if self.cur.loops > low {
+                        self.set_loops(low);
                     }
                     self.cur.think.on_depth_switch();
                 }
@@ -2084,6 +2087,7 @@ impl Inkling {
             let ds = self.ds.as_mut().expect("use_dspark implies a loaded DSpark");
             // Always pass the state so dyn_think carries across calls. Without `+l17_ctrl` the probe is off, so
             // `read_l17_metrics` is `None` and no L17 event can fire.
+            let low_loops = if self.base_loops >= 5 { 4 } else { 3 };
             let cfg = match self.l17 {
                 Some(p) => L17CtrlCfg {
                     drop_delta: p.drop_delta,
@@ -2094,6 +2098,7 @@ impl Inkling {
                     wave_allowed: self.cur.waves + 1 < p.max_waves,
                     hb_interval: p.hb_interval,
                     hb_toks: p.hb_toks,
+                    low_loops,
                 },
                 None => L17CtrlCfg {
                     drop_delta: 0.0,
@@ -2104,6 +2109,7 @@ impl Inkling {
                     wave_allowed: false,
                     hb_interval: 0,
                     hb_toks: 0,
+                    low_loops,
                 },
             };
             self.eng.enable_l17_probe(self.l17.is_some());
