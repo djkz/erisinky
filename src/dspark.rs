@@ -2282,6 +2282,150 @@ impl DynThink {
     }
 }
 
+/// Sessions riding along main's `generate_spec_dense_varloop` (`api::Inkling::step_ride`). Every verify block holds
+/// main's rows first (anchor and drafts, so its taps and top-64 rows sit where the single verify puts them), then one
+/// row per active rider: the rider's next token at its own position, under its own adapter hook (main's rows under the
+/// engine's). Each rider accepts its one token per step as `step_many` does (greedy its top id; sampled from its row's
+/// top 64 with its own RNG), with dyn_think per rider; its row is committed with main's next commit. A rider stops
+/// after `keep` returns false or at its `max` tokens (the anchor counted); from then on main's blocks go without it,
+/// and with no rider left they are main's single verify.
+pub struct Ride<'a> {
+    seqs: Vec<&'a crate::engine::SeqState>,
+    hooks: Vec<Option<&'a crate::persona::PersonaHook>>,
+    max: Vec<usize>,
+    /// Per rider: the next position to verify (its token is in place there).
+    pos: Vec<usize>,
+    /// Per rider: tokens emitted, the anchor first; `out[r][..fed[r]]` are fed.
+    pub out: Vec<Vec<u32>>,
+    pub fed: Vec<usize>,
+    done: Vec<bool>,
+    /// The riders of the block on the GPU or just read, in block order after main's `w` rows (committed next).
+    rows: Vec<usize>,
+    w: usize,
+    pub rngs: Vec<u64>,
+    /// Think steering on: each rider's dyn_think state.
+    pub think: Option<(crate::engine::ThinkSteerCfg, Vec<DynThink>)>,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    keep: &'a mut dyn FnMut(usize, u32) -> bool,
+}
+
+impl<'a> Ride<'a> {
+    /// Riders `starts[r]` = (first position, anchor, most tokens counting the anchor), each cache holding `p0 + max + 1`
+    /// positions with its verify buffers. The anchors are emitted here (`keep`), as `generate` emits its own first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        seqs: Vec<&'a crate::engine::SeqState>,
+        hooks: Vec<Option<&'a crate::persona::PersonaHook>>,
+        starts: &[(usize, u32, usize)],
+        rngs: Vec<u64>,
+        think: Option<(crate::engine::ThinkSteerCfg, Vec<DynThink>)>,
+        temp: f32,
+        top_p: f32,
+        top_k: usize,
+        keep: &'a mut dyn FnMut(usize, u32) -> bool,
+    ) -> Self {
+        let n = seqs.len();
+        assert!(n == hooks.len() && n == starts.len() && n == rngs.len(), "ride: one hook, start and RNG per rider");
+        for (st, &(p0, a, _)) in seqs.iter().zip(starts) {
+            st.set_tokens(p0, &[a]);
+        }
+        let done = starts.iter().enumerate().map(|(r, &(_, a, m))| !keep(r, a) || m <= 1).collect();
+        Ride {
+            seqs,
+            hooks,
+            max: starts.iter().map(|s| s.2).collect(),
+            pos: starts.iter().map(|s| s.0).collect(),
+            out: starts.iter().map(|s| vec![s.1]).collect(),
+            fed: vec![0; n],
+            done,
+            rows: Vec::new(),
+            w: 0,
+            rngs,
+            think,
+            temp,
+            top_p,
+            top_k,
+            keep,
+        }
+    }
+
+    /// Main's dense verify of `t` rows at `p0` (the engine's sequence) with every active rider's row after them; with
+    /// none, exactly main's single verify.
+    fn encode_verify(&mut self, eng: &Engine, e: &Enc, p0: usize, t: usize) {
+        assert!(self.rows.is_empty(), "ride: the last block's riders are committed before the next verify");
+        self.rows = (0..self.seqs.len()).filter(|&r| !self.done[r]).collect();
+        self.w = t;
+        if self.rows.is_empty() {
+            return eng.encode_verify_tokens_dense(e, p0, t, true);
+        }
+        if let Some((cfg, dts)) = &self.think {
+            // main's rows keep the scale its loop set
+            let mut sc = eng.think_steer_scales.get();
+            for (a, &r) in self.rows.iter().enumerate() {
+                sc[t + a] = dts[r].steer(cfg, true);
+            }
+            eng.think_steer_scales.set(sc);
+        }
+        let slot = eng.persona.borrow();
+        let mut jobs = vec![(&eng.seq, p0, t)];
+        jobs.extend(self.rows.iter().map(|&r| (self.seqs[r], self.pos[r], 1)));
+        let mut hooks = vec![slot.as_ref()];
+        hooks.extend(self.rows.iter().map(|&r| self.hooks[r]));
+        eng.encode_verify_tokens_dense_multi_hooks(e, &jobs, &hooks, true);
+    }
+
+    /// After the block's wait: each rider's token from its row, its next position's token set, its stop checked.
+    fn accept(&mut self, eng: &Engine) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let top = eng.read_verify_topk(self.w + self.rows.len());
+        let softcap = eng.effective_decode_softcap();
+        let no_draft = DraftProposal { tokens: Vec::new(), dists: None };
+        for (a, &r) in self.rows.iter().enumerate() {
+            let row = &top[self.w + a];
+            let tok = if self.temp <= 0.0 {
+                row.ids[0]
+            } else {
+                let o = verify_draft_topk_with_policy_masked(
+                    std::slice::from_ref(row), &no_draft, self.temp, self.top_p, self.top_k, softcap, AcceptPolicy::exact(), 0, &mut self.rngs[r],
+                );
+                o.next_token
+            };
+            self.seqs[r].set_tokens(self.pos[r] + 1, &[tok]);
+            self.out[r].push(tok);
+            if let Some((cfg, dts)) = self.think.as_mut() {
+                dts[r].observe(cfg, true, tok, low_margin(row));
+            }
+            if !(self.keep)(r, tok) || self.out[r].len() >= self.max[r] {
+                self.done[r] = true;
+            }
+            if let Some((cfg, dts)) = self.think.as_mut() {
+                dts[r].retune(cfg);
+            }
+        }
+    }
+
+    /// Commit the last block's rider rows (each its one verified row), beside main's commit.
+    fn encode_commit(&mut self, eng: &Engine, e: &Enc) {
+        for r in std::mem::take(&mut self.rows) {
+            eng.encode_commit_verify_dense_seq(e, self.seqs[r], self.pos[r], 1);
+            self.pos[r] += 1;
+            self.fed[r] += 1;
+        }
+    }
+}
+
+/// Main's verify of `t` rows at `p0`: its single verify, or with riders the ride's block.
+fn encode_verify_main(eng: &Engine, e: &Enc, p0: usize, t: usize, ride: Option<&mut Ride>) {
+    match ride {
+        Some(r) => r.encode_verify(eng, e, p0, t),
+        None => eng.encode_verify_tokens_dense(e, p0, t, true),
+    }
+}
+
 // ----------------------------------------------------------------------------- Lossless Speculative Decoding Drivers
 #[derive(Clone, Debug, Default)]
 pub struct SpecStats {
@@ -2449,7 +2593,7 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
 ) -> (Vec<u32>, SpecStats) {
     generate_spec_dense_varloop(
         eng, dspark, sam, p0, anchor_tok, max_new_toks, n_spec,
-        temp, top_p, top_k, rng, None, None, None, on_token,
+        temp, top_p, top_k, rng, None, None, None, None, on_token,
     )
 }
 
@@ -2457,6 +2601,8 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
 /// - `emargin_cfg = Some((min_l, max_l, margin_thr))`: verifies batches at `min_l` and escalates only uncertain tokens to `max_l`.
 /// - `probe_cfg = Some((early_toks, max_probe_toks, max_low_margin_frac))`: fast shallow probe that sets `stats.probe_escalated = true`
 ///   and stops early whenever uncertainty spikes or generation exceeds `max_probe_toks` (zero KV poisoning!).
+/// - `ride = Some(..)`: riders take one row each in every verify block after main's (`Ride`); fixed `n_spec` only, no
+///   `emargin_cfg` or `probe_cfg` (the paths that leave the fused verify). `None`: the single path, unchanged.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
     eng: &Engine,
@@ -2473,8 +2619,10 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
     emargin_cfg: Option<(usize, usize, f32)>,
     probe_cfg: Option<(usize, usize, f32)>,
     mut l17_ctrl: Option<(L17CtrlCfg, &mut L17CtrlState)>,
+    mut ride: Option<&mut Ride>,
     mut on_token: F,
 ) -> (Vec<u32>, SpecStats) {
+    assert!(ride.is_none() || (n_spec > 0 && emargin_cfg.is_none() && probe_cfg.is_none()), "ride: fixed K, no emargin or probe");
     if let Some((min_l, _, _)) = emargin_cfg {
         eng.set_loops(min_l);
     }
@@ -2522,7 +2670,20 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
         batch.clear();
         batch.push(anchor_tok);
         batch.extend_from_slice(&prop.tokens);
-        let (top64, v_ms) = eng.verify_tokens_dense(p0, &batch, true);
+        let (top64, v_ms) = match ride.as_deref_mut() {
+            None => eng.verify_tokens_dense(p0, &batch, true),
+            Some(r) => {
+                eng.set_tokens(p0, &batch);
+                let cb = eng.gpu.cmd();
+                let e = Enc::new(&cb);
+                r.encode_verify(eng, &e, p0, batch.len());
+                e.end();
+                cb.commit();
+                cb.waitUntilCompleted();
+                r.accept(eng);
+                (eng.read_verify_topk(batch.len()), (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3)
+            }
+        };
         stats.verify_ms += v_ms;
         (prop, true, top64, v_ms)
     } else {
@@ -2531,10 +2692,13 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
         let e0 = Enc::new(&cb0);
         dspark.encode_draft(eng, &e0, p0, anchor_tok, k0, temp, top_p, top_k, rng);
         dspark.encode_copy_verify_toks(&e0, eng.toks_buf(), p0, anchor_tok, k0);
-        eng.encode_verify_tokens_dense(&e0, p0, k0 + 1, true);
+        encode_verify_main(eng, &e0, p0, k0 + 1, ride.as_deref_mut());
         e0.end();
         cb0.commit();
         cb0.waitUntilCompleted();
+        if let Some(r) = ride.as_deref_mut() {
+            r.accept(eng);
+        }
         let gpu_ms = (cb0.GPUEndTime() - cb0.GPUStartTime()) * 1e3;
         let est_d = adapt.est_draft_ms(k0).min(gpu_ms * 0.35);
         let est_v = (gpu_ms - est_d).max(1.0);
@@ -2921,21 +3085,27 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
         let cb = eng.gpu.cmd();
         let e = Enc::new(&cb);
         eng.encode_commit_verify_dense(&e, p0, emit_count);
+        if let Some(r) = ride.as_deref_mut() {
+            r.encode_commit(eng, &e);
+        }
         let taps_buf = eng.verify_taps_buf();
         dspark.encode_ingest_context_kv_chunk(&e, &taps_buf, 8, 0, emit_count, p0, true);
         if let Some(ref prop) = next_sam_prop {
             e.barrier();
-            eng.encode_verify_tokens_dense(&e, next_p0, prop.tokens.len() + 1, true);
+            encode_verify_main(eng, &e, next_p0, prop.tokens.len() + 1, ride.as_deref_mut());
         } else if let Some(nk) = next_gpu_k {
             e.barrier();
             dspark.encode_draft(eng, &e, next_p0, next_anchor, nk, temp, top_p, top_k, rng);
             dspark.encode_copy_verify_toks(&e, eng.toks_buf(), next_p0, next_anchor, nk);
-            eng.encode_verify_tokens_dense(&e, next_p0, nk + 1, true);
+            encode_verify_main(eng, &e, next_p0, nk + 1, ride.as_deref_mut());
         }
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
         let fused_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+        if let Some(r) = ride.as_deref_mut() {
+            r.accept(eng);
+        }
         if let Some((min_l, max_l, _)) = emargin_cfg {
             eng.mirror_pass_kv_cs_range(p0, emit_count, min_l - 1, max_l, false);
         }

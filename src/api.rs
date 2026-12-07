@@ -1365,6 +1365,135 @@ impl Inkling {
         GenOut { toks: o.toks, end_pos, pending, next, steps: o.steps, wall_ms, prefill_ms: 0.0, loop_toks }
     }
 
+    /// Main decodes on its single DSpark path while `riders` ride along, one token each per main step: every verify
+    /// block holds main's anchor and drafts and then one row per rider (`dspark::Ride`). `main` and each rider are
+    /// (session, anchor) as `step_many` takes them; a rider computes under its hook (or none), main under the engine's,
+    /// as `generate` does. Up to `max` tokens each, the anchor counted. Returns main's `GenOut`, then one per rider.
+    ///
+    /// - Main's tokens and steps are `generate`'s: its rows compute as its single verify, its drafter ingests its own
+    ///   taps, its SAM observes its tokens. A rider's are its T = 1 verify chain's (as `step_many`'s), its dyn_think per
+    ///   row; its drafter does not see them (its next `generate` drafts without context for about a window).
+    /// - A rider stops at EOS, at `max` or when `on_token` returns false for it; main goes on. When main stops (the same
+    ///   rules), every rider stops with it: each has its last token pending.
+    /// - No riders: `step_many` with main alone (`generate`).
+    ///
+    /// Refused (`Err`, before anything runs): no drafter in the policy, spec K 0 (`AdaptiveK`: its K follows the
+    /// verify time, which the riders change) or K + 1 + riders over the block's 8 rows, `+l17_ctrl` (its events change
+    /// main's depth inside the call), riders at main's depth not all, a session twice, a query capture armed, a feature
+    /// the multi verify does not run (`Engine::multi_verify_blocker`), a hook that merges a router LoRA in a block with
+    /// another hook or none.
+    pub fn step_ride(
+        &mut self,
+        main: (SessionId, u32),
+        riders: &[(SessionId, u32, Option<&PersonaHook>)],
+        max: usize,
+        s: &Sampling,
+        on_token: &mut dyn FnMut(SessionId, u32) -> bool,
+    ) -> Result<Vec<GenOut>, String> {
+        if riders.is_empty() {
+            return self.step_many(&[main], max, s, on_token);
+        }
+        let (home, eos) = (self.current(), self.eos());
+        if max == 0 {
+            return Err("step_ride: max 0".into());
+        }
+        if !self.use_dspark {
+            return Err("step_ride: main rides its DSpark verify; the policy has no drafter (step_many batches without one)".into());
+        }
+        if self.spec_k == 0 {
+            return Err("step_ride: spec K 0 (AdaptiveK) follows the verify time, which the riders change; set a fixed K".into());
+        }
+        if self.spec_k + 1 + riders.len() > 8 {
+            return Err(format!("step_ride: K {} + 1 rows for main and {} riders; one verify block holds 8", self.spec_k, riders.len()));
+        }
+        if self.l17.is_some() {
+            return Err("step_ride: +l17_ctrl changes main's depth inside the call".into());
+        }
+        if self.capture_tail.is_some() {
+            return Err("step_ride: a query capture is armed".into());
+        }
+        let loops = self.sess(main.0 .0).ok_or_else(|| format!("step_ride: no session {}", main.0 .0))?.loops;
+        let mut starts = Vec::with_capacity(riders.len());
+        let mut rngs = Vec::with_capacity(riders.len());
+        for (i, &(id, anchor, _)) in riders.iter().enumerate() {
+            if id == main.0 || riders[..i].iter().any(|r| r.0 == id) {
+                return Err(format!("step_ride: session {} twice", id.0));
+            }
+            let ss = self.sess(id.0).ok_or_else(|| format!("step_ride: no session {}", id.0))?;
+            if ss.loops != loops {
+                return Err("step_ride: a rider runs at another depth than main".into());
+            }
+            let p0 = ss.hist.len();
+            let m = max.min(ss.ctx.saturating_sub(p0 + 16 + 64));
+            if m == 0 {
+                return Err(format!("step_ride: session {} context full at {p0} of {}", id.0, ss.ctx));
+            }
+            starts.push((p0, anchor, m));
+            rngs.push(ss.rng);
+        }
+        {
+            let slot = self.eng.persona.borrow();
+            let hooks: Vec<Option<&PersonaHook>> = std::iter::once(slot.as_ref()).chain(riders.iter().map(|r| r.2)).collect();
+            let ptr = |h: &Option<&PersonaHook>| h.map(|h| h as *const PersonaHook);
+            if hooks.iter().any(|h| ptr(h) != ptr(&hooks[0])) {
+                if let Some(h) = hooks.iter().flatten().find(|h| h.merges_router()) {
+                    return Err(format!("step_ride: adapter `{}` merges a router LoRA, which batches with no other adapter", h.ad0.name));
+                }
+            }
+        }
+        self.switch(main.0)?;
+        if let Some(f) = self.eng.multi_verify_blocker() {
+            self.switch(home)?;
+            return Err(format!("step_ride: the multi-sequence verify does not run with {f} on"));
+        }
+        let ts_cfg = self.eng.think_steer_cfg.get();
+        let mut taken: Vec<Parked> = riders.iter().map(|r| self.parked[r.0 .0].take().expect("a parked rider")).collect();
+        let on = std::cell::RefCell::new(on_token);
+        let t0 = Instant::now();
+        let (main_out, ride_out) = {
+            for p in &taken {
+                self.eng.ensure_verify_buf_of(&p.seq);
+            }
+            let think = dspark::think_steer_on(&ts_cfg)
+                .then(|| (ts_cfg, taken.iter().zip(riders).map(|(p, r)| DynThink::start(Some(&p.sess.think), &ts_cfg, r.1)).collect()));
+            let mut keep = |r: usize, t: u32| (*on.borrow_mut())(riders[r].0, t) && t != eos;
+            let mut ride = dspark::Ride::new(
+                taken.iter().map(|p| &p.seq).collect(),
+                riders.iter().map(|r| r.2).collect(),
+                &starts,
+                rngs,
+                think,
+                s.temp,
+                s.top_p,
+                s.top_k,
+                &mut keep,
+            );
+            let g = self.gen_once(main.1, max, s, &mut |t| (*on.borrow_mut())(main.0, t) && t != eos, Some(&mut ride));
+            (g, (ride.out, ride.fed, ride.rngs, ride.think))
+        };
+        let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+        for (r, p) in riders.iter().zip(taken.drain(..)) {
+            self.parked[r.0 .0] = Some(p);
+        }
+        let (mut g, _) = match main_out {
+            Ok(x) => x,
+            Err(e) => {
+                self.switch(home)?;
+                return Err(e);
+            }
+        };
+        g.loop_toks = g.toks.len() * loops;
+        let mut res = vec![g];
+        let (outs, fed, rngs, think) = ride_out;
+        for (r, (toks, fed)) in outs.into_iter().zip(fed).enumerate() {
+            self.switch(riders[r].0)?;
+            self.cur.rng = rngs[r];
+            res.push(self.commit_many(starts[r].0, ManyOut { toks, fed, steps: fed }, wall_ms, think.as_ref().map(|t| &t.1[r])));
+        }
+        self.switch(home)?;
+        Ok(res)
+    }
+
     // ----------------------------------------------------------------------------------------------- prefill
 
     /// Feed all of `toks` at `fed()` with logits at the end, as `varloop-bench` prefills a prompt or a tool result
@@ -1851,7 +1980,7 @@ impl Inkling {
         let mut anchor = anchor;
         loop {
             let loops = self.cur.loops;
-            let (part, ev) = self.gen_once(anchor, max - acc.toks.len(), s, on_token)?;
+            let (part, ev) = self.gen_once(anchor, max - acc.toks.len(), s, on_token, None)?;
             acc.loop_toks += part.toks.len() * loops;
             acc.toks.extend_from_slice(&part.toks);
             acc.end_pos = part.end_pos;
@@ -1931,6 +2060,7 @@ impl Inkling {
         max: usize,
         s: &Sampling,
         on_token: &mut dyn FnMut(u32) -> bool,
+        ride: Option<&mut dspark::Ride>,
     ) -> Result<(GenOut, L17Event), String> {
         let p0 = self.fed();
         let room = self.cur.ctx.saturating_sub(p0 + 16 + 64);
@@ -1988,10 +2118,12 @@ impl Inkling {
                 None,
                 None,
                 Some((cfg, &mut self.cur.think)),
+                ride,
                 |t| on_token(t),
             );
             (out, st.end_pos, st.pending_tok, st.steps, st.l17_event)
         } else {
+            assert!(ride.is_none(), "ride: main rides its DSpark verify");
             let (o, e, p, n) = self.generate_plain(p0, anchor, max, s, on_token);
             (o, e, p, n, L17Event::None)
         };
