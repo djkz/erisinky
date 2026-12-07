@@ -38,13 +38,22 @@ every existing call acts on it. With one session the API behaves exactly as befo
   - It returns one `GenOut` per job, with the same anchor, pending and next convention as `generate`. A session that
     stopped while its next step was already on the GPU (greedy, no steering) had its last token fed by that step: it
     reports `pending: None, next: Some(_)`.
+  - Every session computes under the engine's adapter hook (`Engine::persona`), if any (branch `multi-persona`).
   - It refuses (`Err`, never the engine's abort):
     - while the engine runs a feature the multi verify does not (`Engine::multi_verify_blocker`, checked at the jobs'
       depth): LoopCD-Logits or -Adaptive (`loopcd_adapt`; the default's `loopcd:0.25` is LoopCD-Hidden and runs), an
-      adapter (persona), an expert budget, sticky routing;
+      expert budget, sticky routing;
     - sessions at different depths;
     - more than 8 jobs;
     - while a query capture is armed.
+- `step_many_with(&[(SessionId, anchor, Option<&PersonaHook>)], ...)` (branch `multi-persona`): `step_many` with each
+  session under its own adapter hook, or none. The hooks stay outside the engine (a harness pool keeps them), and
+  sessions under one hook share it. Each session's tokens are its T=1 verify chain's under its hook. Besides
+  `step_many`'s refusals, it refuses:
+  - while the engine holds a hook: every hook is passed per job, so take the engine's out first;
+  - one job with a hook: one job runs `generate`, which computes under the engine's hook, so put the hook there and
+    call `step_many`;
+  - a hook that merges a router LoRA, beside another hook or none (below).
 - The anchor is passed in, as `generate` takes it. The API stores no tail, so the harness's `Tail` stays the only copy.
 
 ## Per-field table (`Inkling` before -> now)
@@ -69,7 +78,7 @@ every existing call acts on it. With one session the API behaves exactly as befo
 | `seam_cap`, `splice_debug` | shared | settings | |
 | `capture_tail` (engine `qcap`) | not per session | `switch` and `step_many` refuse while armed | refused while armed |
 | engine K/V disk tier | not per session | `new_session` and `switch` refuse while it is on | refused while on |
-| engine persona hook (adapter) | engine-global | not swapped by the API; the harness swaps it (`set_adapter`) | |
+| engine persona hook (adapter) | engine-global | not swapped by the API; the harness swaps it (`set_adapter`). `step_many_with` takes a hook per job instead, the engine's slot empty | |
 | `think_steer_scales` | nothing to carry | `generate` sets them from `think` at its start and zeroes them at its end; `step_many` sets one per block row from each session's `think` and zeroes them at its end | |
 | AdaptiveK, K0 tap ring, draft scratch | nothing to carry | local to one `generate` call | |
 | DSpark shortlist | shared | the API never sets it | |
@@ -156,6 +165,56 @@ On the GPU (`B` is this tree's `target/release/inkling`; `S0` is `~/erisinky-wt/
 No run exercises: the RNG copy (greedy only), the refusals, `synced` above the depth after an L17 drop, and a fork
 refusing its source's snapshots. They hold by reading.
 
+### Branch `multi-persona`: an adapter per row in the multi verify
+
+What a hook changes in the dense verify, and how a block under several hooks (none counted as one) runs it
+(`Engine::encode_verify_tokens_dense_multi_hooks`; no new kernel):
+- One hook over the whole block, or none: it is bound for every stage, as the single verify binds the engine's. These
+  are the same commands as before. `step_many` (the engine's hook on every row) always runs this way.
+- Several: the base parameter buffer is bound, and each run of consecutive rows under one hook (a group) runs the
+  stages that read the hook's tensors under its own:
+  - LoRA deltas on wq, gate, wr, sink, wk, wv and wo (`encode_lin_at`, the group's rows);
+  - the loop controllers' down, gain and forget, merged into the hook's `pb_live` (`ctrl_b_rows`: down, gain/forget
+    and apply per group, three barriers each);
+  - the depth-mix queries (AttnRes, message, output) in `pb_live` (`mix_groups`: one `k_mix_verify` per group, one
+    barrier);
+  - the conv weights (K/V, attention post, FFN post) in `pb_live`: those stages already run per sequence, and each
+    binds its row's buffer.
+  - Every other stage reads only what `pb_live` copies from the base (norms, clips, biases, the weights), so it runs
+    once over the block.
+- The router: a router LoRA is merged into `pb_live`, but the fused router/top-k/route kernel routes the whole block
+  in one dispatch under one buffer. So a mixed block refuses a hook that merges one (`PersonaHook::merges_router`), and
+  the engine asserts it. Splitting the logits per group is a kernel change to `k_router_topk_route_verify`: logits for
+  a row range only, then one route over all rows.
+- The experts' LoRA: the dense verify applies none, on the single path too (only decode and prefill do). The multi
+  verify matches it. `bench-persona` prints whether the adapter has one.
+- `pb_live` is a copy of the base taken at `set_blend`. A base edited after that (`apply_ws_patch`) would differ from
+  it outside the patches; no inkarus policy edits it.
+
+Without the GPU: the release build and its examples compile, and so does `inkarus-engine-inkling` (a scratch copy
+pointed at this tree), all with no warnings. The lib unit tests pass, and clippy reports nothing in the changed lines.
+On the single path, every changed function (`bind`, `ctrl_b`, `encode_lin`, the verify's mixes and LoRA) encodes the
+same commands as before (row offset 0, one group).
+
+On the GPU (`B` this tree's `target/release/inkling`, `S0` `~/erisinky-wt/fork-session` at 0a01606, `A` the adapter
+`/Users/tima/erisinky/experiments/erisinky-turbo-varloop/runs/track2_r3_8k/ckpts/varloop_track2_r3_s020.ilora`, which
+has LoRA deltas and loop-controller LoRAs, and no router, expert or structural tensors). `bench-persona` prints the
+references per prompt and adapter (generate alone tok/s, generate vs T=1 chain), then per prompt the T=1 chain with the
+adapter vs without. Then come the patterns `--`, `A-`, `AA`, `---`, `A-A`, `AAA` (`step_many_with`) and `AA*`
+(`step_many`, the hook in the engine): tok/s, the ratio to the no-adapter pattern at that B and to the sessions alone
+one after another, and each row against its own T=1 chain. Last, the two refusals.
+
+| Command | Expect |
+|---|---|
+| `$B bench-persona -m $M --dspark $D --spec-k 3 --adapter $A --prompts $P -n 128 --policy 4L+ws5p+dspark` | per prompt, with vs without the adapter: `FIRST DIVERGENCE` (otherwise the parity says nothing about the adapter; raise `-n` or `--adapter-strength`). Every row of every pattern `identical` to its T=1 chain. `A-` and `A-A` exercise the groups; `AA`, `AAA` and `AA*` the one-hook bind. Speed: `AA`/`AAA` vs no adapter is the LoRA's cost; `A-`/`A-A` adds the per-group controller barriers. Refusals: both print a message (no `NOT REFUSED`) |
+| `$B bench-persona -m $M --dspark $D --spec-k 3 --adapter $A --prompts $P -n 512 --policy 4L+ws5p+dspark+loopcd:0.25+dyn_think` | the same under the default policy (dyn_think per row, LoopCD-Hidden's reference pass per group). generate vs T=1 chain may diverge (step boundaries) |
+| `$B check-spec -m $M --dspark $D` | bit-exact (no kernel changed; the single verify encodes the same commands) |
+| `cargo run --release --example api_ab -- --model $M --dspark $D` in `S0` twice, then in this tree; stdout, `(ms N)` stripped, diffed | the two base runs agree; this tree's run agrees with them |
+
+No run compares the single verify under a hook with 0a01606: `api_ab` has no adapter. That it is unchanged holds by
+reading (above). A hook with structural tensors (sconv, AttnRes queries) or a second, different hook in one block is
+not exercised: the test adapter has neither.
+
 ## Inkarus side (design only)
 
 - **`Model` trait.** Add `new_session(ctx) -> Res<Sid>`, `switch(Sid)`, `drop_session(Sid)`, and
@@ -176,8 +235,9 @@ refusing its source's snapshots. They hold by reading.
   sets the session's depth on `switch`, but not its adapter.
 - **Adapters.** `switch` must also move the session's hook into `eng.persona`. The pool already makes that a pointer
   move.
-  - The multi verify refuses any persona, so sessions under an adapter decode alone, or the engine grows adapter
-    support in the multi verify: per row for different roles, or one hook for all rows, which needs a parity check.
+  - The multi verify takes a hook per row (branch `multi-persona`, below): `generate_many` takes the main session's
+    hook out of the engine slot and passes each session's hook (main's, a role's from the pool, or none) to
+    `step_many_with`, then puts main's back. A lone session still runs `generate` under the slot's hook.
   - Paste cache: `set_kv_cache_dir` names the directory by model and the session's own adapter (`zrk_dir::cache_dir`)
     and replaces the engine's one cache. The in-memory key has no adapter id, and the cache is shared by every
     session. `append_cached` already falls back to a plain `append` while a role's adapter is in (`adapters.active()`).
