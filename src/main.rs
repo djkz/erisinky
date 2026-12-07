@@ -2079,6 +2079,7 @@ fn bench_sessions(o: &Opts) {
     }
     let many_toks: usize = outs.iter().map(Vec::len).sum();
     let mut alone_toks = 0usize;
+    let batched: Vec<usize> = outs.iter().map(Vec::len).collect();
     if refused.is_none() {
         for b in 0..b_len {
             let Some((a, seen)) = st[b] else { continue };
@@ -2097,7 +2098,9 @@ fn bench_sessions(o: &Opts) {
                  many_toks as f64 / (many_ms * 1e-3), (many_toks as f64 / many_ms) / (rr_toks as f64 / rr_ms),
                  (many_toks as f64 / many_ms) / (ref_toks as f64 / ref_ms));
         for b in 0..b_len {
-            println!("    session {b} vs T=1 chain alone: {} | vs generate alone: {}", first_div(&outs[b], &ref_t1[b]), first_div(&outs[b], &ref_gen[b]));
+            let k = batched[b].min(ref_t1[b].len());
+            println!("    session {b} vs T=1 chain alone: batched part {} | whole {} | vs generate alone: {}",
+                     first_div(&outs[b][..k], &ref_t1[b][..k]), first_div(&outs[b], &ref_t1[b]), first_div(&outs[b], &ref_gen[b]));
         }
     }
 
