@@ -1810,14 +1810,16 @@ fn bench_multiseq(o: &Opts) {
     for &b_len in &sizes {
         if b_len * (k + 1) > 8 { println!("  B={b_len} | SKIPPED ({b_len} x {} rows > 8)", k + 1); continue; }
         let mut seqs: Vec<engine::SeqState> = (0..b_len).map(|_| eng.new_seq()).collect();
-        let mut bds = ds.as_ref().map(|_| dspark::BatchDSpark::new(&eng, b_len, k, ctx_need));
+        let mut bds = ds.as_ref().map(|_| dspark::BatchDSpark::new(&eng, b_len, k, o.ctx));
         let mut rng = o.seed;
         let t0 = std::time::Instant::now();
-        let mut starts = Vec::with_capacity(b_len);
-        for b in 0..b_len {
+        let mut starts = vec![(0usize, 0u32); b_len];
+        // last stream first: a stream's prompt ingest refreshes the f_rnn of every lower stream too (from its own row 0),
+        // so each lower stream is ingested after it
+        for b in (0..b_len).rev() {
             let draft = ds.as_ref().zip(bds.as_mut());
             let f = dspark::prefill_seq_with_bds(&mut eng, &mut seqs[b], draft, b, &prompts[b], n, temp, o.top_p, o.top_k, &mut rng);
-            starts.push((prompts[b].len(), f));
+            starts[b] = (prompts[b].len(), f);
         }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
         let draft = ds.as_ref().zip(bds.as_mut());
