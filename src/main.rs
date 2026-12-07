@@ -1871,7 +1871,8 @@ fn bench_multiseq(o: &Opts) {
 /// b of `--prompts` (default `bench_prompts.txt`), greedy, `-n` tokens each (default 256), stopping at EOS, `--policy`
 /// (default `4L+ws5p+dspark`, `4L+ws5p` without a drafter), spec K fixed (`--spec-k`, default 3) so runs repeat.
 /// - References, each prompt alone in a fresh session: `generate` uninterrupted, `generate` in the turns of (a), and the
-///   T = 1 dense verify chain.
+///   T = 1 dense verify chain (timed; with think steering on, each step steered from the session's own dyn_think state
+///   as `generate` steers, and the steered steps counted).
 /// - (a) round robin: `switch` + `generate` 16 tokens per turn; every switch timed.
 /// - (b) `step_many` over all sessions in calls of up to 64 tokens, one of them current. The first call stops every
 ///   session at its 40th token with its next step in flight; the batched calls end 32 tokens short of `-n` and each
@@ -1955,6 +1956,9 @@ fn bench_sessions(o: &Opts) {
     // dense verify chain.
     let (mut ref_gen, mut ref_rr, mut ref_t1) = (Vec::new(), Vec::new(), Vec::new());
     let (mut ref_toks, mut ref_ms) = (0usize, 0f64);
+    let (mut t1_toks, mut t1_ms, mut t1_steered) = (0usize, 0f64, Vec::new());
+    let ts_cfg = ink.eng.think_steer_cfg.get();
+    let steer = dspark::think_steer_on(&ts_cfg);
     for p in &prompts {
         let (id, a) = fresh(&mut ink, p);
         ink.switch(id).unwrap();
@@ -1976,20 +1980,38 @@ fn bench_sessions(o: &Opts) {
         let (id, a) = fresh(&mut ink, p);
         ink.switch(id).unwrap();
         let (mut toks, mut cur, mut pos) = (vec![a], a, ink.fed());
+        let mut dt = dspark::DynThink::start(Some(ink.l17_state()), &ts_cfg, a);
+        let mut steered = 0usize;
+        let t = std::time::Instant::now();
         while toks.len() < n && cur != eos {
+            if steer {
+                let sc = dt.steer(&ts_cfg, true);
+                steered += (sc != 0.0) as usize;
+                ink.eng.think_steer_scales.set([sc; 8]);
+            }
             let (t64, _) = ink.eng.verify_tokens_dense(pos, &[cur], false);
             ink.eng.commit_verify_dense(pos, 1);
             cur = t64[0].ids[0];
             toks.push(cur);
+            dt.observe(&ts_cfg, true, cur, dspark::low_margin(&t64[0]));
+            dt.retune(&ts_cfg);
             pos += 1;
         }
+        if steer {
+            ink.eng.think_steer_scales.set([0.0; 8]);
+        }
+        t1_ms += t.elapsed().as_secs_f64() * 1e3;
+        t1_toks += toks.len() - 1;
+        t1_steered.push((steered, toks.len() - 1));
         ref_t1.push(toks);
         ink.switch(main_id).unwrap();
         ink.drop_session(id).unwrap();
     }
-    println!("  alone, generate: {ref_toks} tok in {ref_ms:.0} ms -> {:.1} tok/s", ref_toks as f64 / (ref_ms * 1e-3));
+    println!("  alone, generate: {ref_toks} tok in {ref_ms:.0} ms -> {:.1} tok/s | T=1 chain: {t1_toks} tok in {t1_ms:.0} ms -> {:.1} tok/s",
+             ref_toks as f64 / (ref_ms * 1e-3), t1_toks as f64 / (t1_ms * 1e-3));
     for b in 0..b_len {
-        println!("    prompt {b}: {}  | generate vs T=1 chain: {} | generate vs in turns: {}", dec(&ink, &ref_gen[b]),
+        let st = if steer { format!(" | T=1 chain steered {} of {} steps", t1_steered[b].0, t1_steered[b].1) } else { String::new() };
+        println!("    prompt {b}: {}  | generate vs T=1 chain: {} | generate vs in turns: {}{st}", dec(&ink, &ref_gen[b]),
                  first_div(&ref_gen[b], &ref_t1[b]), first_div(&ref_gen[b], &ref_rr[b]));
     }
 

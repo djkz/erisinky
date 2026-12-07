@@ -541,7 +541,8 @@ fn decode_many(
     };
     let mut inflight: VecDeque<(Vec<(usize, usize)>, CmdBuf)> = VecDeque::new();
     // steered: the next step, encoded while one runs (its rows, its scales)
-    let mut ahead: Option<(Vec<(usize, usize)>, [u32; 8], CmdBuf)> = None;
+    type Step = (Vec<(usize, usize)>, [u32; 8], CmdBuf);
+    let mut ahead: Option<Step> = None;
     loop {
         while inflight.len() < depth {
             let rows = next_rows(&done, &queued, &pos);
@@ -1698,6 +1699,11 @@ impl Inkling {
             anchor = self.first_token(&fed, s);
         }
         Ok(acc)
+    }
+
+    /// The current session's L17 / dyn_think state (what `generate` starts from).
+    pub fn l17_state(&self) -> &L17CtrlState {
+        &self.cur.think
     }
 
     /// Counts of the L17 controller since the session start (restored with snapshots).
