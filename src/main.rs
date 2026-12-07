@@ -36,7 +36,7 @@ commands:
   check-verify      verify Dense & Sparse small-T (T <= 8) speculative verification parity
   bench-verify      measure Dense & Sparse 128K verification cost curve across T = 1..8
   check-spec        verify 100% lossless bit-exact DSpark speculative decoding on Dense & Sparse
-  harvest-dspark    DSpark training shards: each --prompts line generated under --policy (-n, --spec-k), one safetensors per sequence in --out DIR (--harvest-k 4; --stride 1; --dump-draft; --greedy default, --temp T)
+  harvest-dspark    DSpark training shards: each --prompts line generated under --policy (-n, --spec-k), one safetensors per sequence in --out DIR (--harvest-k 4; --stride 1; --dump-draft; --check: same tokens with the log off; --greedy default, --temp T)
   bench-spec       benchmark DSpark speculative decoding across K = 2..7 & auto on Dense & Sparse 128K
   bench-turbo       ablate & benchmark Turbo speculative levers (#1,#2,#3,#4,#6) with True-Model RefPPL
   check-loopcd      verify LoopCD (Off/Hidden/Logits/Adaptive + APC) GPU parity on Dense, Sparse & Verify
@@ -1907,7 +1907,8 @@ fn bench_multiseq(o: &Opts) {
 /// verify rows it commits. One `shard_NNNNN.safetensors` per sequence in `--out`, `--harvest-k` draft steps per anchor
 /// (default 4), every `--stride`-th anchor (default 1). `--dump-draft`: also `shard_NNNNN.draft.safetensors`, the
 /// drafter's own drafts at every anchor from the shard's inputs (`DSpark::replay_drafts`); with `--dspark-bf16` from a
-/// second copy of the drafter loaded with BF16 linears instead of the policy's Q4.
+/// second copy of the drafter loaded with BF16 linears instead of the policy's Q4. `--check`: each prompt first runs
+/// with the log off, and the tokens are compared.
 fn harvest_dspark(o: &Opts) {
     use inkling::api::{Inkling, LoadCfg, Sampling};
     use inkling::harvest::{le_bytes, safetensors_bytes, StTensor};
@@ -1940,7 +1941,6 @@ fn harvest_dspark(o: &Opts) {
         die(format!("policy {policy} has no +dspark: nothing drafts"));
     }
     ink.set_spec_k(spec_k);
-    ink.reseed(o.seed);
     let s = Sampling { temp: if o.temp_set { o.temp } else { 0.0 }, top_p: o.top_p, top_k: o.top_k };
     let mut bf16 = (o.dump_draft && o.dspark_bf16).then(|| {
         dspark::DSpark::load_with_opts(&ink.eng, &o.dspark, ink.max_ctx(), false, true).unwrap_or_else(|e| die(e))
@@ -1955,13 +1955,35 @@ fn harvest_dspark(o: &Opts) {
     for (i, line) in lines.iter().enumerate() {
         let t0 = std::time::Instant::now();
         let prompt = ink.encode(&if o.raw { line.clone() } else { first_turn(o, line) }, true);
-        let id = ink.new_session(prompt.len() + n + 256).unwrap_or_else(|e| die(e));
-        ink.switch(id).unwrap_or_else(|e| die(e));
-        ink.ds.as_mut().expect("dspark").harvest = Some(Box::default());
-        let fed = ink.prefill(&prompt).unwrap_or_else(|e| die(e));
-        let a = ink.first_token(&fed, &s);
-        let g = ink.generate(a, n, &s, &mut |t| t != eos).unwrap_or_else(|e| die(e));
-        let h = ink.ds.as_mut().expect("dspark").harvest.take().expect("harvest log");
+        // The prompt in a fresh session (left current), prefill then generate, with the drafter's log on when `capture`.
+        let run = |ink: &mut Inkling, capture: bool| {
+            let id = ink.new_session(prompt.len() + n + 256).unwrap_or_else(|e| die(e));
+            ink.switch(id).unwrap_or_else(|e| die(e));
+            ink.reseed(o.seed.wrapping_add(i as u64));
+            if capture {
+                ink.ds.as_mut().expect("dspark").harvest = Some(Box::default());
+            }
+            let fed = ink.prefill(&prompt).unwrap_or_else(|e| die(e));
+            let a = ink.first_token(&fed, &s);
+            let g = ink.generate(a, n, &s, &mut |t| t != eos).unwrap_or_else(|e| die(e));
+            (id, g, ink.ds.as_mut().expect("dspark").harvest.take())
+        };
+        let finish = |ink: &mut Inkling, id| {
+            ink.switch(home).unwrap_or_else(|e| die(e));
+            ink.drop_session(id).unwrap_or_else(|e| die(e));
+        };
+        // `--check`: the same run with the log off first, to compare tokens (the log adds no GPU command).
+        let plain = o.check.then(|| {
+            let (id0, g0, _) = run(&mut ink, false);
+            finish(&mut ink, id0);
+            g0.toks
+        });
+        let (id, g, h) = run(&mut ink, true);
+        let h = h.expect("harvest log");
+        if let Some(p) = plain {
+            let same = p == g.toks;
+            println!("[{i}] log off vs on: {}", if same { format!("same {} tokens", p.len()) } else { format!("DIFFERENT tokens ({} vs {})", p.len(), g.toks.len()) });
+        }
         // Every known token from position 0: the fed ones, then the pending one or the prediction after the last fed.
         let mut seq = prompt.clone();
         seq.extend_from_slice(&g.toks);
@@ -1970,15 +1992,11 @@ fn harvest_dspark(o: &Opts) {
         }
         assert_eq!(g.end_pos, prompt.len() + g.toks.len() - g.pending.is_some() as usize, "generate's end_pos vs its tokens");
         let gen_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let finish = |ink: &mut Inkling| {
-            ink.switch(home).unwrap_or_else(|e| die(e));
-            ink.drop_session(id).unwrap_or_else(|e| die(e));
-        };
         let shard = match h.shard(&seq, k, o.stride) {
             Ok(x) => x,
             Err(e) => {
                 println!("[{i}] prompt {} tok, gen {} tok: {e}; no shard", prompt.len(), g.toks.len());
-                finish(&mut ink);
+                finish(&mut ink, id);
                 continue;
             }
         };
@@ -2052,7 +2070,7 @@ fn harvest_dspark(o: &Opts) {
             println!("[{i}] draft dump {dfile}: draft = target top-1 at {same_top1} of {} steps, first step = next token at {first_ok} of {n_anc} anchors, {:.0} ms",
                      n_anc * k, t1.elapsed().as_secs_f64() * 1e3);
         }
-        finish(&mut ink);
+        finish(&mut ink, id);
     }
     println!("harvest-dspark: {} sequences, {tot_l} positions, {tot_n} anchors, {:.1} MiB in {}", lines.len(), tot_bytes as f64 / 1048576.0, o.out);
 }
