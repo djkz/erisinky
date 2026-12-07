@@ -1032,9 +1032,6 @@ impl Inkling {
         if jobs.len() > 8 {
             return Err(format!("step_many: {} sessions; one verify block holds 8", jobs.len()));
         }
-        if let Some(f) = self.eng.multi_verify_blocker() {
-            return Err(format!("step_many: the multi-sequence verify does not run with {f} on"));
-        }
         if self.capture_tail.is_some() {
             return Err("step_many: a query capture is armed".into());
         }
@@ -1058,7 +1055,12 @@ impl Inkling {
             rngs.push(ss.rng);
         }
         let loops = loops.expect("two jobs or more");
+        // The engine's features follow the depth (`apply_loops`): check them at the jobs' depth.
         self.apply_loops(loops);
+        if let Some(f) = self.eng.multi_verify_blocker() {
+            self.apply_loops(self.cur.loops);
+            return Err(format!("step_many: the multi-sequence verify does not run with {f} on"));
+        }
         self.eng.ensure_batch(64);
         let t0 = Instant::now();
         let outs = {
@@ -2119,5 +2121,15 @@ mod tests {
         assert_eq!(stale_by(&splices, 1, 150), None);
         // Taken after both.
         assert_eq!(stale_by(&splices, 2, 9_000), None);
+    }
+
+    /// A step commits the row of a token emitted before it: the last token is pending, unless an in-flight step fed
+    /// the stop token too.
+    #[test]
+    fn many_tail_pending_or_fed() {
+        assert_eq!(many_tail(&[7, 8, 9], 2, 100), (102, Some(9)));
+        assert_eq!(many_tail(&[7, 8, 9], 3, 100), (103, None));
+        assert_eq!(many_tail(&[7], 0, 5), (5, Some(7)));
+        assert!(std::panic::catch_unwind(|| many_tail(&[7, 8], 3, 0)).is_err());
     }
 }

@@ -29,6 +29,7 @@ commands:
   bench             greedy prefill + decode benchmark (supports --fast / --spec / --dspark)
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
   bench-multiseq    sequences through one dense verify block (--prompts FILE: stream i gets line i; -b 1,2,3; --no-spec; --check; --n-pass N --ws5p)
+  bench-sessions    sessions of inkling::api on one engine: round-robin switch+generate vs step_many, parity vs each alone (-b 3; --prompts FILE; --policy; --no-spec)
   check-verify      verify Dense & Sparse small-T (T <= 8) speculative verification parity
   bench-verify      measure Dense & Sparse 128K verification cost curve across T = 1..8
   check-spec        verify 100% lossless bit-exact DSpark speculative decoding on Dense & Sparse
@@ -1316,6 +1317,11 @@ fn main() {
             ensure_dspark_if_enabled(&mut o);
             bench_multiseq(&o);
         }
+        "bench-sessions" => {
+            o.dspark_on = !o.no_spec;
+            ensure_dspark_if_enabled(&mut o);
+            bench_sessions(&o);
+        }
         "check-batch" => check_batch(&o),
         "prof-batch" => prof_batch(&o),
         "bench-offload" => {
@@ -1859,6 +1865,172 @@ fn bench_multiseq(o: &Opts) {
             }
         }
     }
+}
+
+/// `bench-sessions`: B sessions (`-b`, default 3, 2..=8) on one engine through `inkling::api`, session b on prompt line
+/// b of `--prompts` (default `bench_prompts.txt`), greedy, `-n` tokens each (default 256), stopping at EOS, `--policy`
+/// (default `4L+ws5p+dspark`, `4L+ws5p` without a drafter), spec K fixed (`--spec-k`, default 3) so runs repeat.
+/// - References, each prompt alone in a fresh session: `generate` uninterrupted, and the T = 1 dense verify chain.
+/// - (a) round robin: `switch` + `generate` 16 tokens per turn; every switch timed.
+/// - (b) `step_many` over all sessions in calls of 64 tokens (the last session left runs the single path).
+/// - Session 0 is prefilled first, stays parked through both arms, then generates: its state must have survived.
+///
+/// Parity: (a) and session 0 against `generate` alone (same path), (b) against the T = 1 chain (same kernels), and the
+/// two references against each other (different paths: agreement is reported, not required).
+fn bench_sessions(o: &Opts) {
+    use inkling::api::{GenOut, Inkling, LoadCfg, Sampling, SessionId};
+    const RR_CHUNK: usize = 16;
+    const MANY_CHUNK: usize = 64;
+    let spec = o.dspark_on;
+    let policy = if o.policy != "sweep" {
+        o.policy.clone()
+    } else if spec {
+        "4L+ws5p+dspark".into()
+    } else {
+        "4L+ws5p".into()
+    };
+    let cfg = LoadCfg { model: o.model.clone(), dspark: spec.then(|| o.dspark.clone()), ctx: o.ctx, policy: policy.clone() };
+    let (mut ink, info) = Inkling::load(&cfg).unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
+    let k = if o.spec_k > 0 { o.spec_k } else { 3 };
+    ink.set_spec_k(k);
+    let n = if o.n_set { o.n } else { 256 };
+    let b_len: usize = if std::env::args().any(|a| a == "-b" || a == "--batch") {
+        o.batch.split(',').next().unwrap_or("3").trim().parse().expect("-b")
+    } else { 3 };
+    assert!((2..=8).contains(&b_len), "bench-sessions: -b 2..=8");
+    let path = if o.prompts_file.is_empty() { format!("{}/bench_prompts.txt", env!("CARGO_MANIFEST_DIR")) } else { o.prompts_file.clone() };
+    let lines: Vec<String> = std::fs::read_to_string(&path).unwrap_or_else(|e| { eprintln!("error: {path}: {e}"); std::process::exit(1) })
+        .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    assert!(!lines.is_empty(), "no prompts in {path}");
+    let prompts: Vec<Vec<u32>> = (0..b_len).map(|i| {
+        let p = &lines[i % lines.len()];
+        ink.encode(&if o.raw { p.clone() } else { first_turn(o, p) }, true)
+    }).collect();
+    let role_ctx = prompts.iter().map(Vec::len).max().unwrap() + n + 256;
+    let s = Sampling { temp: 0.0, top_p: o.top_p, top_k: o.top_k };
+    let eos = ink.eos();
+    println!("bench-sessions: policy {policy} (loops {}, dspark {}, ignored {:?}), K={k}, {b_len} sessions, prompts {:?} tok, {n} tok each, greedy, ctx main {} roles {role_ctx}",
+             info.loops, info.dspark, info.ignored, prompts.iter().map(Vec::len).collect::<Vec<_>>(), ink.max_ctx());
+    let dec = |ink: &Inkling, ids: &[u32]| ink.decode(&ids[..ids.len().min(24)]).replace('\n', "\\n");
+    let first_div = |got: &[u32], exp: &[u32]| -> String {
+        let m = got.len().min(exp.len());
+        match (0..m).find(|&i| got[i] != exp[i]) {
+            None if got.len() == exp.len() => format!("identical ({m} tok)"),
+            None => format!("identical over {m} tok (lengths {} vs {})", got.len(), exp.len()),
+            Some(i) => format!("FIRST DIVERGENCE at token {i} of {m}"),
+        }
+    };
+    // A fresh session with `p` prefilled: (id, greedy first token). The current session stays current.
+    let fresh = |ink: &mut Inkling, p: &[u32]| -> (SessionId, u32) {
+        let home = ink.current();
+        let id = ink.new_session(role_ctx).expect("new_session");
+        ink.switch(id).expect("switch");
+        let fed = ink.prefill(p).expect("prefill");
+        let a = ink.first_token(&fed, &s);
+        ink.switch(home).expect("switch");
+        (id, a)
+    };
+    let main_id = ink.current();
+
+    // Session 0: prefilled now, generated after both arms.
+    let main_anchor = { let f = ink.prefill(&prompts[0]).expect("prefill"); ink.first_token(&f, &s) };
+
+    // References, each prompt alone in a fresh session.
+    let (mut ref_gen, mut ref_t1) = (Vec::new(), Vec::new());
+    let (mut ref_toks, mut ref_ms) = (0usize, 0f64);
+    for p in &prompts {
+        let (id, a) = fresh(&mut ink, p);
+        ink.switch(id).unwrap();
+        let g = ink.generate(a, n, &s, &mut |t| t != eos).expect("generate");
+        ref_toks += g.toks.len();
+        ref_ms += g.wall_ms;
+        ref_gen.push(g.toks);
+        ink.switch(main_id).unwrap();
+        ink.drop_session(id).unwrap();
+
+        let (id, a) = fresh(&mut ink, p);
+        ink.switch(id).unwrap();
+        let (mut toks, mut cur, mut pos) = (vec![a], a, ink.fed());
+        while toks.len() < n && cur != eos {
+            let (t64, _) = ink.eng.verify_tokens_dense(pos, &[cur], false);
+            ink.eng.commit_verify_dense(pos, 1);
+            cur = t64[0].ids[0];
+            toks.push(cur);
+            pos += 1;
+        }
+        ref_t1.push(toks);
+        ink.switch(main_id).unwrap();
+        ink.drop_session(id).unwrap();
+    }
+    println!("  alone, generate: {ref_toks} tok in {ref_ms:.0} ms -> {:.1} tok/s", ref_toks as f64 / (ref_ms * 1e-3));
+    for b in 0..b_len {
+        println!("    prompt {b}: {}  | generate vs T=1 chain: {}", dec(&ink, &ref_gen[b]), first_div(&ref_gen[b], &ref_t1[b]));
+    }
+
+    // Where a session continues after a GenOut: (anchor, whether it was emitted already), or None when nothing is left.
+    let cont = |g: &GenOut| -> Option<(u32, bool)> { match (g.pending, g.next) { (Some(p), _) => Some((p, true)), (None, Some(x)) => Some((x, false)), _ => None } };
+
+    // (a) round robin with switches.
+    let sess: Vec<(SessionId, u32)> = prompts.iter().map(|p| fresh(&mut ink, p)).collect();
+    let mut st: Vec<Option<(u32, bool)>> = sess.iter().map(|&(_, a)| Some((a, false))).collect();
+    let mut outs: Vec<Vec<u32>> = vec![Vec::new(); b_len];
+    let mut sw_us: Vec<f64> = Vec::new();
+    let t0 = std::time::Instant::now();
+    while st.iter().any(Option::is_some) {
+        for b in 0..b_len {
+            let Some((a, seen)) = st[b] else { continue };
+            let t = std::time::Instant::now();
+            ink.switch(sess[b].0).expect("switch");
+            sw_us.push(t.elapsed().as_secs_f64() * 1e6);
+            let m = (n - outs[b].len()).min(RR_CHUNK) + seen as usize;
+            let g = ink.generate(a, m, &s, &mut |t| t != eos).expect("generate");
+            outs[b].extend_from_slice(&g.toks[seen as usize..]);
+            st[b] = if outs[b].len() >= n || outs[b].last() == Some(&eos) { None } else { cont(&g) };
+        }
+    }
+    let rr_ms = t0.elapsed().as_secs_f64() * 1e3;
+    ink.switch(main_id).unwrap();
+    for &(id, _) in &sess { ink.drop_session(id).unwrap(); }
+    let rr_toks: usize = outs.iter().map(Vec::len).sum();
+    sw_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!("  (a) round robin, {RR_CHUNK} tok per turn: {rr_toks} tok in {rr_ms:.0} ms -> {:.1} tok/s | {} switches: median {:.1} us, max {:.1} us, total {:.2} ms",
+             rr_toks as f64 / (rr_ms * 1e-3), sw_us.len(), sw_us[sw_us.len() / 2], sw_us[sw_us.len() - 1], sw_us.iter().sum::<f64>() * 1e-3);
+    for b in 0..b_len {
+        println!("    session {b} vs generate alone: {}", first_div(&outs[b], &ref_gen[b]));
+    }
+
+    // (b) step_many.
+    let sess: Vec<(SessionId, u32)> = prompts.iter().map(|p| fresh(&mut ink, p)).collect();
+    let mut st: Vec<Option<(u32, bool)>> = sess.iter().map(|&(_, a)| Some((a, false))).collect();
+    let mut outs: Vec<Vec<u32>> = vec![Vec::new(); b_len];
+    let (mut calls, mut alone_calls) = (0usize, 0usize);
+    let t0 = std::time::Instant::now();
+    while st.iter().any(Option::is_some) {
+        let live: Vec<usize> = (0..b_len).filter(|&b| st[b].is_some()).collect();
+        let jobs: Vec<(SessionId, u32)> = live.iter().map(|&b| (sess[b].0, st[b].unwrap().0)).collect();
+        let res = ink.step_many(&jobs, MANY_CHUNK + 1, &s, &[]).expect("step_many");
+        calls += 1;
+        alone_calls += (live.len() == 1) as usize;
+        for (&b, g) in live.iter().zip(&res) {
+            let seen = st[b].unwrap().1 as usize;
+            outs[b].extend_from_slice(&g.toks[seen..]);
+            outs[b].truncate(n);
+            st[b] = if outs[b].len() >= n || outs[b].contains(&eos) { None } else { cont(g) };
+        }
+    }
+    let many_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let many_toks: usize = outs.iter().map(Vec::len).sum();
+    for &(id, _) in &sess { ink.drop_session(id).unwrap(); }
+    println!("  (b) step_many, {MANY_CHUNK} tok per call: {many_toks} tok in {many_ms:.0} ms -> {:.1} tok/s ({:.2}x round robin, {:.2}x alone) | {calls} calls, {alone_calls} on the single path",
+             many_toks as f64 / (many_ms * 1e-3), rr_ms / many_ms * many_toks as f64 / rr_toks as f64,
+             (many_toks as f64 / many_ms) / (ref_toks as f64 / ref_ms));
+    for b in 0..b_len {
+        println!("    session {b} vs T=1 chain alone: {} | vs generate alone: {}", first_div(&outs[b], &ref_t1[b]), first_div(&outs[b], &ref_gen[b]));
+    }
+
+    // Session 0, parked through all of it.
+    let g = ink.generate(main_anchor, n, &s, &mut |t| t != eos).expect("generate");
+    println!("  session 0 after both arms vs generate alone: {} ({} sessions live)", first_div(&g.toks, &ref_gen[0]), ink.sessions().len());
 }
 
 fn check_batch(o: &Opts) {
