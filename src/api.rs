@@ -1193,8 +1193,8 @@ impl Inkling {
     ///   verify block, no drafter; greedy keeps two steps in flight. Refused while the engine runs a feature that
     ///   verify does not (`Engine::multi_verify_blocker`: LoopCD-Logits, an expert budget) or a query capture is
     ///   armed.
-    /// - Every session computes under the engine's adapter hook (`Engine::persona`), if any; `step_many_with` gives
-    ///   each its own.
+    /// - Several sessions run under no adapter: refused while the engine holds a hook (`Engine::persona`), which would
+    ///   put every session under it. `step_many_with` takes each session's hook.
     /// - With think steering (coda, dyn_think), each session's rows take its own scale and every token updates its own
     ///   `think` state as `generate` does, one token per step: the same tokens as that session's T = 1 verify chain
     ///   with dyn_think. One step is on the GPU at a time (the next is encoded meanwhile), so a stop is never fed by a
@@ -1212,7 +1212,10 @@ impl Inkling {
         s: &Sampling,
         on_token: &mut dyn FnMut(SessionId, u32) -> bool,
     ) -> Result<Vec<GenOut>, String> {
-        self.step_many_in(jobs, None, max, s, on_token)
+        if jobs.len() > 1 && self.eng.persona.borrow().is_some() {
+            return Err("step_many: the engine holds an adapter hook; pass each session's to step_many_with".into());
+        }
+        self.step_many_in(jobs, &vec![None; jobs.len()], max, s, on_token)
     }
 
     /// `step_many` with each job's adapter: `(session, anchor, hook)`, the session computing under `hook` (a LoRA
@@ -1250,14 +1253,14 @@ impl Inkling {
             }
         }
         let ids: Vec<(SessionId, u32)> = jobs.iter().map(|j| (j.0, j.1)).collect();
-        self.step_many_in(&ids, Some(&hooks), max, s, on_token)
+        self.step_many_in(&ids, &hooks, max, s, on_token)
     }
 
-    /// `step_many` with the jobs' hooks (`None`: every job under the engine's).
+    /// `step_many` with job `b` under `hooks[b]` (several jobs; one runs `generate` under the engine's hook).
     fn step_many_in(
         &mut self,
         jobs: &[(SessionId, u32)],
-        hooks: Option<&[Option<&PersonaHook>]>,
+        hooks: &[Option<&PersonaHook>],
         max: usize,
         s: &Sampling,
         on_token: &mut dyn FnMut(SessionId, u32) -> bool,
@@ -1323,9 +1326,7 @@ impl Inkling {
                 self.eng.ensure_verify_buf_of(st);
             }
             let think = steered.then_some((&ts_cfg, &mut thinks[..]));
-            let slot = self.eng.persona.borrow();
-            let hooks = hooks.map_or_else(|| vec![slot.as_ref(); jobs.len()], <[_]>::to_vec);
-            decode_many(&self.eng, &seqs, &hooks, &starts, s, &mut |b, t| on_token(jobs[b].0, t) && t != eos, &mut rngs, think)
+            decode_many(&self.eng, &seqs, hooks, &starts, s, &mut |b, t| on_token(jobs[b].0, t) && t != eos, &mut rngs, think)
         };
         let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
         let mut res = Vec::with_capacity(jobs.len());

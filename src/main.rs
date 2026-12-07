@@ -2127,15 +2127,15 @@ fn bench_sessions(o: &Opts) {
 /// `--adapter-strength`, default 1.0, as the harness blends a role adapter) or under none; greedy, `--policy` (default
 /// `4L+ws5p+dspark`, `4L+ws5p` without a drafter), spec K `--spec-k` (default 3), `-n` tokens (default 128). Row i takes
 /// prompt line i of `--prompts` (default `bench_prompts.txt`). Patterns (`A` the adapter, `-` none), B = 2 then 3: none,
-/// mixed (`A-`, `A-A`: one hook on two rows not next to each other), all (`AA`, `AAA`); then `AA` through `step_many`
-/// with the hook in the engine.
+/// mixed (`A-`, `A-A`: one hook on two rows not next to each other; `-AA`, `AA-`: a two-row group after or before a
+/// row without), all (`AA`, `AAA`). An untimed warm-up runs first.
 /// - Each row's tokens against its prompt's T = 1 dense verify chain alone under the same persona (a fresh session
 ///   prefilled under it, as the batched sessions are): must be identical. The chains with and without the adapter
 ///   must differ (else the parity proves nothing about the adapter).
 /// - Speed: each pattern's tok/s (tokens after the anchors over the call's wall time), against the no-adapter pattern
 ///   at the same B and against the same sessions served one after another alone on the single path (`generate`, with
 ///   DSpark when the policy has it), each under its persona.
-/// - Refusals: one job with a hook; a hook held by the engine.
+/// - Refusals: `step_many_with` with one job under a hook, or with the hook in the engine; `step_many` with it there.
 fn bench_persona(o: &Opts) {
     use inkling::api::{Inkling, LoadCfg, Sampling, SessionId};
     use persona::{PersonaAdapter, PersonaHook, PersonaParts};
@@ -2194,6 +2194,20 @@ fn bench_persona(o: &Opts) {
         (id, a)
     };
 
+    // Warm-up, untimed: a first generate and a first step_many_with (pipeline builds, first allocations).
+    {
+        let (id, a) = fresh(&mut ink, &mut held, &prompts[0], false);
+        ink.switch(id).unwrap();
+        ink.generate(a, 16, &s, &mut |t| t != eos).expect("generate");
+        ink.switch(main_id).unwrap();
+        ink.drop_session(id).unwrap();
+        let (x, y) = (fresh(&mut ink, &mut held, &prompts[0], true), fresh(&mut ink, &mut held, &prompts[1], false));
+        let h = held.as_ref().unwrap();
+        ink.step_many_with(&[(x.0, x.1, Some(h)), (y.0, y.1, None)], 16, &s, &mut |_, _| true).expect("step_many_with");
+        ink.drop_session(x.0).unwrap();
+        ink.drop_session(y.0).unwrap();
+    }
+
     // References per (prompt, adapter): the T=1 dense verify chain and generate, each alone in a fresh session.
     let ts_cfg = ink.eng.think_steer_cfg.get();
     let steer = dspark::think_steer_on(&ts_cfg);
@@ -2236,20 +2250,13 @@ fn bench_persona(o: &Opts) {
         println!("  prompt {i}: T=1 chain with the adapter vs without: {}", first_div(&chain[at(i, true)], &chain[at(i, false)]));
     }
 
-    // The patterns through step_many_with (the hook outside the engine), then `AA` through step_many (the hook in it).
+    // The patterns through step_many_with (the hook outside the engine).
     let mut none_tps = [0f64; ROWS + 1];
-    for pat in ["--", "A-", "AA", "---", "A-A", "AAA", "AA*"] {
-        let via_engine = pat.ends_with('*');
-        let ons: Vec<bool> = pat.trim_end_matches('*').chars().map(|c| c == 'A').collect();
+    for pat in ["--", "A-", "AA", "---", "A-A", "-AA", "AA-", "AAA"] {
+        let ons: Vec<bool> = pat.chars().map(|c| c == 'A').collect();
         let b_len = ons.len();
         let sess: Vec<(SessionId, u32)> = (0..b_len).map(|i| fresh(&mut ink, &mut held, &prompts[i], ons[i])).collect();
-        let r = if via_engine {
-            slot(&ink, &mut held, true);
-            let jobs: Vec<(SessionId, u32)> = sess.clone();
-            let r = ink.step_many(&jobs, n, &s, &mut |_, _| true);
-            slot(&ink, &mut held, false);
-            r
-        } else {
+        let r = {
             let h = held.as_ref().expect("the hook outside the engine");
             let jobs: Vec<(SessionId, u32, Option<&PersonaHook>)> = sess.iter().zip(&ons).map(|(&(id, a), &on)| (id, a, on.then_some(h))).collect();
             ink.step_many_with(&jobs, n, &s, &mut |_, _| true)
@@ -2261,8 +2268,8 @@ fn bench_persona(o: &Opts) {
         let (a_toks, a_ms) = (0..b_len).fold((0, 0.0), |(t, m), i| (t + alone[at(i, ons[i])].0, m + alone[at(i, ons[i])].1));
         if !ons.iter().any(|&x| x) { none_tps[b_len] = tps; }
         let vs_none = if none_tps[b_len] > 0.0 { format!("{:.3}x no adapter", tps / none_tps[b_len]) } else { "no adapter run refused".into() };
-        println!("  B={b_len} [{pat}]{}: {toks} tok in {:.0} ms -> {tps:.1} tok/s ({vs_none}, {:.2}x the sessions alone one after another: {:.1} tok/s)",
-                 if via_engine { " step_many, the hook in the engine" } else { "" }, res[0].wall_ms, tps / (a_toks as f64 / (a_ms * 1e-3)), a_toks as f64 / (a_ms * 1e-3));
+        println!("  B={b_len} [{pat}]: {toks} tok in {:.0} ms -> {tps:.1} tok/s ({vs_none}, {:.2}x the sessions alone one after another: {:.1} tok/s)",
+                 res[0].wall_ms, tps / (a_toks as f64 / (a_ms * 1e-3)), a_toks as f64 / (a_ms * 1e-3));
         for (i, g) in res.iter().enumerate() {
             println!("    row {i} ({}) vs its T=1 chain: {}", if ons[i] { "adapter" } else { "none" }, first_div(&g.toks, &chain[at(i, ons[i])]));
         }
@@ -2274,11 +2281,13 @@ fn bench_persona(o: &Opts) {
     let lone = { let h = held.as_ref().unwrap(); ink.step_many_with(&[(id, a, Some(h))], 8, &s, &mut |_, _| true) };
     slot(&ink, &mut held, true);
     let in_engine = ink.step_many_with(&[(id, a, None), (id2, a2, None)], 8, &s, &mut |_, _| true);
+    let many_in_engine = ink.step_many(&[(id, a), (id2, a2)], 8, &s, &mut |_, _| true);
     slot(&ink, &mut held, false);
     ink.drop_session(id).unwrap();
     ink.drop_session(id2).unwrap();
     let say = |r: Result<Vec<inkling::api::GenOut>, String>| r.err().unwrap_or_else(|| "NOT REFUSED".into());
-    println!("  refusals: one job with a hook: {} | the hook in the engine: {}", say(lone), say(in_engine));
+    println!("  refusals: step_many_with, one job with a hook: {} | step_many_with, the hook in the engine: {} | step_many, the hook in the engine: {}",
+             say(lone), say(in_engine), say(many_in_engine));
 }
 
 /// `bench-fork`: `Inkling::fork_session` on one engine, greedy, `--policy` (default `4L+ws5p+dspark`, `4L+ws5p` without a

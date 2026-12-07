@@ -38,8 +38,10 @@ every existing call acts on it. With one session the API behaves exactly as befo
   - It returns one `GenOut` per job, with the same anchor, pending and next convention as `generate`. A session that
     stopped while its next step was already on the GPU (greedy, no steering) had its last token fed by that step: it
     reports `pending: None, next: Some(_)`.
-  - Every session computes under the engine's adapter hook (`Engine::persona`), if any (branch `multi-persona`).
   - It refuses (`Err`, never the engine's abort):
+    - two jobs or more while the engine holds an adapter hook (`Engine::persona`), which would put every session
+      under it (branch `multi-persona`; before, the multi verify refused any hook). `step_many_with` takes each
+      session's hook;
     - while the engine runs a feature the multi verify does not (`Engine::multi_verify_blocker`, checked at the jobs'
       depth): LoopCD-Logits or -Adaptive (`loopcd_adapt`; the default's `loopcd:0.25` is LoopCD-Hidden and runs), an
       expert budget, sticky routing;
@@ -170,7 +172,8 @@ refusing its source's snapshots. They hold by reading.
 What a hook changes in the dense verify, and how a block under several hooks (none counted as one) runs it
 (`Engine::encode_verify_tokens_dense_multi_hooks`; no new kernel):
 - One hook over the whole block, or none: it is bound for every stage, as the single verify binds the engine's. These
-  are the same commands as before. `step_many` (the engine's hook on every row) always runs this way.
+  are the same commands as before (`encode_verify_tokens_dense_multi` puts the engine's hook on every row; `step_many`
+  refuses a hook in the engine, so through the API a hook is always passed per job).
 - Several: the base parameter buffer is bound, and each run of consecutive rows under one hook (a group) runs the
   stages that read the hook's tensors under its own:
   - LoRA deltas on wq, gate, wr, sink, wk, wv and wo (`encode_lin_at`, the group's rows);
@@ -200,20 +203,25 @@ On the GPU (`B` this tree's `target/release/inkling`, `S0` `~/erisinky-wt/fork-s
 `/Users/tima/erisinky/experiments/erisinky-turbo-varloop/runs/track2_r3_8k/ckpts/varloop_track2_r3_s020.ilora`, which
 has LoRA deltas and loop-controller LoRAs, and no router, expert or structural tensors). `bench-persona` prints the
 references per prompt and adapter (generate alone tok/s, generate vs T=1 chain), then per prompt the T=1 chain with the
-adapter vs without. Then come the patterns `--`, `A-`, `AA`, `---`, `A-A`, `AAA` (`step_many_with`) and `AA*`
-(`step_many`, the hook in the engine): tok/s, the ratio to the no-adapter pattern at that B and to the sessions alone
-one after another, and each row against its own T=1 chain. Last, the two refusals.
+adapter vs without. After an untimed warm-up come the patterns `--`, `A-`, `AA`, `---`, `A-A`, `-AA`, `AA-`, `AAA`
+(`step_many_with`): tok/s, the ratio to the no-adapter pattern at that B and to the sessions alone one after another,
+and each row against its own T=1 chain. Last, three refusals.
+
+`examples/persona_ab.rs` uses only calls 0a01606 has: under the hook in the engine, `generate` (DSpark) in one session
+and the T=1 dense verify chain in another, from the same prefill. It is the single path under a hook, which `api_ab`
+and `check-spec` never reach. To build it in `S0`, copy it into `S0/examples/` (a scratch copy of 0a01606 with it
+builds).
 
 | Command | Expect |
 |---|---|
-| `$B bench-persona -m $M --dspark $D --spec-k 3 --adapter $A --prompts $P -n 128 --policy 4L+ws5p+dspark` | per prompt, with vs without the adapter: `FIRST DIVERGENCE` (otherwise the parity says nothing about the adapter; raise `-n` or `--adapter-strength`). Every row of every pattern `identical` to its T=1 chain. `A-` and `A-A` exercise the groups; `AA`, `AAA` and `AA*` the one-hook bind. Speed: `AA`/`AAA` vs no adapter is the LoRA's cost; `A-`/`A-A` adds the per-group controller barriers. Refusals: both print a message (no `NOT REFUSED`) |
+| `$B bench-persona -m $M --dspark $D --spec-k 3 --adapter $A --prompts $P -n 128 --policy 4L+ws5p+dspark` | per prompt, with vs without the adapter: `FIRST DIVERGENCE` (otherwise the parity says nothing about the adapter; raise `-n` or `--adapter-strength`). Every row of every pattern `identical` to its T=1 chain. `A-`, `A-A` exercise one-row groups, `-AA` and `AA-` a two-row group at row 1 or 0 beside a row without; `AA`, `AAA` the one-hook bind. Speed: `AA`/`AAA` vs no adapter is the LoRA's cost; the mixed patterns add the per-group controller barriers. Refusals: three messages, no `NOT REFUSED` |
 | `$B bench-persona -m $M --dspark $D --spec-k 3 --adapter $A --prompts $P -n 512 --policy 4L+ws5p+dspark+loopcd:0.25+dyn_think` | the same under the default policy (dyn_think per row, LoopCD-Hidden's reference pass per group). generate vs T=1 chain may diverge (step boundaries) |
+| `cargo run --release --example persona_ab -- --model $M --dspark $D --adapter $A` in `S0` (copied in) twice, then in this tree; stdout, `(ms N)` stripped, diffed | the two base runs agree; this tree's run agrees with them (the single path under a hook unchanged) |
 | `$B check-spec -m $M --dspark $D` | bit-exact (no kernel changed; the single verify encodes the same commands) |
 | `cargo run --release --example api_ab -- --model $M --dspark $D` in `S0` twice, then in this tree; stdout, `(ms N)` stripped, diffed | the two base runs agree; this tree's run agrees with them |
 
-No run compares the single verify under a hook with 0a01606: `api_ab` has no adapter. That it is unchanged holds by
-reading (above). A hook with structural tensors (sconv, AttnRes queries) or a second, different hook in one block is
-not exercised: the test adapter has neither.
+Not exercised: a hook with structural tensors (sconv, AttnRes queries), two different hooks in one block (the test
+adapter is one hook without those), sampled `step_many_with`.
 
 ## Inkarus side (design only)
 
