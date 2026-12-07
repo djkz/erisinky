@@ -596,15 +596,34 @@ pub struct ThinkSteerCfg {
     pub extend_scale: f32,
 }
 
-pub struct Engine {
-    pub g: Gguf,
-    pub gpu: Gpu,
-    pub(crate) w: Buf, pub pb: Buf, pub cs: Buf, pub toks: Buf, pub(crate) ctr: Buf,
-    /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
-    act: std::cell::RefCell<Buf>,
+/// What one sequence owns: its tokens, conv state, K/V cache and dense verify buffers. The engine holds one (`Engine::seq`,
+/// reached through `Deref`, so `eng.cs` is `eng.seq.cs`); the multi-sequence dense verify takes several.
+pub struct SeqState {
+    pub cs: Buf, pub toks: Buf,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
     /// layers every key. Both buffers are sized to the context and grow with it.
     pub kv_swa: std::cell::RefCell<Buf>, pub kv_full: std::cell::RefCell<Buf>, pub swa_cap: std::cell::Cell<usize>, pub full_cap: std::cell::Cell<usize>,
+    pub verify_buf: RefCell<Option<DenseVerifyBuf>>,
+}
+
+impl SeqState {
+    /// the dense verify taps buffer (`[4][8][E]` fp16) of this sequence
+    pub fn taps(&self) -> Buf { self.verify_buf.borrow().as_ref().expect("verify buffers").taps.clone() }
+}
+
+impl std::ops::Deref for Engine {
+    type Target = SeqState;
+    fn deref(&self) -> &SeqState { &self.seq }
+}
+
+pub struct Engine {
+    pub g: Gguf,
+    pub gpu: Gpu,
+    pub(crate) w: Buf, pub pb: Buf, pub(crate) ctr: Buf,
+    /// the sequence the single-sequence paths run on (swap another `SeqState` in to run them on that one)
+    pub seq: SeqState,
+    /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
+    act: std::cell::RefCell<Buf>,
     /// per slot: (is sliding-window, index among the slots of its kind)
     pub slot_kind: Vec<(bool, usize)>,
     tier: Option<Tier>,
@@ -614,7 +633,6 @@ pub struct Engine {
     pub(crate) qcap_base: std::cell::Cell<usize>,
     pub prune: RefCell<Option<Prune>>,
     pub persona: RefCell<Option<crate::persona::PersonaHook>>,
-    pub verify_buf: RefCell<Option<DenseVerifyBuf>>,
     /// Optional GPU-repacked Q4_0 moe_down weights (`DnQ4State`) — `None` by default (100% lossless).
     pub dn_q4: RefCell<Option<DnQ4State>>,
     /// Optional verify-time MoE routing optimization for Dense verify (default `VerifyMoeOpt::exact()`, 100% lossless).
@@ -877,8 +895,10 @@ impl Engine {
             situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
-            g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), qcap_base: std::cell::Cell::new(0), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), moe_sticky_eps_u8: std::cell::Cell::new(0), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), l17_probe_on: std::cell::Cell::new(false), l17_pair: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act),
+            seq: SeqState { cs, toks, kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
+                            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), verify_buf: RefCell::new(None) },
+            slot_kind, tier, qcap: RefCell::new(None), qcap_base: std::cell::Cell::new(0), prune: RefCell::new(None), persona: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), moe_sticky_eps_u8: std::cell::Cell::new(0), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), l17_probe_on: std::cell::Cell::new(false), l17_pair: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
