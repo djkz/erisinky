@@ -66,6 +66,24 @@ every existing call acts on it. With one session the API behaves exactly as befo
 - Without DSpark, `generate` runs the plain decode (`eng.step`). `step_many` runs the dense verify. check-spec counts
   those as different kernels, so with no drafter the two may diverge late. With DSpark, both are the dense verify.
 
+## Checks
+
+Without the GPU:
+- the release build, its examples and `inkarus-engine-inkling` (pointed at this tree) compile with no warnings;
+- the `api` unit tests pass;
+- `examples/api_ab` (old API calls only) builds on d66f3d4 too.
+
+On the GPU (`M`, `D`, `P` as in the multiseq runs; `A0` is `api_ab` built from d66f3d4):
+
+| Command | Expect |
+|---|---|
+| `check-spec -m $M --dspark $D` | bit-exact as before (engine and DSpark edits) |
+| `bench-multiseq -m $M --no-spec -b 1,2,3,4 -n 256 --prompts $P --check --n-pass 4 --ws5p` | every stream identical (the multi verify's precondition moved into `multi_verify_blocker`) |
+| `api_ab` from d66f3d4 and from this tree, `ms` fields stripped, diffed | no difference (single-session API unchanged, under the inkarus default policy) |
+| `bench-sessions -m $M --dspark $D --spec-k 3 -b 3 -n 256 --prompts $P` (and `-b 4`) | (a) and session 0 identical to their references; (b) identical to the T=1 chain; generate vs T=1 likely identical (both dense verify) |
+| `bench-sessions -m $M --no-spec -b 3 -n 256 --prompts $P` | (a) and (b) identical as above; generate (plain decode) vs T=1 chain may diverge |
+| `bench-sessions ... -b 2 -n 128 --policy 4L+ws5p+dspark+loopcd:0.25+dyn_think` | (b) refused (LoopCD); (a) identical to the same turns alone (per-session dyn_think state); generate vs in turns may diverge (dyn_think follows step boundaries) |
+
 ## Inkarus side (design only)
 
 - **`Model` trait.** Add `new_session(ctx) -> Res<Sid>`, `switch(Sid)`, `drop_session(Sid)`, and
@@ -79,13 +97,19 @@ every existing call acts on it. With one session the API behaves exactly as befo
   - `seed`, decode/prefill stats, `last_loop_toks`;
   - the adapter in use (`adapter_id`).
   - Shared: `adapters` (the pool), `banks`, `zrk_dir`, `tk`.
+  - RNG: `first_token` and sampled `generate` draw from the current session's RNG, so the harness switches before
+    calling them. A new session sits at seed 42 until `reseed`; `InklingModel.seed` becomes per session.
+- **Kernel `Depth` wrapper (`kernel/src/depth.rs`).** It keeps the last `set_loops` depth and whether a role's adapter
+  is in, and puts both back on every rewind. Both become per session, and a switch re-applies them: the engine already
+  sets the session's depth on `switch`, but not its adapter.
 - **Adapters.** `switch` must also move the session's hook into `eng.persona`. The pool already makes that a pointer
   move.
   - The multi verify refuses any persona, so sessions under an adapter decode alone, or the engine grows adapter
     support in the multi verify: per row for different roles, or one hook for all rows, which needs a parity check.
-  - The paste cache key has no adapter id. Sessions under different adapters must not share `append_cached` blocks.
-    Either add the adapter id to the in-memory key (engine), or keep `append_cached` off in a session whose adapter
-    differs from the one the cache directory is named for.
+  - Paste cache: `set_kv_cache_dir` names the directory by model and the session's own adapter (`zrk_dir::cache_dir`)
+    and replaces the engine's one cache. The in-memory key has no adapter id, and the cache is shared by every
+    session. Sessions under different adapters must not share `append_cached` blocks. Either add the adapter id to
+    the key (engine), or keep `append_cached` off in a session whose adapter differs from the directory's.
 - **Policy.**
   - The default `4L+ws5p+dspark+loopcd:0.25+dyn_think` cannot batch: `step_many` refuses LoopCD and dyn_think.
   - Options: run batched roles under `4L+ws5p+dspark`, which costs an accuracy eval, or extend the multi verify.
@@ -99,9 +123,9 @@ every existing call acts on it. With one session the API behaves exactly as befo
   1. The role keeps its own transcript: a role system prompt plus what the kernel forwards. `append_cached` pastes
      blocks main already packed: the cache is shared and position-free.
   2. A new engine primitive, `fork_session(from)`: a new session with the source's K/V `[0, pos)`, ring, conv state
-     and drafter context copied on the GPU (about 48 KiB per position; 1.5 GiB at 32K in milliseconds). That is an
-     aside's semantics without the rewind, with main free to go on. **Not built; the next engine step if roles need
-     main's context.**
+     and drafter context copied on the GPU (EST: about 48 KiB per position, so 1.5 GiB at 32K, a few ms at the GPU's
+     bandwidth). That is an aside's semantics without the rewind, with main free to go on. **Not built; the next
+     engine step if roles need main's context.**
 
   A scheduler on the core thread, per tick:
   - collect the sessions ready to decode (not waiting on a tool, not being fed);
@@ -111,6 +135,6 @@ every existing call acts on it. With one session the API behaves exactly as befo
   - appends, mounts and splices: run one session at a time between slices (`switch`, then feed).
 
   The kernel then holds one `Context` and the tail and marks per session, instead of one conversation.
-- **Memory per session** (5-pass load): about 48 KiB per position of full-attention K/V, 240 MiB of sliding-window
-  rings, 142 MiB of DSpark context and 12 MiB of verify buffers. A 32K role is about 1.9 GiB; a 128K main is about
-  6.4 GiB.
+- **Memory per session** (5-pass load, EST from the slot counts, not measured): about 48 KiB per position of
+  full-attention K/V, 240 MiB of sliding-window rings, 142 MiB of DSpark context and 12 MiB of verify buffers. A 32K
+  role is about 1.9 GiB; a 128K main is about 6.4 GiB.
