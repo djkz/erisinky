@@ -4460,6 +4460,19 @@ kernel void k_router_topk_route_verify(device const uchar * PB [[buffer(1)]], de
             RT_ACC(0u, s0); if (T > 1u) RT_ACC(t1, s1); if (T > 2u) RT_ACC(t2, s2); if (T > 3u) RT_ACC(t3, s3);
             #undef RT_ACC
         }
+    } else if (T < 8u) {
+        // 5..7 rows (main's K+1 and riders): only the rows present, no padded ones
+        for (uint k = lane * 8u; k < E; k += 256u) {
+            const ushort4 a4 = *(device const ushort4 *) (wp + k);
+            const ushort4 b4 = *(device const ushort4 *) (wp + k + 4u);
+            const float4 wa = float4(bf16f(a4.x), bf16f(a4.y), bf16f(a4.z), bf16f(a4.w));
+            const float4 wb = float4(bf16f(b4.x), bf16f(b4.y), bf16f(b4.z), bf16f(b4.w));
+            #define RT_ACC(ti, sf) do { device const half * xt = X + (ulong) (ti) * E + k; (sf) += dot(wa, float4(*(device const half4 *) xt)) + dot(wb, float4(*(device const half4 *) (xt + 4u))); } while (0)
+            RT_ACC(0u, s0); RT_ACC(1u, s1); RT_ACC(2u, s2); RT_ACC(3u, s3); RT_ACC(4u, s4);
+            if (T > 5u) RT_ACC(5u, s5);
+            if (T > 6u) RT_ACC(6u, s6);
+            #undef RT_ACC
+        }
     } else {
         for (uint k = lane * 8u; k < E; k += 256u) {
             const ushort4 a4 = *(device const ushort4 *) (wp + k);
@@ -6762,6 +6775,19 @@ kernel void k_ver_lmhead_q6k_mv_topk_t(device const uchar * W [[buffer(0)]], dev
                 VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1); VLM_INS(2u, s2, m2); VLM_INS(3u, s3, m3);
             }
         }
+    } else if (MAX_T == 6 && T == 5u) {
+        // exactly 5 rows (main's K+1 = 4 and one rider): no padded sixth row
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY, m4 = -INFINITY;
+        for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+            device const block_q6_K * wb = (device const block_q6_K *) (W + wbase + (ulong) row * a.row_bytes);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
+            for (uint ib = 0u; ib < nb; ib++) {
+                VLM_LOAD(ib);
+                VLM_ACC(0u, s0); VLM_ACC(1u, s1); VLM_ACC(2u, s2); VLM_ACC(3u, s3); VLM_ACC(4u, s4);
+            }
+            VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1); VLM_INS(2u, s2, m2); VLM_INS(3u, s3, m3);
+            VLM_INS(4u, s4, m4);
+        }
     } else if (MAX_T == 6) {
         const uint t5 = min(5u, T - 1u);
         float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY, m4 = -INFINITY, m5 = -INFINITY;
@@ -6776,6 +6802,21 @@ kernel void k_ver_lmhead_q6k_mv_topk_t(device const uchar * W [[buffer(0)]], dev
             VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1); VLM_INS(2u, s2, m2); VLM_INS(3u, s3, m3);
             VLM_INS(4u, s4, m4);
             if (T > 5u) VLM_INS(5u, s5, m5);
+        }
+    } else if (MAX_T == 8 && T == 7u) {
+        // exactly 7 rows: no padded eighth row
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
+        float m4 = -INFINITY, m5 = -INFINITY, m6 = -INFINITY;
+        for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+            device const block_q6_K * wb = (device const block_q6_K *) (W + wbase + (ulong) row * a.row_bytes);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f;
+            for (uint ib = 0u; ib < nb; ib++) {
+                VLM_LOAD(ib);
+                VLM_ACC(0u, s0); VLM_ACC(1u, s1); VLM_ACC(2u, s2); VLM_ACC(3u, s3);
+                VLM_ACC(4u, s4); VLM_ACC(5u, s5); VLM_ACC(6u, s6);
+            }
+            VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1); VLM_INS(2u, s2, m2); VLM_INS(3u, s3, m3);
+            VLM_INS(4u, s4, m4); VLM_INS(5u, s5, m5); VLM_INS(6u, s6, m6);
         }
     } else {
         const uint t5 = min(5u, T - 1u), t6 = min(6u, T - 1u), t7 = min(7u, T - 1u);
@@ -6914,6 +6955,19 @@ kernel void k_ver_lmhead_q8_mv_topk_t(device const uchar * W [[buffer(0)]], devi
                 VLM8_INS(0u, s0, m0); VLM8_INS(1u, s1, m1); VLM8_INS(2u, s2, m2); VLM8_INS(3u, s3, m3);
             }
         }
+    } else if (MAX_T == 6 && T == 5u) {
+        // exactly 5 rows (main's K+1 = 4 and one rider): no padded sixth row
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY, m4 = -INFINITY;
+        for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+            device const block_q8_0 * wb = (device const block_q8_0 *) (W + wbase + (ulong) row * a.row_bytes);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
+            for (uint ib = 0u; ib < nb; ib++) {
+                VLM8_LOAD(ib);
+                VLM8_ACC(0u, s0); VLM8_ACC(1u, s1); VLM8_ACC(2u, s2); VLM8_ACC(3u, s3); VLM8_ACC(4u, s4);
+            }
+            VLM8_INS(0u, s0, m0); VLM8_INS(1u, s1, m1); VLM8_INS(2u, s2, m2); VLM8_INS(3u, s3, m3);
+            VLM8_INS(4u, s4, m4);
+        }
     } else if (MAX_T == 6) {
         const uint t5 = min(5u, T - 1u);
         float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY, m4 = -INFINITY, m5 = -INFINITY;
@@ -6928,6 +6982,21 @@ kernel void k_ver_lmhead_q8_mv_topk_t(device const uchar * W [[buffer(0)]], devi
             VLM8_INS(0u, s0, m0); VLM8_INS(1u, s1, m1); VLM8_INS(2u, s2, m2); VLM8_INS(3u, s3, m3);
             VLM8_INS(4u, s4, m4);
             if (T > 5u) VLM8_INS(5u, s5, m5);
+        }
+    } else if (MAX_T == 8 && T == 7u) {
+        // exactly 7 rows: no padded eighth row
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
+        float m4 = -INFINITY, m5 = -INFINITY, m6 = -INFINITY;
+        for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+            device const block_q8_0 * wb = (device const block_q8_0 *) (W + wbase + (ulong) row * a.row_bytes);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f;
+            for (uint ib = 0u; ib < nb; ib++) {
+                VLM8_LOAD(ib);
+                VLM8_ACC(0u, s0); VLM8_ACC(1u, s1); VLM8_ACC(2u, s2); VLM8_ACC(3u, s3);
+                VLM8_ACC(4u, s4); VLM8_ACC(5u, s5); VLM8_ACC(6u, s6);
+            }
+            VLM8_INS(0u, s0, m0); VLM8_INS(1u, s1, m1); VLM8_INS(2u, s2, m2); VLM8_INS(3u, s3, m3);
+            VLM8_INS(4u, s4, m4); VLM8_INS(5u, s5, m5); VLM8_INS(6u, s6, m6);
         }
     } else {
         const uint t5 = min(5u, T - 1u), t6 = min(6u, T - 1u), t7 = min(7u, T - 1u);
