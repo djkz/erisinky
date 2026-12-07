@@ -14,9 +14,10 @@ use crate::dspark::{self, DSpark, DsSeq, DynThink, L17CtrlCfg, L17CtrlState, L17
 use crate::engine::{slot_of, Engine, SeqState, ThinkSteerCfg, VerifyMoeOpt, E, EXT, HD, LOOP_END, LOOP_START, NKV, N_PHYS};
 use crate::kv_share::{self, ZeroRopeKvCache};
 use crate::loopcd::LoopCdCfg;
-use crate::metal::{CmdBuf, Enc};
+use crate::metal::{Buf, CmdBuf, Enc};
 use crate::spec::{verify_draft_topk_with_policy_masked, AcceptPolicy, DraftProposal, DualSamDrafter};
 use crate::tokenizer::Tokenizer;
+use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -455,6 +456,52 @@ fn move_full_rows(eng: &Engine, slots: &[usize], src: usize, dst: usize, n: usiz
     }
     cb.commit();
     cb.waitUntilCompleted();
+}
+
+/// What `fork_session_timed` did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Forked {
+    /// The source's position, which the new session starts at.
+    pub pos: usize,
+    /// Bytes copied on the GPU.
+    pub bytes: usize,
+    /// Making the new session's buffers, as `new_session` does.
+    pub alloc_ms: f64,
+    /// Encoding, running and waiting for the copy.
+    pub copy_ms: f64,
+}
+
+/// Encode with `b` the copy of sequence `src`'s state at `pos` positions into `dst` (a `new_seq`, reserved for at
+/// least `pos`, with sliding-window rings of `src`'s size): conv state, tokens, sliding-window rings and verify buffers
+/// whole, and the full-attention K/V rows `[0, pos)` of every slot, block by block, since each side has its own
+/// capacity. Returns the bytes copied.
+fn copy_seq(eng: &Engine, src: &SeqState, dst: &SeqState, pos: usize, b: &ProtocolObject<dyn MTLBlitCommandEncoder>) -> usize {
+    let mut bytes = 0;
+    let mut copy = |from: &Buf, from_off: usize, to: &Buf, to_off: usize, n: usize| {
+        if n > 0 {
+            unsafe { b.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(from, from_off, to, to_off, n) };
+            bytes += n;
+        }
+    };
+    copy(&src.cs, 0, &dst.cs, 0, dst.cs.length());
+    copy(&src.toks, 0, &dst.toks, 0, dst.toks.length());
+    let (from, to) = (src.kv_swa.borrow(), dst.kv_swa.borrow());
+    copy(&from, 0, &to, 0, to.length());
+    let row = HD * eng.kvb;
+    let (from, to) = (src.kv_full.borrow(), dst.kv_full.borrow());
+    let (from_cap, to_cap) = (src.full_cap.get(), dst.full_cap.get());
+    assert!(pos <= from_cap.min(to_cap), "copy_seq: {pos} positions past a cache");
+    // (slot, K|V, group) row blocks, as `Engine::reserve` lays them out
+    let n_full = eng.slot_kind.iter().filter(|k| !k.0).count();
+    for blk in 0..n_full * 2 * NKV {
+        copy(&from, blk * from_cap * row, &to, blk * to_cap * row, pos * row);
+    }
+    if let (Some(from), Some(to)) = (&*src.verify_buf.borrow(), &*dst.verify_buf.borrow()) {
+        copy(&from.cs_ring, 0, &to.cs_ring, 0, to.cs_ring.length());
+        copy(&from.swa_ver, 0, &to.swa_ver, 0, to.swa_ver.length());
+        copy(&from.taps, 0, &to.taps, 0, to.taps.length());
+    }
+    bytes
 }
 
 /// What `decode_many` did for one sequence: the tokens emitted (the anchor first), the rows committed (`toks[..fed]` are
@@ -980,15 +1027,97 @@ impl Inkling {
         if ctx > self.eng.max_ctx {
             return Err(format!("new_session: {ctx} positions > the engine's {}", self.eng.max_ctx));
         }
+        let seq = self.new_seq(ctx);
+        let ds = self.ds.as_ref().map(|d| d.new_seq(&self.eng));
+        let id = self.parked.len();
+        self.parked.push(Some(Parked { sess: Sess::new(id, ctx, self.base_loops), seq, ds }));
+        Ok(SessionId(id))
+    }
+
+    /// A new session holding a copy of `from`'s state at its position: as `new_session(ctx)` makes one (`ctx` at least
+    /// `from`'s position), then on the GPU its conv state, tokens, sliding-window rings, verify buffers, full-attention
+    /// K/V `[0, fed)` and, with DSpark, the drafter's context rings, plus `from`'s depth, synced passes, L17 / dyn_think
+    /// state, history, SAM, RNG and counters. Its snapshots are not copied: they stay `from`'s, and the new session
+    /// starts with no splices. `from` may be current or parked; the current session stays current. The two are
+    /// independent from here on.
+    pub fn fork_session(&mut self, from: SessionId, ctx: usize) -> Result<SessionId, String> {
+        self.fork_session_timed(from, ctx).map(|(id, _)| id)
+    }
+
+    /// `fork_session`, with what it cost.
+    pub fn fork_session_timed(&mut self, from: SessionId, ctx: usize) -> Result<(SessionId, Forked), String> {
+        if self.eng.tier_on() {
+            return Err("fork_session: not with the K/V disk tier".into());
+        }
+        if self.capture_tail.is_some() {
+            return Err("fork_session: a query capture is armed (score_last or capture_free first)".into());
+        }
+        let pos = self.sess(from.0).ok_or_else(|| format!("fork_session: no session {}", from.0))?.hist.len();
+        let ctx = ctx.max(EXT).div_ceil(64) * 64;
+        if ctx > self.eng.max_ctx {
+            return Err(format!("fork_session: {ctx} positions > the engine's {}", self.eng.max_ctx));
+        }
+        if ctx < pos {
+            return Err(format!("fork_session: {ctx} positions < session {}'s {pos}", from.0));
+        }
+        let t0 = Instant::now();
+        let seq = self.new_seq(ctx);
+        let mut ds = self.ds.as_ref().map(|d| d.new_seq(&self.eng));
+        let alloc_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let src = self.seq_of(from.0);
+        let (swa, new_swa) = (src.kv_swa.borrow().length(), seq.kv_swa.borrow().length());
+        if swa != new_swa {
+            return Err(format!("fork_session: sliding-window rings of {swa} and {new_swa} bytes"));
+        }
+        let t1 = Instant::now();
+        let cb = self.eng.gpu.cmd();
+        let b = cb.blitCommandEncoder().expect("blit encoder");
+        let mut bytes = copy_seq(&self.eng, src, &seq, pos, &b);
+        if let (Some(d), Some(to)) = (self.ds.as_ref(), ds.as_mut()) {
+            // the current session's drafter context is the drafter's own; a parked one's is in its `DsSeq`
+            let from_ds = if from.0 == self.cur.id {
+                None
+            } else {
+                Some(self.parked[from.0].as_ref().and_then(|p| p.ds.as_ref()).expect("a parked session's drafter context"))
+            };
+            bytes += d.copy_seq(from_ds, to, &b);
+        }
+        b.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let copy_ms = t1.elapsed().as_secs_f64() * 1e3;
+        let s = self.sess(from.0).expect("checked above");
+        let id = self.parked.len();
+        let sess = Sess {
+            id,
+            ctx,
+            loops: s.loops,
+            synced: s.synced,
+            think: copy_l17(&s.think),
+            hist: s.hist.clone(),
+            sam: s.sam.clone(),
+            sam_upto: s.sam_upto,
+            static_len: s.static_len,
+            rng: s.rng,
+            waves: s.waves,
+            hb_started: s.hb_started,
+            whiteboard_swaps: s.whiteboard_swaps,
+            graceful_finishes: s.graceful_finishes,
+            // a snapshot's `gen` indexes its own session's list, and no snapshot of this one exists yet
+            splices: Vec::new(),
+        };
+        self.parked.push(Some(Parked { sess, seq, ds }));
+        Ok((SessionId(id), Forked { pos, bytes, alloc_ms, copy_ms }))
+    }
+
+    /// A new engine sequence with its K/V reserved for `ctx` positions.
+    fn new_seq(&mut self, ctx: usize) -> SeqState {
         let mut seq = self.eng.new_seq();
         // `reserve` sizes the engine's sequence: the new one, swapped in for it.
         std::mem::swap(&mut self.eng.seq, &mut seq);
         self.eng.reserve(ctx, false);
         std::mem::swap(&mut self.eng.seq, &mut seq);
-        let ds = self.ds.as_ref().map(|d| d.new_seq(&self.eng));
-        let id = self.parked.len();
-        self.parked.push(Some(Parked { sess: Sess::new(id, ctx, self.base_loops), seq, ds }));
-        Ok(SessionId(id))
+        seq
     }
 
     /// Make `id` the current session: every other call acts on it from now on. The session state, the engine sequence

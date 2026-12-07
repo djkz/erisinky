@@ -18,7 +18,8 @@ use crate::spec::{
     verify_tree_topk_with_policy, AcceptPolicy, DraftProposal, DualSamDrafter, TopKLogits,
     TreeDraftProposal, TreeSpec,
 };
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -853,6 +854,25 @@ impl DSpark {
         s.frnn = mine;
         std::mem::swap(&mut self.first_ingested_pos, &mut s.first_ingested_pos);
         std::mem::swap(&mut self.ingested_pos, &mut s.ingested_pos);
+    }
+
+    /// Make `dst` (a `new_seq` not in use) equal to `src`'s drafter context, or to the drafter's own when `src` is
+    /// `None` (its live rings, `f_rnn` row and ingest positions). The rings are copied whole by `b`, on the GPU: the
+    /// caller ends `b`, commits and waits before `dst` is used or the source changes. Returns the bytes `b` copies.
+    pub fn copy_seq(&self, src: Option<&DsSeq>, dst: &mut DsSeq, b: &ProtocolObject<dyn MTLBlitCommandEncoder>) -> usize {
+        assert_eq!(dst.kv.len(), self.layers.len(), "copy_seq: not this drafter's DsSeq");
+        let mut bytes = 0;
+        for (i, (l, to)) in self.layers.iter().zip(&dst.kv).enumerate() {
+            let from = src.map_or(&l.kv_cache, |s| &s.kv[i]);
+            assert_eq!(from.length(), to.length(), "copy_seq: ring size");
+            unsafe { b.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(from, 0, to, 0, to.length()) };
+            bytes += to.length();
+        }
+        (dst.frnn, dst.first_ingested_pos, dst.ingested_pos) = match src {
+            Some(s) => (s.frnn.clone(), s.first_ingested_pos, s.ingested_pos),
+            None => (self.frnn(), self.first_ingested_pos, self.ingested_pos),
+        };
+        bytes
     }
 
     /// Draft-side state for an exact rewind: each context K/V ring that later positions can overwrite (a ring
