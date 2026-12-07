@@ -2001,6 +2001,11 @@ fn harvest_dspark(o: &Opts) {
             }
         };
         drop(h);
+        if shard.anchors.is_empty() {
+            println!("[{i}] prompt {} tok, gen {} tok: no anchor (L {}, positions with no row {}); no shard", prompt.len(), g.toks.len(), shard.l, shard.no_row);
+            finish(&mut ink, id);
+            continue;
+        }
         let meta: Vec<(&str, String)> = vec![
             ("format", "inkling harvest-dspark v1: taps [4,L,E] f16 at positions 0..L; tok_ids [L+K+1]; topk [N,K,64] = target rows at anchors+0..K-1, post-softcap".into()),
             ("policy", policy.clone()),
@@ -2033,7 +2038,28 @@ fn harvest_dspark(o: &Opts) {
         tot_l += shard.l;
         tot_n += n_anc;
         tot_bytes += bytes.len();
-        if o.dump_draft && n_anc > 0 {
+        if o.check {
+            // The drafter's context rings from the shard's taps alone (as the trainer's model gets them) against the
+            // ones the run left: the capture is what was ingested. Positions the run's later ones overwrote in the
+            // smallest ring are skipped.
+            let cap = ink.ds.as_ref().expect("dspark").ctx_caps().into_iter().min().unwrap_or(0);
+            let lo = g.end_pos.saturating_sub(cap);
+            if lo < shard.l {
+                let live = ink.dspark_ctx_hashes(lo..shard.l);
+                let ds = ink.ds.as_mut().expect("dspark");
+                ds.reset();
+                ds.ingest_context_kv_host(&ink.eng, &shard.taps, shard.l, 0);
+                let again = ink.dspark_ctx_hashes(lo..shard.l);
+                match (0..live.len().min(again.len())).find(|&j| live[j] != again[j]) {
+                    None if live.len() == again.len() => println!("[{i}] drafter context from the shard's taps vs the run's: identical at positions {lo}..{}", shard.l),
+                    None => println!("[{i}] drafter context: hash counts DIFFER ({} vs {})", live.len(), again.len()),
+                    Some(j) => println!("[{i}] drafter context from the shard's taps vs the run's: DIFFER, first at position {}", lo + j),
+                }
+            } else {
+                println!("[{i}] drafter context check skipped: the run overwrote every ring slot of positions < L");
+            }
+        }
+        if o.dump_draft {
             let t1 = std::time::Instant::now();
             let anchors: Vec<usize> = shard.anchors.iter().map(|&a| a as usize).collect();
             let ds = match bf16.as_mut() {
