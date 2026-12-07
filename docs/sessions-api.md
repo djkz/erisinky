@@ -92,7 +92,7 @@ On the GPU (`M`, `D`, `P` as in the multiseq runs; `A0` is `api_ab` built from d
 | `api_ab` from d66f3d4 twice, then from this tree; stdout, `(ms N)` stripped, diffed | the two base runs agree (else the A/B proves nothing); this tree's run agrees with them (single-session API unchanged, under the inkarus default policy) |
 | `bench-sessions -m $M --dspark $D --spec-k 3 -b 3 -n 256 --prompts $P` (and `-b 4`) | (a) and session 0 identical to their references; (b) identical to the T=1 chain, including the first call's stop (`B/B fed by the step in flight`) and the 32-token tail run alone on DSpark with a stale drafter; generate vs T=1 likely identical (both dense verify) |
 | `bench-sessions -m $M --no-spec -b 3 -n 256 --prompts $P` | (a) identical; (b) identical to the T=1 chain up to its last 32 tokens (the tail runs alone on the plain decode, which may diverge); generate (plain decode) vs T=1 chain may diverge |
-| `bench-sessions ... -b 2 -n 128 --policy 4L+ws5p+dspark+loopcd:0.25+dyn_think` | (b) refused (LoopCD); (a) identical to the same turns alone (per-session dyn_think state); generate vs in turns may diverge (dyn_think follows step boundaries) |
+| `bench-sessions ... -b 2 -n 128 --policy 4L+ws5p+dspark+loopcd:0.25+dyn_think` | at 001d20b (b) refused (LoopCD; it runs on `multi-policy`, below); (a) identical to the same turns alone (per-session dyn_think state); generate vs in turns may diverge (dyn_think follows step boundaries) |
 
 These runs do not exercise sampled `step_many` or its refusal of sessions at different depths.
 
@@ -106,11 +106,14 @@ On the GPU (`S` this tree, `S0` the `sessions` worktree at 001d20b):
 | Command | Expect |
 |---|---|
 | `check-spec -m $M --dspark $D` | bit-exact (the single verify's steering encodes the same commands) |
-| `api_ab` from 001d20b twice, then from this tree; stdout, `(ms N)` stripped, diffed | the two base runs agree; this tree's run agrees with them (`DynThink` in `generate_spec_dense_varloop` is the same operations in the same order) |
+| `api_ab` from 001d20b twice, then from this tree; stdout, `(ms N)` stripped, diffed | the two base runs agree; this tree's run agrees with them (`DynThink` in `generate_spec_dense_varloop` is the same operations in the same order). Its think spans (about 105 tokens at effort 1) never reach the 192 tokens dyn_think needs before it steers, so the steered branch of `generate` is equal by reading and the `DynThink` unit test only |
 | `bench-sessions -m $M --no-spec -b 3 -n 512 --prompts $P --policy 4L+ws5p+dyn_think` | (b) batched part identical to the T=1 chain; the prompts' line shows how many T=1 steps were steered (0 everywhere: the run did not reach a steered stretch, raise `-n`) |
 | same with `--policy 4L+ws5p+loopcd:0.25+dyn_think` | the same, with LoopCD-Hidden |
 | `bench-sessions -m $M --dspark $D --spec-k 3 -b 3 -n 512 --prompts $P --policy 4L+ws5p+dspark+loopcd:0.25+dyn_think` | (b) no longer refused; batched part identical to the T=1 chain; the tail (alone on DSpark) and generate vs T=1 may diverge (step boundaries) |
-| `bench-sessions ... -b 2`, `-b 3`, `-b 4`, `-n 256`, the default policy and `--policy 4L+ws5p+dspark` | speed: B=1 is `alone, generate` (DSpark) and `T=1 chain`; B=2..4 is (b); the second policy gives the cost of steering (one step on the GPU, the next encoded meanwhile) |
+| `bench-sessions ... -b 2`, `-b 3`, `-b 4`, `-n 256`: the default policy, `4L+ws5p+dspark+loopcd:0.25`, `4L+ws5p+dspark` | speed: B=1 is `alone, generate` (DSpark) and `T=1 chain`; B=2..4 is (b). Default vs `+loopcd:0.25`: the cost of steering (one step on the GPU, the next encoded meanwhile); `+loopcd:0.25` vs `4L+ws5p+dspark`: the cost of LoopCD-Hidden. With steering, the first call's stop is fed by no step in flight (`0/B`) |
+
+Parity under dyn_think means something only where the prompts' line shows steered T=1 steps above 0; those runs are
+also the only ones that re-encode a step (a scale change).
 
 ## Inkarus side (design only)
 

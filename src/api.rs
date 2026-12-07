@@ -1147,7 +1147,7 @@ impl Inkling {
 
     /// The bookkeeping of a `decode_many` run on the current session from `p0`, as `gen_once` keeps it: history,
     /// synced passes, SAM (each token observed once), `in_think`. `think`: the dyn_think state `decode_many` kept
-    /// (steering on), stored as `generate` stores its own; without it, `in_think` follows the fed tokens.
+    /// (steering on), stored as `generate` stores its own (after a step); without it, `in_think` follows the fed tokens.
     fn commit_many(&mut self, p0: usize, o: ManyOut, wall_ms: f64, think: Option<&DynThink>) -> GenOut {
         let (end_pos, pending) = many_tail(&o.toks, o.fed, p0);
         self.cur.hist.extend_from_slice(&o.toks[..o.fed]);
@@ -1161,7 +1161,9 @@ impl Inkling {
         }
         self.cur.sam_upto = self.cur.sam_upto.max(p0 + o.toks.len());
         match think {
-            Some(dt) => dt.store(&mut self.cur.think),
+            // as `generate`, which stores nothing for a stop on its anchor
+            Some(dt) if o.steps > 0 => dt.store(&mut self.cur.think),
+            Some(_) => {}
             None => self.update_think(&o.toks[..o.fed]),
         }
         let next = if pending.is_none() { Some(self.eng.token_at(end_pos)) } else { None };
