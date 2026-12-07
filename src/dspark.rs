@@ -2167,6 +2167,101 @@ impl L17CtrlState {
     }
 }
 
+/// Whether a think-steer config steers at all (coda or dyn_think).
+pub fn think_steer_on(cfg: &crate::engine::ThinkSteerCfg) -> bool {
+    (cfg.scale.abs() > 1e-6 || (cfg.dyn_mode && cfg.extend_scale.abs() > 1e-6)) && cfg.think_id != 0
+}
+
+/// dyn_think's low-margin mark of a token: its verify row's top-2 logits are within 2.
+pub fn low_margin(row: &TopKLogits) -> bool {
+    row.k >= 2 && (row.vals[0] - row.vals[1]) < 2.0
+}
+
+/// The dyn_think state `generate_spec_dense_varloop` carries (the `L17CtrlState` fields `in_think`, `dyn_*`). One
+/// implementation of its updates, used by that loop and by the multi-sequence decode (`api::step_many`).
+#[derive(Clone, Copy)]
+pub struct DynThink {
+    pub in_think: bool,
+    pub ring: [bool; 64],
+    pub ring_pos: usize,
+    pub seen: usize,
+    pub scale: f32,
+}
+
+impl DynThink {
+    /// The state at the start of a generation from `anchor`: `lst`'s, or empty without one.
+    pub fn start(lst: Option<&L17CtrlState>, cfg: &crate::engine::ThinkSteerCfg, anchor: u32) -> Self {
+        match lst {
+            Some(l) => Self {
+                in_think: l.in_think || (cfg.think_id != 0 && anchor == cfg.think_id),
+                ring: l.dyn_ring,
+                ring_pos: l.dyn_ring_pos,
+                seen: l.dyn_think_seen,
+                scale: l.dyn_scale,
+            },
+            None => Self {
+                in_think: think_steer_on(cfg) && anchor == cfg.think_id,
+                ring: [false; 64],
+                ring_pos: 0,
+                seen: 0,
+                scale: 0.0,
+            },
+        }
+    }
+
+    pub fn store(&self, lst: &mut L17CtrlState) {
+        lst.in_think = self.in_think;
+        lst.dyn_ring = self.ring;
+        lst.dyn_ring_pos = self.ring_pos;
+        lst.dyn_think_seen = self.seen;
+        lst.dyn_scale = self.scale;
+    }
+
+    /// One emitted token. `l17`: an `L17CtrlState` is carried, so the markers and the ring are tracked without
+    /// steering, and the ring outside dyn mode.
+    pub fn observe(&mut self, cfg: &crate::engine::ThinkSteerCfg, l17: bool, tok: u32, low_m: bool) {
+        if !think_steer_on(cfg) && !l17 {
+            return;
+        }
+        if cfg.think_id != 0 && tok == cfg.think_id {
+            *self = Self { in_think: true, ring: [false; 64], ring_pos: 0, seen: 0, scale: 0.0 };
+        } else if (cfg.end_msg_id != 0 && tok == cfg.end_msg_id) || (cfg.text_id != 0 && tok == cfg.text_id) {
+            self.in_think = false;
+            self.scale = 0.0;
+        } else if self.in_think && (cfg.dyn_mode || l17) {
+            self.ring[self.ring_pos] = low_m;
+            self.ring_pos = (self.ring_pos + 1) & 63;
+            self.seen += 1;
+        }
+    }
+
+    /// After a step's tokens: dyn mode sets the scale from the share of low-margin tokens in the last 64.
+    pub fn retune(&mut self, cfg: &crate::engine::ThinkSteerCfg) {
+        if think_steer_on(cfg) && cfg.dyn_mode && self.in_think && self.seen >= 192 {
+            let low_cnt = self.ring.iter().filter(|&&b| b).count();
+            let lm_frac = low_cnt as f32 / 64.0;
+            self.scale = if lm_frac < 0.04 {
+                cfg.scale
+            } else if lm_frac > 0.14 {
+                cfg.extend_scale
+            } else {
+                0.0
+            };
+        }
+    }
+
+    /// The scale of the next verify; `go`: the generation goes on (the next verify is not past a stop).
+    pub fn steer(&self, cfg: &crate::engine::ThinkSteerCfg, go: bool) -> f32 {
+        if !(self.in_think && go) {
+            0.0
+        } else if cfg.dyn_mode {
+            self.scale
+        } else {
+            cfg.scale
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------- Lossless Speculative Decoding Drivers
 #[derive(Clone, Debug, Default)]
 pub struct SpecStats {
@@ -2375,29 +2470,15 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
     let auto_k = n_spec == 0;
     let fixed_k = n_spec.clamp(1, DS_MAX_SPEC);
     let ts_cfg = eng.think_steer_cfg.get();
-    let ts_on = (ts_cfg.scale.abs() > 1e-6 || (ts_cfg.dyn_mode && ts_cfg.extend_scale.abs() > 1e-6)) && ts_cfg.think_id != 0;
-    let mut in_think = if let Some((_, ref lst)) = l17_ctrl {
-        lst.in_think || (ts_cfg.think_id != 0 && anchor_tok == ts_cfg.think_id)
-    } else {
-        ts_on && anchor_tok == ts_cfg.think_id
-    };
-    let mut dyn_ring = l17_ctrl.as_ref().map_or([false; 64], |(_, lst)| lst.dyn_ring);
-    let mut dyn_ring_pos = l17_ctrl.as_ref().map_or(0usize, |(_, lst)| lst.dyn_ring_pos);
-    let mut dyn_think_seen = l17_ctrl.as_ref().map_or(0usize, |(_, lst)| lst.dyn_think_seen);
-    let mut dyn_scale = l17_ctrl.as_ref().map_or(0.0f32, |(_, lst)| lst.dyn_scale);
-    let set_ts = |in_th: bool, d_sc: f32| {
+    let ts_on = think_steer_on(&ts_cfg);
+    let has_l17 = l17_ctrl.is_some();
+    let mut dt = DynThink::start(l17_ctrl.as_ref().map(|(_, lst)| &**lst), &ts_cfg, anchor_tok);
+    let set_ts = |dt: &DynThink, go: bool| {
         if ts_on {
-            let sc = if !in_th {
-                0.0
-            } else if ts_cfg.dyn_mode {
-                d_sc
-            } else {
-                ts_cfg.scale
-            };
-            eng.think_steer_scales.set([sc; 8]);
+            eng.think_steer_scales.set([dt.steer(&ts_cfg, go); 8]);
         }
     };
-    set_ts(in_think, dyn_scale);
+    set_ts(&dt, true);
     let mut adapt = AdaptiveK::new(false, temp <= 0.0);
     let mut batch = Vec::with_capacity(DS_MAX_SPEC + 1);
     eng.reserve(p0 + max_new_toks + 16, true);
@@ -2471,8 +2552,8 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                     emit_pre += 1;
                     last_pre = tok;
                     if ts_on {
-                        if tok == ts_cfg.think_id { in_think = true; }
-                        else if tok == ts_cfg.end_msg_id || tok == ts_cfg.text_id { in_think = false; }
+                        if tok == ts_cfg.think_id { dt.in_think = true; }
+                        else if tok == ts_cfg.end_msg_id || tok == ts_cfg.text_id { dt.in_think = false; }
                     }
                     if let Some(s) = sam.as_deref_mut() { s.observe_committed(tok); }
                     if !on_token(tok) || out.len() >= max_new_toks {
@@ -2515,14 +2596,14 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
             };
             out.push(tok_hi);
             if ts_on {
-                if tok_hi == ts_cfg.think_id { in_think = true; }
-                else if tok_hi == ts_cfg.end_msg_id || tok_hi == ts_cfg.text_id { in_think = false; }
+                if tok_hi == ts_cfg.think_id { dt.in_think = true; }
+                else if tok_hi == ts_cfg.end_msg_id || tok_hi == ts_cfg.text_id { dt.in_think = false; }
             }
             if let Some(s) = sam.as_deref_mut() { s.observe_committed(tok_hi); }
             if !on_token(tok_hi) || out.len() >= max_new_toks {
                 stop = true;
             }
-            set_ts(in_think && !stop, dyn_scale);
+            set_ts(&dt, !stop);
             stats.escalated_steps += 1;
             stats.steps += 1;
             stats.tokens_drafted += k_act;
@@ -2622,7 +2703,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                     }
                     stats.sum_entropy += h;
                 }
-                if (cur_top64[slot_i].vals[0] - cur_top64[slot_i].vals[1]) < 2.0 {
+                if low_margin(&cur_top64[slot_i]) {
                     stats.low_margin_toks += 1;
                     tok_low_m = true;
                 }
@@ -2630,39 +2711,14 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
             out.push(tok);
             emit_count += 1;
             last_emitted = tok;
-            if ts_on || l17_ctrl.is_some() {
-                if ts_cfg.think_id != 0 && tok == ts_cfg.think_id {
-                    in_think = true;
-                    dyn_think_seen = 0;
-                    dyn_ring = [false; 64];
-                    dyn_ring_pos = 0;
-                    dyn_scale = 0.0;
-                } else if (ts_cfg.end_msg_id != 0 && tok == ts_cfg.end_msg_id) || (ts_cfg.text_id != 0 && tok == ts_cfg.text_id) {
-                    in_think = false;
-                    dyn_scale = 0.0;
-                } else if in_think && (ts_cfg.dyn_mode || l17_ctrl.is_some()) {
-                    dyn_ring[dyn_ring_pos] = tok_low_m;
-                    dyn_ring_pos = (dyn_ring_pos + 1) & 63;
-                    dyn_think_seen += 1;
-                }
-            }
+            dt.observe(&ts_cfg, has_l17, tok, tok_low_m);
             if let Some(s) = sam.as_deref_mut() { s.observe_committed(tok); }
             if !on_token(tok) || out.len() >= max_new_toks {
                 stop = true;
                 break;
             }
         }
-        if ts_on && ts_cfg.dyn_mode && in_think && dyn_think_seen >= 192 {
-            let low_cnt = dyn_ring.iter().filter(|&&b| b).count();
-            let lm_frac = low_cnt as f32 / 64.0;
-            dyn_scale = if lm_frac < 0.04 {
-                ts_cfg.scale
-            } else if lm_frac > 0.14 {
-                ts_cfg.extend_scale
-            } else {
-                0.0
-            };
-        }
+        dt.retune(&ts_cfg);
         if let Some((early_toks, max_probe_toks, m_frac)) = probe_cfg {
             let lm_frac = if stats.margin_toks > 0 { stats.low_margin_toks as f32 / stats.margin_toks as f32 } else { 0.0 };
             if !stop && stats.margin_toks >= early_toks && lm_frac > m_frac * 1.35 {
@@ -2676,15 +2732,11 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
             }
         }
         if let Some((_, ref mut lst)) = l17_ctrl {
-            lst.in_think = in_think;
-            lst.dyn_ring = dyn_ring;
-            lst.dyn_ring_pos = dyn_ring_pos;
-            lst.dyn_think_seen = dyn_think_seen;
-            lst.dyn_scale = dyn_scale;
+            dt.store(lst);
         }
         if !stop {
             if let Some((lcfg, ref mut lst)) = l17_ctrl {
-                if in_think && emit_count > 0 {
+                if dt.in_think && emit_count > 0 {
                     let mut fin_u = [0.0f32; 288];
                     if let Some(raw_d) = eng.read_l17_metrics(n_draft_acc.min(7), &mut fin_u) {
                         if !lst.ema_inited {
@@ -2711,8 +2763,8 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                         lst.last_basin_cos = bcos;
                         lst.stay_toks += emit_count;
                         lst.wave_think_toks += emit_count;
-                        let lm_frac = if dyn_think_seen >= 64 {
-                            dyn_ring.iter().filter(|&&b| b).count() as f32 / 64.0
+                        let lm_frac = if dt.seen >= 64 {
+                            dt.ring.iter().filter(|&&b| b).count() as f32 / 64.0
                         } else {
                             0.10
                         };
@@ -2782,7 +2834,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                             }
                         }
                         // Priority 3: At full 4L (at ANY token count), converged -> zero-mirror Drop to 3L!
-                        if !stop && cur_passes >= 4 && !lst.in_heartbeat && lst.stay_toks >= 192 && dyn_think_seen >= 192 {
+                        if !stop && cur_passes >= 4 && !lst.in_heartbeat && lst.stay_toks >= 192 && dt.seen >= 192 {
                             if lm_frac < 0.06 && (lcfg.drop_delta <= 0.0 || lst.ema_delta < lcfg.drop_delta) {
                                 lst.n_drops += 1;
                                 lst.gray_or_stall_3l = 0;
@@ -2792,14 +2844,14 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                         }
                         // Priority 4: At 3L -> fast uncertainty spike to full 4L, OR gray-zone/basin Heartbeat Check-In!
                         if !stop && cur_passes == 3 {
-                            if lst.stay_toks >= 128 && dyn_think_seen >= 128 && (lm_frac > 0.14 || (lcfg.spike_delta > 0.0 && lst.ema_delta > lcfg.spike_delta)) {
+                            if lst.stay_toks >= 128 && dt.seen >= 128 && (lm_frac > 0.14 || (lcfg.spike_delta > 0.0 && lst.ema_delta > lcfg.spike_delta)) {
                                 lst.in_heartbeat = false;
                                 lst.n_spikes += 1;
                                 stats.l17_event = L17Event::SpikeTo4L;
                                 stop = true;
                             } else if lcfg.hb_interval > 0
                                 && lst.stay_toks >= lcfg.hb_interval
-                                && dyn_think_seen >= 192
+                                && dt.seen >= 192
                                 && (lm_frac >= 0.08 || bcos >= 0.980 || lst.gray_or_stall_3l >= 256)
                             {
                                 lst.in_heartbeat = true;
@@ -2811,7 +2863,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                 }
             }
         }
-        set_ts(in_think && !stop, dyn_scale);
+        set_ts(&dt, !stop);
 
         let next_p0 = p0 + emit_count;
         let next_anchor = last_emitted;
