@@ -26,7 +26,7 @@ RES = os.path.join(LAB, "results")
 DEFAULT_MODEL = "/Users/tima/erisinky/models/TML-d24-varloop-research-Q8_HYBRID.gguf"
 DEFAULT_MTP = "/Users/tima/erisinky/models/varloop-mtp.safetensors"
 TUNED_MTP = os.path.join(RES, "varloop-mtp-poc.safetensors")
-DEFAULT_POLICY = "4L+ws5p+loopcd:0.25"
+DEFAULT_POLICY = "4L+ws5p+loopcd:0.25+dspark"
 
 
 def run_cmd(cmd: list[str], dry_run: bool, capture: bool = False) -> str:
@@ -109,7 +109,7 @@ def main():
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--dspark", default=DEFAULT_MTP)
     ap.add_argument("--policy", default=DEFAULT_POLICY)
-    ap.add_argument("--alt-policy", default="5L+ws5p+loopcd:0.25")
+    ap.add_argument("--alt-policy", default="5L+ws5p+loopcd:0.25+dspark")
     ap.add_argument("--max-new", type=int, default=384)
     ap.add_argument("--spec-k", type=int, default=4)
     ap.add_argument("--epochs", type=int, default=4)
@@ -130,7 +130,7 @@ def main():
                 first_line = open(train_p).readline()
                 open(one_p, "w").write(first_line)
             run_cmd([
-                a.bin, "harvest-dspark", a.model,
+                a.bin, "harvest-dspark", "-m", a.model,
                 "--dspark", a.dspark, "--policy", a.policy,
                 "--prompts", one_p, "-n", "128", "--spec-k", str(a.spec_k),
                 "--harvest-k", "4", "--stride", "2", "--dump-draft", "--dspark-bf16", "--check",
@@ -160,7 +160,7 @@ def main():
             if not a.dry_run:
                 os.makedirs(out_dir, exist_ok=True)
             out = run_cmd([
-                a.bin, "harvest-dspark", a.model,
+                a.bin, "harvest-dspark", "-m", a.model,
                 "--dspark", a.dspark, "--policy", a.policy,
                 "--prompts", hold_p, "-n", str(a.max_new), "--spec-k", str(a.spec_k),
                 "--harvest-k", "4", "--stride", "2", "--out", out_dir,
@@ -176,13 +176,13 @@ def main():
                 for d in (tr_dir, va_dir):
                     os.makedirs(d, exist_ok=True)
             run_cmd([
-                a.bin, "harvest-dspark", a.model,
+                a.bin, "harvest-dspark", "-m", a.model,
                 "--dspark", a.dspark, "--policy", a.policy,
                 "--prompts", train_p, "-n", str(a.max_new), "--spec-k", str(a.spec_k),
                 "--harvest-k", "4", "--stride", "1", "--out", tr_dir,
             ], a.dry_run)
             run_cmd([
-                a.bin, "harvest-dspark", a.model,
+                a.bin, "harvest-dspark", "-m", a.model,
                 "--dspark", a.dspark, "--policy", a.policy,
                 "--prompts", hold_p, "-n", str(a.max_new), "--spec-k", str(a.spec_k),
                 "--harvest-k", "4", "--stride", "2", "--out", va_dir,
@@ -216,7 +216,7 @@ def main():
             if not a.dry_run:
                 os.makedirs(eval_dir, exist_ok=True)
             out = run_cmd([
-                a.bin, "harvest-dspark", a.model,
+                a.bin, "harvest-dspark", "-m", a.model,
                 "--dspark", TUNED_MTP, "--policy", a.policy,
                 "--prompts", hold_p, "-n", str(a.max_new), "--spec-k", str(a.spec_k),
                 "--harvest-k", "4", "--stride", "4", "--check", "--out", eval_dir,
@@ -230,7 +230,7 @@ def main():
             if not a.dry_run:
                 os.makedirs(out_dir, exist_ok=True)
             out = run_cmd([
-                a.bin, "harvest-dspark", a.model,
+                a.bin, "harvest-dspark", "-m", a.model,
                 "--dspark", a.dspark, "--policy", a.alt_policy,
                 "--prompts", hold_p, "-n", str(a.max_new), "--spec-k", str(a.spec_k),
                 "--harvest-k", "4", "--stride", "4", "--out", out_dir,
@@ -245,7 +245,7 @@ def main():
                     print(f"Skipping {tag} ({TUNED_MTP} not built yet)")
                     continue
                 run_cmd([
-                    a.bin, "bench-ride", a.model,
+                    a.bin, "bench-ride", "-m", a.model,
                     "--dspark", mtp, "--policy", a.policy,
                     "--prompts", hold_p, "-n", "128", "--spec-k", str(a.spec_k),
                 ], a.dry_run)
@@ -256,7 +256,7 @@ def main():
             if not a.dry_run:
                 os.makedirs(out_dir, exist_ok=True)
             out = run_cmd([
-                a.bin, "harvest-dspark", a.model,
+                a.bin, "harvest-dspark", "-m", a.model,
                 "--dspark", mtp, "--policy", a.alt_policy,
                 "--prompts", hold_p, "-n", str(a.max_new), "--spec-k", str(a.spec_k),
                 "--harvest-k", "4", "--stride", "4", "--out", out_dir,

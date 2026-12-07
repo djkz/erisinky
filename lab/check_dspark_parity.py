@@ -86,7 +86,7 @@ def main():
     io = load_file(args.io)
     tok_embd = io["token_embd.weight"].to(device=device, dtype=torch.bfloat16)
     tok_norm = io["token_embd_norm.weight"].to(device=device, dtype=torch.bfloat16)
-    lm_head = io["output.weight"].to(device=device, dtype=torch.bfloat16)
+    lm_head = io["output.weight"][:200058].to(device=device, dtype=torch.bfloat16)
 
     sh = load_file(args.shard)
     dr = load_file(args.draft)
