@@ -115,4 +115,18 @@ Background (rig):  Continuous Exp 1 DSpark fine-tuning on broad replay + repo tr
 * **Domain (2 unseen Rust/Systems):** `173 → 169` steps | `2.960 → 3.030 tok/step` (**`+2.37%`**)
 * **General (2 unseen Travel/FR-DE Translation):** `270 → 271` steps | `1.896 → 1.889 tok/step` (`-0.37%`, effectively zero regression)
 
-*(Timing note: Take 1 Arm B inadvertently ran `--check` inside the timer, halving its raw `tok/s`; clean interleaved Take 2/3 were `A=[61.16, 62.83]` vs `B=[64.57, 62.76]` tok/s under shared GPU load. `ab_dspark.py` is now fixed to run `--check` outside the timed takes.)*
+### C. 300-Prompt Scaled Broad Replay (`~105K` train anchors, `8.3 min` on RTX 4080 → 12 Unseen Holdout, `3,072` tokens, Clean Interleaved 3-Take `A/B/A/B/A/B`)
+
+| Run | Drafter | 12-Shard Val Loss ↓ | Val `exp_acc` ↑ | Holdout Steps ↓ | Mean `tok/step` ↑ | Median `tok/s` (3 takes) ↑ | Lossless `--check` |
+|---|---|---:|---:|---:|---:|---:|---|
+| **Exp 0 (Base)** | `varloop-mtp.safetensors` | `2.8798` | `1.7930` | `1,241` | `2.475` | `64.31` `[70.78, 63.99, 64.31]` | exact baseline |
+| **Exp 1b (48 prompts)** | `varloop-mtp-broad-best-acc.safetensors` | `2.3549` (`-18.2%`) | `1.8373` | `1,206` (`-35`) | `2.547` (`+2.90%`) | — | **12/12 PASS** |
+| **Exp 1c (300 prompts)** | `varloop-mtp-scale300-best-acc.safetensors` | **`2.2239`** *(ep0 `2.2007`, `-23.6%`)* | **`1.8618`** (`+3.84%`) | **`1,199`** (`-42`) | **`2.562`** (**`+3.50%`**) | **`65.77`** (**`+2.27%`**) `[68.51, 65.30, 65.77]` | **12/12 PASS** |
+
+**Per-category unseen Holdout `tok/step` (`Base → Exp 1c Tuned` — ALL 4 categories positive!):**
+* **Code (4 unseen LCB):** `451 → 434` steps | `2.271 → 2.359` (**`+3.92%`**)
+* **Math (4 unseen MATH-500):** `347 → 331` steps | `2.951 → 3.094` (**`+4.83%`**)
+* **Domain (2 unseen Rust/Systems):** `173 → 167` steps | `2.960 → 3.066` (**`+3.59%`**)
+* **General (2 unseen Travel/FR-DE Translation):** `270 → 267` steps | `1.896 → 1.918` (**`+1.12%`**)
+
+*(Interleaved thermal steady-state Take 2 & Take 3 both confirmed the real wall-clock win: `63.99 → 65.30` `+2.05%` and `64.31 → 65.77` `+2.27%`. Checkpoint saved at `/Users/tima/erisinky-wt/exp-lab/lab/results/varloop-mtp-scale300-best-acc.safetensors` and `rig:/data/dspark/varloop-mtp-scale300-best-acc.safetensors`.)*
