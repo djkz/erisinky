@@ -93,11 +93,26 @@ Background (rig):  Continuous Exp 1 DSpark fine-tuning on broad replay + repo tr
 
 ---
 
-## 4. Live POC Results (6 Unseen Holdout Prompts, `2,304` Tokens, `temp=0`, `spec_k=4`)
+## 4. Live POC & Broad-Replay Results (`4L+ws5p+loopcd:0.25+dspark`, `temp=0`, `spec_k=4`)
 
-| Run | Policy | Drafter | Holdout Val Loss ↓ | Holdout Steps ↓ | Mean `tok/step` ↑ | Lossless `--check` |
-|---|---|---|---:|---:|---:|---|
-| **Exp 0 (Baseline)** | `4L+ws5p+loopcd:0.25+dspark` | `varloop-mtp.safetensors` | `2.0456` | `818` | `2.817` | exact baseline |
-| **Exp 1 (6-prompt POC)** | `4L+ws5p+loopcd:0.25+dspark` | `varloop-mtp-poc.safetensors` (ep 1) | **`1.7343`** (`-15.2%`) | **`812`** (`-6`) | **`2.837`** | **6/6 PASS (bit-exact)** |
+### A. 6-Prompt Tiny POC (`2,280` train anchors → 6 Unseen Holdout, `2,304` tokens)
 
-*(Wall-clock `tok/s` omitted because the tuned run shared the Mac GPU; next real Exp 1 run on 50–200 broad replay prompts will use interleaved `A/B/A/B` arms on an idle GPU.)*
+| Run | Drafter | Holdout Val Loss ↓ | Holdout Steps ↓ | Mean `tok/step` ↑ | Lossless `--check` |
+|---|---|---:|---:|---:|---|
+| **Exp 0 (Base)** | `varloop-mtp.safetensors` | `2.0456` | `818` | `2.817` | exact baseline |
+| **Exp 1a (6 prompts)** | `varloop-mtp-poc.safetensors` (ep 1) | **`1.7343`** (`-15.2%`) | **`812`** (`-6`) | **`2.837`** (`+0.7%`) | **6/6 PASS** |
+
+### B. 48-Prompt Broad Replay (`17,771` train anchors, ~90 s on RTX 4080 → 12 Unseen Holdout, `3,072` tokens)
+
+| Run | Drafter | 12-Shard Val Loss ↓ | Val `exp_acc` ↑ | Holdout Steps ↓ | Mean `tok/step` ↑ | Lossless `--check` |
+|---|---|---:|---:|---:|---:|---|
+| **Exp 0 (Base)** | `varloop-mtp.safetensors` | `2.8798` | `1.7930` | `1,241` | `2.475` | exact baseline |
+| **Exp 1b (48 prompts)** | `varloop-mtp-broad-best-acc.safetensors` (ep 1) | **`2.3549`** (`-18.2%`, ep0 `-19.6%`) | **`1.8373`** (`+2.47%`) | **`1,206`** (`-35`) | **`2.547`** (**`+2.90%`**) | **12/12 PASS** |
+
+**Per-category unseen Holdout `tok/step` (`Base → Tuned`):**
+* **Code (4 unseen LCB):** `451 → 435` steps | `2.271 → 2.354 tok/step` (**`+3.68%`**)
+* **Math (4 unseen MATH-500):** `347 → 331` steps | `2.951 → 3.094 tok/step` (**`+4.83%`**)
+* **Domain (2 unseen Rust/Systems):** `173 → 169` steps | `2.960 → 3.030 tok/step` (**`+2.37%`**)
+* **General (2 unseen Travel/FR-DE Translation):** `270 → 271` steps | `1.896 → 1.889 tok/step` (`-0.37%`, effectively zero regression)
+
+*(Timing note: Take 1 Arm B inadvertently ran `--check` inside the timer, halving its raw `tok/s`; clean interleaved Take 2/3 were `A=[61.16, 62.83]` vs `B=[64.57, 62.76]` tok/s under shared GPU load. `ab_dspark.py` is now fixed to run `--check` outside the timed takes.)*
