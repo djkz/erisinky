@@ -1870,13 +1870,16 @@ fn bench_multiseq(o: &Opts) {
 /// `bench-sessions`: B sessions (`-b`, default 3, 2..=8) on one engine through `inkling::api`, session b on prompt line
 /// b of `--prompts` (default `bench_prompts.txt`), greedy, `-n` tokens each (default 256), stopping at EOS, `--policy`
 /// (default `4L+ws5p+dspark`, `4L+ws5p` without a drafter), spec K fixed (`--spec-k`, default 3) so runs repeat.
-/// - References, each prompt alone in a fresh session: `generate` uninterrupted, and the T = 1 dense verify chain.
+/// - References, each prompt alone in a fresh session: `generate` uninterrupted, `generate` in the turns of (a), and the
+///   T = 1 dense verify chain.
 /// - (a) round robin: `switch` + `generate` 16 tokens per turn; every switch timed.
-/// - (b) `step_many` over all sessions in calls of 64 tokens (the last session left runs the single path).
+/// - (b) `step_many` over all sessions in calls of 64 tokens, one of them current (the last session left runs the single
+///   path). A refusal (a policy the multi verify does not run) is printed and the arm skipped.
 /// - Session 0 is prefilled first, stays parked through both arms, then generates: its state must have survived.
 ///
-/// Parity: (a) and session 0 against `generate` alone (same path), (b) against the T = 1 chain (same kernels), and the
-/// two references against each other (different paths: agreement is reported, not required).
+/// Parity: (a) against the same turns alone (only the switches differ), session 0 against `generate` alone, (b) against
+/// the T = 1 chain (same kernels); the references against each other (different step boundaries or kernels: agreement
+/// is reported, not required).
 fn bench_sessions(o: &Opts) {
     use inkling::api::{GenOut, Inkling, LoadCfg, Sampling, SessionId};
     const RR_CHUNK: usize = 16;
@@ -1935,10 +1938,30 @@ fn bench_sessions(o: &Opts) {
     // Session 0: prefilled now, generated after both arms.
     let main_anchor = { let f = ink.prefill(&prompts[0]).expect("prefill"); ink.first_token(&f, &s) };
 
-    // References, each prompt alone in a fresh session.
-    let (mut ref_gen, mut ref_t1) = (Vec::new(), Vec::new());
+    // Where a session continues after a GenOut: (anchor, whether it was emitted already), or None when nothing is left.
+    let cont = |g: &GenOut| -> Option<(u32, bool)> { match (g.pending, g.next) { (Some(p), _) => Some((p, true)), (None, Some(x)) => Some((x, false)), _ => None } };
+    // One round-robin turn on the current session: up to RR_CHUNK new tokens from (anchor, emitted already) into `out`;
+    // where it goes on, or None when it is done.
+    let turn = |ink: &mut Inkling, (a, seen): (u32, bool), out: &mut Vec<u32>| -> Option<(u32, bool)> {
+        let m = (n - out.len()).min(RR_CHUNK) + seen as usize;
+        let g = ink.generate(a, m, &s, &mut |t| t != eos).expect("generate");
+        out.extend_from_slice(&g.toks[seen as usize..]);
+        if out.len() >= n || out.last() == Some(&eos) { None } else { cont(&g) }
+    };
+
+    // References, each prompt alone in a fresh session: generate uninterrupted, generate in round-robin turns, the T=1
+    // dense verify chain.
+    let (mut ref_gen, mut ref_rr, mut ref_t1) = (Vec::new(), Vec::new(), Vec::new());
     let (mut ref_toks, mut ref_ms) = (0usize, 0f64);
     for p in &prompts {
+        let (id, a) = fresh(&mut ink, p);
+        ink.switch(id).unwrap();
+        let (mut out, mut at) = (Vec::new(), Some((a, false)));
+        while let Some(x) = at { at = turn(&mut ink, x, &mut out); }
+        ref_rr.push(out);
+        ink.switch(main_id).unwrap();
+        ink.drop_session(id).unwrap();
+
         let (id, a) = fresh(&mut ink, p);
         ink.switch(id).unwrap();
         let g = ink.generate(a, n, &s, &mut |t| t != eos).expect("generate");
@@ -1964,11 +1987,9 @@ fn bench_sessions(o: &Opts) {
     }
     println!("  alone, generate: {ref_toks} tok in {ref_ms:.0} ms -> {:.1} tok/s", ref_toks as f64 / (ref_ms * 1e-3));
     for b in 0..b_len {
-        println!("    prompt {b}: {}  | generate vs T=1 chain: {}", dec(&ink, &ref_gen[b]), first_div(&ref_gen[b], &ref_t1[b]));
+        println!("    prompt {b}: {}  | generate vs T=1 chain: {} | generate vs in turns: {}", dec(&ink, &ref_gen[b]),
+                 first_div(&ref_gen[b], &ref_t1[b]), first_div(&ref_gen[b], &ref_rr[b]));
     }
-
-    // Where a session continues after a GenOut: (anchor, whether it was emitted already), or None when nothing is left.
-    let cont = |g: &GenOut| -> Option<(u32, bool)> { match (g.pending, g.next) { (Some(p), _) => Some((p, true)), (None, Some(x)) => Some((x, false)), _ => None } };
 
     // (a) round robin with switches.
     let sess: Vec<(SessionId, u32)> = prompts.iter().map(|p| fresh(&mut ink, p)).collect();
@@ -1978,14 +1999,11 @@ fn bench_sessions(o: &Opts) {
     let t0 = std::time::Instant::now();
     while st.iter().any(Option::is_some) {
         for b in 0..b_len {
-            let Some((a, seen)) = st[b] else { continue };
+            let Some(x) = st[b] else { continue };
             let t = std::time::Instant::now();
             ink.switch(sess[b].0).expect("switch");
             sw_us.push(t.elapsed().as_secs_f64() * 1e6);
-            let m = (n - outs[b].len()).min(RR_CHUNK) + seen as usize;
-            let g = ink.generate(a, m, &s, &mut |t| t != eos).expect("generate");
-            outs[b].extend_from_slice(&g.toks[seen as usize..]);
-            st[b] = if outs[b].len() >= n || outs[b].last() == Some(&eos) { None } else { cont(&g) };
+            st[b] = turn(&mut ink, x, &mut outs[b]);
         }
     }
     let rr_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -1996,19 +2014,24 @@ fn bench_sessions(o: &Opts) {
     println!("  (a) round robin, {RR_CHUNK} tok per turn: {rr_toks} tok in {rr_ms:.0} ms -> {:.1} tok/s | {} switches: median {:.1} us, max {:.1} us, total {:.2} ms",
              rr_toks as f64 / (rr_ms * 1e-3), sw_us.len(), sw_us[sw_us.len() / 2], sw_us[sw_us.len() - 1], sw_us.iter().sum::<f64>() * 1e-3);
     for b in 0..b_len {
-        println!("    session {b} vs generate alone: {}", first_div(&outs[b], &ref_gen[b]));
+        println!("    session {b} vs the same turns alone: {} | vs generate alone: {}", first_div(&outs[b], &ref_rr[b]), first_div(&outs[b], &ref_gen[b]));
     }
 
-    // (b) step_many.
+    // (b) step_many, with one of its sessions current (the engine's own sequence in the block, as main would be).
     let sess: Vec<(SessionId, u32)> = prompts.iter().map(|p| fresh(&mut ink, p)).collect();
+    ink.switch(sess[0].0).unwrap();
     let mut st: Vec<Option<(u32, bool)>> = sess.iter().map(|&(_, a)| Some((a, false))).collect();
     let mut outs: Vec<Vec<u32>> = vec![Vec::new(); b_len];
-    let (mut calls, mut alone_calls) = (0usize, 0usize);
+    let (mut calls, mut alone_calls, mut refused) = (0usize, 0usize, None);
     let t0 = std::time::Instant::now();
     while st.iter().any(Option::is_some) {
         let live: Vec<usize> = (0..b_len).filter(|&b| st[b].is_some()).collect();
         let jobs: Vec<(SessionId, u32)> = live.iter().map(|&b| (sess[b].0, st[b].unwrap().0)).collect();
-        let res = ink.step_many(&jobs, MANY_CHUNK + 1, &s, &mut |_, _| true).expect("step_many");
+        let res = match ink.step_many(&jobs, MANY_CHUNK + 1, &s, &mut |_, _| true) {
+            Ok(r) => r,
+            Err(e) => { refused = Some(e); break; }
+        };
+        assert_eq!(ink.current(), sess[0].0, "step_many keeps the current session");
         calls += 1;
         alone_calls += (live.len() == 1) as usize;
         for (&b, g) in live.iter().zip(&res) {
@@ -2020,12 +2043,17 @@ fn bench_sessions(o: &Opts) {
     }
     let many_ms = t0.elapsed().as_secs_f64() * 1e3;
     let many_toks: usize = outs.iter().map(Vec::len).sum();
+    ink.switch(main_id).unwrap();
     for &(id, _) in &sess { ink.drop_session(id).unwrap(); }
-    println!("  (b) step_many, {MANY_CHUNK} tok per call: {many_toks} tok in {many_ms:.0} ms -> {:.1} tok/s ({:.2}x round robin, {:.2}x alone) | {calls} calls, {alone_calls} on the single path",
-             many_toks as f64 / (many_ms * 1e-3), rr_ms / many_ms * many_toks as f64 / rr_toks as f64,
-             (many_toks as f64 / many_ms) / (ref_toks as f64 / ref_ms));
-    for b in 0..b_len {
-        println!("    session {b} vs T=1 chain alone: {} | vs generate alone: {}", first_div(&outs[b], &ref_t1[b]), first_div(&outs[b], &ref_gen[b]));
+    if let Some(e) = refused {
+        println!("  (b) step_many refused: {e}");
+    } else {
+        println!("  (b) step_many, {MANY_CHUNK} tok per call: {many_toks} tok in {many_ms:.0} ms -> {:.1} tok/s ({:.2}x round robin, {:.2}x alone) | {calls} calls, {alone_calls} on the single path",
+                 many_toks as f64 / (many_ms * 1e-3), rr_ms / many_ms * many_toks as f64 / rr_toks as f64,
+                 (many_toks as f64 / many_ms) / (ref_toks as f64 / ref_ms));
+        for b in 0..b_len {
+            println!("    session {b} vs T=1 chain alone: {} | vs generate alone: {}", first_div(&outs[b], &ref_t1[b]), first_div(&outs[b], &ref_gen[b]));
+        }
     }
 
     // Session 0, parked through all of it.
