@@ -1,10 +1,15 @@
-# `exp-lab` Experiment Catalog & Combination Roadmap
+# `exp-lab` Experiment Catalog & Constraints
 
-Review doc covering all experiments discussed for **`TML-d24-varloop-research` (`Q8_HYBRID`, M5 Max 48 GB)** + **`rig` (RTX 4080 16 GB, `/data` 1.4T)**, how they combine, and how each is measured on our tiny balanced POC set (`6 Train / 6 Holdout`).
+Review doc covering experiments for **`TML-d24-varloop-research` (`Q8_HYBRID`, M5 Max 48 GB)** + **`rig` (RTX 4080 16 GB, `/data` 1.4T)** on worktree branch **`exp-lab`**.
+
+> **Branch & Eval Rules**
+> * **Branch status:** `exp-lab` sits on the unmerged `dspark-harvest` branch (`348d383`), pending the `queue23` branch-vs-base check before merging into `inkarus`.
+> * **What the 6/6 POC set can and cannot measure:** `6 Train / 6 Holdout` (`~2,300` holdout tokens, `1,140` anchors) is valid for **per-token DSpark acceptance (`tok/step`)** and pipeline verification, **NOT for binary accuracy** (Exp 2, 4, 5). Any accuracy claim requires **≥ 20 problems × 2 seeds** before trusting a delta.
+> * **Thermal hygiene:** All wall-clock `tok/s` A/Bs must run **interleaved (`A/B/A/B`)** on an otherwise idle Mac GPU, since thermal swings shift `tok/s` by 10–15%.
 
 ---
 
-## 1. POC Dataset (`lab/poc_bench.json`)
+## 1. Tiny POC Dataset (`lab/poc_bench.json` — For DSpark Pipeline & Per-Token Acceptance Only)
 
 | Domain | Train (`lab/train_prompts.txt`) | Holdout (`lab/holdout_prompts.txt`) |
 |---|---|---|
@@ -16,9 +21,9 @@ Review doc covering all experiments discussed for **`TML-d24-varloop-research` (
 
 ## 2. Experiment Matrix
 
-### Exp 0 — Baseline (`4L+ws5p+loopcd:0.25+dspark`, stock `varloop-mtp.safetensors`)
-* **Purpose:** Anchor `tok/step` (draft acceptance), `tok/s` (when GPU is idle), and baseline outputs on the 6 Holdout tasks.
-* **Parity Sub-Check (`Exp 0b` — PASSED):** Compared Metal `harvest-dspark --dump-draft --dspark-bf16` against PyTorch `dspark_model.py` on `rig` (62 anchors × K=4). Caught and fixed `vocab_size_unpadded = 200058` vs padded `201024`:
+### Exp 0b — Metal ↔ PyTorch DSpark Parity Check (`PASSED`)
+* Compared Metal `harvest-dspark --dump-draft --dspark-bf16` against PyTorch `dspark_model.py` on `rig` (62 anchors × K=4).
+* **Real bug caught before training:** `output.weight` is padded to `201,024` rows, while `inkling2_loop.vocab_size_unpadded = 200,058`. Slicing `lm_head[:200058]` fixed all 4 steps to BF16/Q8_32 noise floor:
   * Step 0: **100.00%** top-1 agree (`MAE = 0.0384`)
   * Step 1: **98.39%** (`MAE = 0.0403`)
   * Step 2: **95.16%** (`MAE = 0.0432`)
@@ -26,66 +31,64 @@ Review doc covering all experiments discussed for **`TML-d24-varloop-research` (
 
 ---
 
-### Exp 1 — Lossless DSpark Fine-Tuning on `rig` (`POC COMPLETE — PASS`)
-* **Hypothesis:** Stock `varloop-mtp.safetensors` was trained on `3L` taps/outputs. Fine-tuning it on `rig` (`2,714 pred/s`, `4.30 GiB` VRAM, gaming watchdog active) against real **`4L+ws5p+loopcd:0.25`** taps + top-64 post-softcap logits raises `tok/step` acceptance on both familiar domains and held-out tasks.
-* **Risk:** **Zero accuracy risk** — DSpark verification is 100% lossless (`--check` verified bit-identical tokens on all 6/6 holdout prompts).
-* **POC Results (trained on ONLY 6 prompts / `2,280` anchors, `~14s` on RTX 4080, `--lr 2e-5`):**
+### Exp 1 — Lossless DSpark Fine-Tuning on `rig` (`STRONGEST BET — 6-PROMPT POC PASSED`)
+* **Hypothesis:** `varloop-mtp.safetensors` is under-calibrated for the exact runtime policy (`4L+ws5p+loopcd:0.25`, whether due to tap depth, `ws5p` pruning, or `LoopCD`). Retraining on `rig` (`2,714 pred/s`, `4.30 GiB` VRAM, gaming watchdog active) against real policy taps + top-64 post-softcap logits raises `tok/step` acceptance with **zero accuracy risk** (100% lossless verification).
+* **6-Prompt POC Results (`2,280` train anchors, `~14 s` on RTX 4080, `--lr 2e-5`):**
   * **Unseen 6-Holdout Val Loss (`1,140` anchors):** `2.0456` (stock) → **`1.7343`** (ep 1, promoted, **`-15.2%`**); ep 3 `greedy_exp_acc` rose `2.200 → 2.226` (`step0: 77.72% → 79.04%`).
   * **Live Lossless Mac Holdout (`2,304` tokens, `4L+ws5p+loopcd:0.25+dspark`, `spec_k=4`, `temp=0`):**
     * Stock `varloop-mtp.safetensors`: **`818` steps** (`2.817 tok/step`)
-    * POC Tuned `varloop-mtp-poc.safetensors` (ep 1): **`812` steps** (**`2.837 tok/step`**, `-6` steps, won 4/6 unseen prompts; unseen Rust `SwaRing` improved **`119 → 115` steps, `3.23 → 3.34 tok/step`, `+3.4%`**!).
-    * All 6/6 prompts passed `--check`: `same 384 tokens`, identical drafter context hashes.
-  * **Download back from `rig`:** `606 MB` in **`5 s` (`107.2 MB/s`)**.
-* **Takeaway:** End-to-end Mac→`rig`→Mac pipeline works cleanly and already drops unseen val KL `-15.2%` from just **6 prompts** (memorized train to `3.97/4.0` by ep 3). Scaling to **50–200 real repo + coding + math prompts** is the clear next win.
-* **Combines with:** Everything (`B=1`, `span 5L`, `ride-along`).
+    * POC Tuned `varloop-mtp-poc.safetensors` (ep 1): **`812` steps** (**`2.837 tok/step`**, `-6` steps, won 4/6 unseen prompts; unseen Rust `SwaRing` `119 → 115` steps, `+3.4%`).
+    * Lossless `--check`: **6/6 exact `384` tokens**, identical drafter context hashes.
+    * Download back from `rig`: `606 MB` in `5 s` (`107.2 MB/s`).
+* **Next step for a real win:** 6 prompts (`2,280` anchors) only proves the pipeline and non-regression on holdout (train memorized to `3.97/4.0` by ep 3). The real run must harvest **broad replay (50–200+ diverse coding, math, prose, and repo prompts)** and verify interleaved `A/B/A/B` `tok/s` + held-out acceptance.
 
 ---
 
-### Exp 2 — Span-Level `4L → 5L` Escalation on Sustained L17 Uncertainty (`READY / QUEUED`)
-* **Hypothesis:** Uniform `5L` declines (`7/10 → 6/10` in `ep_118`) due to over-iterating easy tokens, while selective `4L→5L` jumped `6/10 → 9/10` (`ep_124`). Escalating **per span** via `set_loops(5)` ([src/api.rs](file:///Users/tima/erisinky-wt/exp-lab/src/api.rs#L981)) stays compatible with DSpark batch verify.
-* **Metric:** Holdout accuracy + `tok/step` + wall-clock vs plain `4L`.
-* **Combines with Exp 1:** Include `5L` span shards in DSpark training so `5L` spans don't suffer acceptance drops.
+### Exp 2 — Span-Level `4L → 5L` Escalation (`READY — MUTUALLY EXCLUSIVE WITH RIDE-ALONG`)
+* **Hypothesis:** Escalating whole spans to `5L` on sustained L17 uncertainty via `set_loops(5)` ([src/api.rs](file:///Users/tima/erisinky-wt/exp-lab/src/api.rs#L981)) stays compatible with DSpark batch verify (unlike per-token `emargin`, which was a dead end in the old harness).
+* **Compatibility constraint:** `step_ride` refuses `+l17_ctrl` ("changes main's depth inside the call") and requires all riders to match Main's depth with fixed `spec_k` (not `AdaptiveK`). **Policy choice:** either **park/cut ride-along riders at span boundaries** when Main enters a `5L` span, or treat Exp 2 and Exp 3 as mutually exclusive modes.
+* **Eval requirement:** Needs **≥ 20 problems × 2 seeds** (not the 6/6 POC set) to trust any accuracy delta.
 
 ---
 
-### Exp 3 — Multi-Stream Ride-Along (`step_ride` / `bench-ride`) + Tuned DSpark (`READY`)
-* **Hypothesis:** Better DSpark acceptance from Exp 1 means fewer verify steps for Main, making ride-along riders (`Sheriff`, `Council`, `Archivist`) cheaper and increasing aggregate throughput.
-* **Metric:** Main `tok/step` & `ms/step` vs solo, plus aggregate `tok/s` (`bench-ride --prompts lab/holdout_prompts.txt`).
+### Exp 3 — Multi-Stream Ride-Along (`step_ride` / `bench-ride`) (`MEASURED BASELINE EXISTS`)
+* **Constraints & trade-off (corrected):**
+  * Block limit: `K + 1 + riders <= 8` rows per verify block (so `K=3` allows at most `4` riders; `K=4` allows at most `3`).
+  * **Measured baseline:** Main runs at **`0.89–0.91×`** solo speed with 1 rider.
+  * **Direction of DSpark acceptance trade-off:** Each rider receives **1 token per Main verify step**. Higher DSpark acceptance (Exp 1) makes **Main finish in fewer steps (faster Main)**, which gives **riders fewer tokens per Main token (slower rider progress relative to Main)** — it is a trade-off between Main latency and rider throughput, not a win for both.
+  * Must run at fixed depth + fixed `spec_k` (no `+l17_ctrl` mid-step; park riders during any `5L` span).
 
 ---
 
-### Exp 4 — Pinned-8 Coding/Math Micro-Agent + Full-128 Main (`PLANNED`)
-* **Hypothesis:** Main keeps all **128 experts untouched** (zero lobotomy). Side micro-agents (`Sheriff`, `Council`, `Archivist`, `Triage`) are masked to only the **top-8 hottest coding/math experts** (`~2.0B` non-embd params, `2.82 GiB` Q8) + a small healed LoRA trained on `rig` via `KL(full_128 || pinned_8)`.
-  * **During Main ride-along:** Main's `T=5` verify already loads `~23` experts/layer, overlapping most of the top-8 coding experts → near-`0 MB` extra MoE reads for the micro-agent.
-  * **During standalone `B=4` micro-agent burst:** All 4 reviewers share the exact same 8 experts (`~280–335 t/s` aggregate, zero DSpark).
-  * **On `rig` (`16 GB` 4080):** `2.82 GiB` Q8 fits easily for both healing fine-tune and standalone serving (`~110–400 t/s`).
-* **First step (5-min diagnostic):** Log per-layer expert frequency histograms over the 6 Train + 6 Holdout shards to verify Top-8 / Top-16 routing mass before slicing.
+### Exp 4 — Pinned-8 Coding/Math Micro-Agent (`WEAKEST IDEA — GATED ON HISTOGRAM FIRST`)
+* **Hypothesis:** Restricting side agents to the top-8 most frequent coding/math experts per layer would give a `~2.0B` non-embd (`2.82 GiB` Q8) sub-model with high batch overlap *(unmeasured back-of-the-envelope projection: `~280–335 t/s` aggregate for standalone `B=4` on Mac, or `~110–400 t/s` standalone on `rig` 4080)*.
+* **Major blockers:**
+  1. Per-token routing means most tokens lose their best experts when restricted to 8 static experts.
+  2. Healing the 8 experts via LoRA hits the **exact same `encode_verify_layer` MoE LoRA blocker as Exp 5**.
+  3. The engine cannot mask routing per row in `step_ride` today.
+  4. Overlap between rider experts and Main's active experts is **unmeasured**.
+* **Go/No-Go Gate:** Run a cheap per-layer expert-frequency histogram first. **If the top 8 experts per layer do not carry most of the routing mass (and overlap strongly with Main), drop Exp 4.**
 
 ---
 
-### Exp 5 — Margin-Weighted Cross-Loop Self-Distillation (`4L`/`emargin:4:5 → 3L`) (`BLOCKED ON DENSE-VERIFY MOE LORA`)
-* **Hypothesis:** Distill `4L` (and `5L` rescues where `4L` margin `< 2.0` and `5L` margin increases) into a **final-pass-only** adapter so `3L` runs near `4L` quality at `+25%` speed while staying DSpark-aligned.
-* **Training hygiene:** Margin-gain token weights (`w_t = 0` on easy/5L-drift tokens, high on fork rescues) + pass-test trajectory filter + held-out gate (`pass@1` + continuous `AgenticBPB` on tool-call arguments) + untouched lockbox.
-* **Current blocker:** `encode_verify_layer` ([src/engine.rs](file:///Users/tima/erisinky-wt/exp-lab/src/engine.rs#L4880-L4926)) applies attention/linear LoRAs (`qkv`, `wo`) but **ignores MoE expert LoRAs** (`k_moe_u_gu_p`/`k_moe_u_dn_p`). Either test attention/controller-only LoRA first, or wire MoE LoRA into dense verify before running this experiment.
+### Exp 5 — Margin-Weighted Cross-Loop Self-Distillation (`4L → 3L`) (`BLOCKED`)
+* **Blocker:** `encode_verify_layer` ([src/engine.rs](file:///Users/tima/erisinky-wt/exp-lab/src/engine.rs#L4880-L4926)) applies attention/linear LoRAs (`qkv`, `wo`) but **ignores MoE expert LoRAs** (`k_moe_u_gu_p`/`k_moe_u_dn_p`), which matches `r3_s020` having `has_moe_lora = false`.
+* **Training hygiene if unblocked (or tested on attention/controller LoRA only):** Margin-gain token weights + passing-test trajectory filter + held-out promotion gate (`≥ 20` tasks × 2 seeds + continuous `AgenticBPB`) + untouched lockbox.
 
 ---
 
-### Exp 6 — Tiny `rig`-Trained Classifiers Exported to Mac ~2W ANE (`.mlpackage`) / Rust (`.bin`) (`PLANNED`)
-* **Candidates (train in seconds–2 min on `rig`, zero Mac GPU contention at runtime):**
-  1. **Span/turn depth router (`3L`/`4L`/`5L`)** from `blk.17` hidden state + margin window (`~1–5M` MLP → `.bin`).
-  2. **`.zrk` memory/repo file router** (`bge-small`/`ModernBERT`, `33–110M` → CoreML `.mlpackage` on ~2W ANE, `1–2 ms`/turn).
-  3. **Sheriff "smells funny" pre-filter** (diff + test output → `CLEAN` / `SUSPICIOUS` / `MISSING_TESTS`).
-  4. **Early spiral detector** on first 500–1,500 thinking tokens.
+### Exp 6 — Tiny `rig`-Trained Classifiers (`SCOPED DOWN`)
+* **Dropped as redundant:** A `blk.17` depth-routing MLP duplicates existing `varloop_think_effort_l17.f32`, and a 1–5M MLP runs in microseconds on CPU (CoreML/ANE adds a runtime dependency for zero gain).
+* **Genuinely new candidate worth keeping:** **Early reasoning-spiral detector** on the first 500–1,500 thinking tokens (plus optional text-based `.zrk` router / Sheriff diff pre-filter if needed later).
 
 ---
 
-## 3. Combination Stack (End State)
+## 3. Clean Combination Architecture (Respecting `step_ride` Constraints)
 
 ```text
-Turn 0 (Mac ~2W ANE, 1-2ms):     Exp 6 classifier picks .zrk mounts + initial loop budget
-Main Thread (Mac 48GB):          Full 128-expert 4L+ws5p+LoopCD + Exp 2 span-5L + Exp 1 tuned DSpark
-Ride-Along Riders (same pass):   Exp 3 step_ride + Exp 4 Pinned-8 healed Micro-Agents (Sheriff/Council)
-Continuous Background (rig 4080): Trains Exp 1 DSpark + Exp 4 Micro-Agent + Exp 6 Classifiers (gaming watchdog ON)
+Normal 4L Span:    Main (4L+ws5p+LoopCD + Exp 1 tuned DSpark, fixed K) + optional Exp 3 step_ride riders at 4L
+Hard 5L Span:      Park/pause riders at span boundary -> Main escalates to 5L (Exp 2) -> resume riders on return to 4L
+Background (rig):  Continuous Exp 1 DSpark fine-tuning on broad replay + repo traces (gaming watchdog ON)
 ```
 
 ---
@@ -97,10 +100,4 @@ Continuous Background (rig 4080): Trains Exp 1 DSpark + Exp 4 Micro-Agent + Exp 
 | **Exp 0 (Baseline)** | `4L+ws5p+loopcd:0.25+dspark` | `varloop-mtp.safetensors` | `2.0456` | `818` | `2.817` | exact baseline |
 | **Exp 1 (6-prompt POC)** | `4L+ws5p+loopcd:0.25+dspark` | `varloop-mtp-poc.safetensors` (ep 1) | **`1.7343`** (`-15.2%`) | **`812`** (`-6`) | **`2.837`** | **6/6 PASS (bit-exact)** |
 
-Per-prompt Holdout steps (`stock → tuned`):
-* `lcb_E1_3753` (Easy Code): `148 → 147` (`2.59 → 2.61`)
-* `lcb_M1_3779` (Med Code): `172 → 173` (`2.23 → 2.22`)
-* `m500_L3_3` (L3 Math): `135 → 132` (`2.84 → 2.91`)
-* `m500_L5_4` (L5 Math): `129 → 127` (`2.98 → 3.02`)
-* `dom_hold_rust_swaring` (Rust): `119 → 115` (`3.23 → 3.34`, **`+3.4%`**)
-* `dom_hold_systems_moe_btree` (Systems): `115 → 118` (`3.34 → 3.25`)
+*(Wall-clock `tok/s` omitted because the tuned run shared the Mac GPU; next real Exp 1 run on 50–200 broad replay prompts will use interleaved `A/B/A/B` arms on an idle GPU.)*
