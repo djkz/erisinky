@@ -1442,6 +1442,8 @@ impl Inkling {
             }
         }
         self.switch(main.0)?;
+        // The engine's features follow the depth (`apply_loops`): check them at main's.
+        self.apply_loops(self.cur.loops);
         if let Some(f) = self.eng.multi_verify_blocker() {
             self.switch(home)?;
             return Err(format!("step_ride: the multi-sequence verify does not run with {f} on"));
