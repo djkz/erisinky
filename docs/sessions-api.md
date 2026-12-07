@@ -13,10 +13,12 @@ every existing call acts on it. With one session the API behaves exactly as befo
   `f_rnn` row (4.5 KiB) is copied. Then the session's depth is set on the engine. Nothing is copied in proportion to
   the context.
 - `fork_session(from, ctx) -> SessionId` (branch `fork-session`): a new session made as `new_session(ctx)` makes one
-  (`ctx` at least `from`'s position), holding a copy of `from`'s state at its position. The GPU copies it with one
-  blit encoder; nothing goes through the host. `from` may be current or parked; the current session stays current, and
-  the two are independent from then on. What it copies is in the per-field table's last column. `fork_session_timed`
-  also returns `Forked` (position, bytes copied, allocation and copy ms).
+  (`ctx` at least `from`'s position), holding a copy of `from`'s state at its position. The GPU copies the buffers
+  (K/V, rings, conv state, tokens) with one blit encoder. The host copies the session state: history (4 B per token),
+  the SAM (a clone, which grows with the tokens), the `f_rnn` row, L17 state and counters. `from` may be current or
+  parked; the current session stays current, and the two are independent from then on. What it copies is in the
+  per-field table's last column. `fork_session_timed` also returns `Forked` (position, bytes copied, allocation, GPU
+  copy and host copy ms).
   - It refuses with the K/V disk tier on, with a query capture armed, for an unknown `from`, and for a `ctx` above the
     engine's or below `from`'s position.
   - Cost: full-attention K/V `[0, pos)` (about 48 KiB per position at 5 passes), plus a fixed part: the sliding-window
@@ -128,24 +130,31 @@ also the only ones that re-encode a step (a scale change).
 ### Branch `fork-session`: `fork_session`
 
 Without the GPU: the release build, its examples and `inkarus-engine-inkling` (a scratch copy pointed at this tree)
-compile with no warnings; clippy has no warning in the new code; the `api` unit tests pass. No kernel and no
+compile with no warnings; the `api` unit tests pass. Clippy on the lib stops at `approx_constant` errors in
+`kv_probe.rs` and `loopcd.rs` (untouched); with that lint allowed it has no warning in the new code. No kernel and no
 `generate` path changed: `new_session` now makes its sequence through the same helper as the fork (same calls).
 
-On the GPU (`S0` is `~/erisinky-wt/multi-policy`, at f4ec91a). `bench-fork` (main.rs) prints, per run:
-- `(f1) fork 0 -> 1 (0 current)` and `(f1) fork 0 -> 2 (0 parked)`: position, MiB copied, allocation and copy ms,
-  process footprint before and after;
-- `N1 on session 0 vs the reference's`, then per fork `X<i> vs X0` with the drafter context hashes against session 0's
-  right after the forks, then `X<i> vs no-fork reference` with verify steps against the reference's;
-- `(f2)`: A (the source) and B (the fork) after `step_many`, each against its own T=1 chain;
+On the GPU (`B` is this tree's `target/release/inkling`; `S0` is `~/erisinky-wt/multi-policy`, at f4ec91a).
+`bench-fork` prints, per run:
+- `(f1) fork 0 -> 1 (0 current)` and `(f1) fork 0 -> 2 (0 parked)`: position, MiB copied, allocation, GPU copy and
+  host copy ms, process footprint before and after;
+- `N1 on session 0 vs the reference's`, then per fork `X<i> vs X0` with the drafter context hashes and the dyn_think
+  state against session 0's right after the forks, then `X<i> vs no-fork reference` with verify steps and the
+  dyn_think state after N2 against the reference's;
+- `(f2)`: A (the source) and B (the fork, larger capacity) after `step_many`, each against its own T=1 chain, with the
+  chain's steered steps under think steering;
 - `fork at <p> tok`: the same cost line at 1K, 4K, 16K, 32K positions (those that fit `-c`).
 
 | Command | Expect |
 |---|---|
-| `bench-fork -m $M --dspark $D --spec-k 3 --prompts $P -c 34816` | (f1) every line `identical`, both drafter contexts `identical`, verify steps equal (no `DIFFER`): the fork copied the drafter rings, `f_rnn` and SAM, not only K/V; (f2) A and B `identical` to their T=1 chains; cost lines: copy ms grows with pos at about 48 KiB per position plus about 400 MiB fixed, footprint delta about the bytes copied (reserved, untouched K/V pages are not counted) |
-| same with `--policy 4L+ws5p+dspark+loopcd:0.25+dyn_think` | (f1) the same (the forks and the reference make the same `generate` calls, so dyn_think retunes at the same steps); (f2) identical to the T=1 chains |
-| `bench-fork -m $M --no-spec --prompts $P` | (f1) identical, `no drafter`, steps equal (plain decode); (f2) identical to the T=1 chains |
-| `check-spec -m $M --dspark $D` | bit-exact (no kernel or verify change) |
-| `api_ab` from `S0` twice, then from this tree; stdout, `(ms N)` stripped, diffed | the two base runs agree; this tree's run agrees with them |
+| `$B bench-fork -m $M --dspark $D --spec-k 3 --prompts $P -c 34816` | (f1) every line `identical`, drafter contexts and think states `identical`, verify steps equal (no `DIFFER`): the fork copied the drafter rings, `f_rnn` and SAM, not only K/V; (f2) A and B `identical` to their T=1 chains; cost lines: GPU copy grows with pos at about 48 KiB per position over about 400 MiB fixed, host copy grows with the tokens (SAM clone), footprint delta about the bytes copied (reserved, untouched K/V pages are not counted) |
+| `$B bench-fork -m $M --dspark $D --spec-k 3 --prompts $P -n 512 --policy 4L+ws5p+dspark+loopcd:0.25+dyn_think` | (f1) the same (the forks and the reference make the same `generate` calls, so dyn_think retunes at the same steps); (f2) identical to the T=1 chains. The dyn_think copy shows in the tokens only where `dyn_scale` is not 0 after N2 or the chains' steered steps are above 0; elsewhere only the think-state comparison checks it |
+| `$B bench-fork -m $M --no-spec --prompts $P` | (f1) identical, `no drafter`, steps equal (plain decode); (f2) identical to the T=1 chains |
+| `$B check-spec -m $M --dspark $D` | bit-exact (no kernel or verify change) |
+| `cargo run --release --example api_ab -- --model $M --dspark $D` in `S0` twice, then in this tree; stdout, `(ms N)` stripped, diffed | the two base runs agree; this tree's run agrees with them |
+
+No run exercises: the RNG copy (greedy only), the refusals, `synced` above the depth after an L17 drop, and a fork
+refusing its source's snapshots. They hold by reading.
 
 ## Inkarus side (design only)
 

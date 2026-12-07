@@ -2123,12 +2123,16 @@ fn bench_sessions(o: &Opts) {
 ///   forks, the drafter's context K/V hashes over the last positions of 1 and 2 must equal session 0's. Then each
 ///   generates N2 from where N1 stopped, in the order 0, 1, 2. The three must equal one another and the reference (a
 ///   fresh session: prompt, N1, N2 in the same calls, no fork), in tokens and verify steps (the steps see a wrong
-///   drafter context or SAM, which DSpark's lossless tokens do not).
-/// - (f2) A fresh session A: prompt, N1; fork A -> B; A is fed its continuation and user turn 1, B the same and user turn
-///   2; `step_many([A, B], N2)`. Each must equal its own T = 1 dense verify chain in a fresh session fed the same with no
-///   fork (bench-sessions (b)'s rule). A refusal (a policy the multi verify does not run) is printed and (f2) skipped.
-/// - Fork cost: position, bytes copied, buffer allocation and GPU copy (ms), the process footprint before and after;
-///   then forks at the end of 1K, 4K, 16K and 32K-token contexts (those that fit `--ctx`).
+///   drafter context or SAM, which DSpark's lossless tokens do not). The forks' dyn_think state right after the fork
+///   must equal session 0's, and each session's after N2 the reference's: the tokens see that state only once a think
+///   span is long enough to steer (`dyn_scale` not 0).
+/// - (f2) A fresh session A (session 0's part, fresh so that its reference is exact): prompt, N1; fork A -> B with a
+///   larger capacity; A is fed its continuation and user turn 1, B the same and user turn 2; `step_many([A, B], N2)`.
+///   Each must equal its own T = 1 dense verify chain in a fresh session fed the same with no fork (bench-sessions (b)'s
+///   rule); with think steering, the chain's steered steps are counted. A refusal (a policy the multi verify does not
+///   run) is printed and (f2) skipped.
+/// - Fork cost: position, bytes copied, buffer allocation, GPU copy and host copy (ms), the process footprint before
+///   and after; then forks at the end of 1K, 4K, 16K and 32K-token contexts (those that fit `--ctx`).
 fn bench_fork(o: &Opts) {
     use inkling::api::{Forked, GenOut, Inkling, LoadCfg, Sampling, SessionId};
     const N1: usize = 64;
@@ -2172,8 +2176,8 @@ fn bench_fork(o: &Opts) {
         ri.ri_phys_footprint as f64 / 1048576.0
     };
     let fork_line = |f: &Forked, f0: f64, f1: f64| {
-        format!("pos {}, {:.1} MiB copied, alloc {:.2} ms + copy {:.2} ms, footprint {f0:.0} -> {f1:.0} MiB ({:+.0})",
-                f.pos, f.bytes as f64 / 1048576.0, f.alloc_ms, f.copy_ms, f1 - f0)
+        format!("pos {}, {:.1} MiB copied, alloc {:.2} ms + GPU copy {:.2} ms + host {:.2} ms, footprint {f0:.0} -> {f1:.0} MiB ({:+.0})",
+                f.pos, f.bytes as f64 / 1048576.0, f.alloc_ms, f.copy_ms, f.host_ms, f1 - f0)
     };
     // Where a session continues after a GenOut: (anchor, whether it was emitted already).
     let cont = |g: &GenOut| -> (u32, bool) {
@@ -2198,10 +2202,17 @@ fn bench_fork(o: &Opts) {
     };
     let main_id = ink.current();
 
+    // Where the current session's dyn_think stands: it steers only after enough think tokens (`dyn_scale` not 0).
+    let think_line = |ink: &Inkling| {
+        let t = ink.l17_state();
+        format!("in_think {} dyn_think_seen {} dyn_scale {}", t.in_think, t.dyn_think_seen, t.dyn_scale)
+    };
+
     // (f1) The reference: N1 then N2, no fork.
     let r = fresh(&mut ink);
     let r1 = start(&mut ink);
     let (r2, r2_steps) = more(&mut ink, cont(&r1), n2);
+    let r2_think = think_line(&ink);
     ink.switch(main_id).unwrap();
     ink.drop_session(r).unwrap();
 
@@ -2216,12 +2227,24 @@ fn bench_fork(o: &Opts) {
     println!("  (f1) fork 0 -> {} (0 parked):  {}", id2.0, fork_line(&fk2, f_mid, f_after));
     let ids = [main_id, id1, id2];
     let pos = ink.fed();
-    let hashes: Vec<Vec<u64>> = ids.iter().map(|&id| { ink.switch(id).unwrap(); ink.dspark_ctx_hashes(pos.saturating_sub(256)..pos) }).collect();
+    // The dyn_think part of the L17 state (the tokens see it only once a think span is long enough to steer).
+    let think = |ink: &Inkling| {
+        let t = ink.l17_state();
+        (t.in_think, t.dyn_think_seen, t.dyn_ring_pos, t.dyn_ring, t.dyn_scale.to_bits(), t.stay_toks, t.n_drops)
+    };
+    let mut hashes = Vec::new();
+    let mut thinks = Vec::new();
+    for &id in &ids {
+        ink.switch(id).unwrap();
+        hashes.push(ink.dspark_ctx_hashes(pos.saturating_sub(256)..pos));
+        thinks.push(think(&ink));
+    }
     let mut xs = Vec::new();
     for &id in &ids {
         ink.switch(id).unwrap();
         assert_eq!(ink.fed(), pos, "a fork starts at its source's position");
-        xs.push(more(&mut ink, cont(&g1), n2));
+        let x = more(&mut ink, cont(&g1), n2);
+        xs.push((x.0, x.1, think_line(&ink)));
     }
     ink.switch(main_id).unwrap();
     println!("    N1 on session 0 vs the reference's: {} | at pos {pos}", first_div(&g1.toks, &r1.toks));
@@ -2229,11 +2252,12 @@ fn bench_fork(o: &Opts) {
         let hs = if hashes[0].is_empty() { "no drafter".to_string() }
                  else if hashes[i] == hashes[0] { format!("drafter context identical ({} positions)", hashes[0].len()) }
                  else { "drafter context DIFFERS".to_string() };
-        println!("    session {}: X{} vs X0 {} | {hs}", id.0, id.0, first_div(&xs[i].0, &xs[0].0));
+        let ts = if thinks[i] == thinks[0] { "think state identical" } else { "think state DIFFERS" };
+        println!("    session {}: X{} vs X0 {} | {hs} | {ts}", id.0, id.0, first_div(&xs[i].0, &xs[0].0));
     }
     for (i, &id) in ids.iter().enumerate() {
-        println!("    X{} vs no-fork reference: {} | verify steps {} vs {r2_steps}{}", id.0, first_div(&xs[i].0, &r2), xs[i].1,
-                 if xs[i].1 == r2_steps { "" } else { " DIFFER" });
+        println!("    X{} vs no-fork reference: {} | verify steps {} vs {r2_steps}{} | after: {}{}", id.0, first_div(&xs[i].0, &r2), xs[i].1,
+                 if xs[i].1 == r2_steps { "" } else { " DIFFER" }, xs[i].2, if xs[i].2 == r2_think { "" } else { " DIFFERS from the reference's" });
     }
     ink.drop_session(id1).unwrap();
     ink.drop_session(id2).unwrap();
@@ -2242,11 +2266,16 @@ fn bench_fork(o: &Opts) {
     let ts_cfg = ink.eng.think_steer_cfg.get();
     let steer = dspark::think_steer_on(&ts_cfg);
     // The T=1 dense verify chain on the current session from `a`: `n` tokens counting `a`, steered as `generate` steers.
-    let t1_chain = |ink: &mut Inkling, a: u32, n: usize| -> Vec<u32> {
-        let (mut toks, mut cur, mut pos) = (vec![a], a, ink.fed());
+    // Also returns how many of its steps were steered.
+    let t1_chain = |ink: &mut Inkling, a: u32, n: usize| -> (Vec<u32>, usize) {
+        let (mut toks, mut cur, mut pos, mut steered) = (vec![a], a, ink.fed(), 0usize);
         let mut dt = dspark::DynThink::start(Some(ink.l17_state()), &ts_cfg, a);
         while toks.len() < n && cur != eos {
-            if steer { ink.eng.think_steer_scales.set([dt.steer(&ts_cfg, true); 8]); }
+            if steer {
+                let sc = dt.steer(&ts_cfg, true);
+                steered += (sc != 0.0) as usize;
+                ink.eng.think_steer_scales.set([sc; 8]);
+            }
             let (t64, _) = ink.eng.verify_tokens_dense(pos, &[cur], false);
             ink.eng.commit_verify_dense(pos, 1);
             cur = t64[0].ids[0];
@@ -2256,7 +2285,7 @@ fn bench_fork(o: &Opts) {
             pos += 1;
         }
         if steer { ink.eng.think_steer_scales.set([0.0; 8]); }
-        toks
+        (toks, steered)
     };
     // What a session that ran `start` is fed: its emitted, unfed token (if any), then user turn `b`.
     let feed = |g: &GenOut, b: usize| -> Vec<u32> { g.pending.into_iter().chain(turns[b].iter().copied()).collect() };
@@ -2272,7 +2301,8 @@ fn bench_fork(o: &Opts) {
     }
     let a_id = fresh(&mut ink);
     let ga = start(&mut ink);
-    let b_id = ink.fork_session(a_id, role_ctx).expect("fork_session");
+    // B's capacity differs from A's, so its K/V rows land at other offsets.
+    let b_id = ink.fork_session(a_id, role_ctx + 1024).expect("fork_session");
     let mut jobs = Vec::new();
     for (b, &id) in [a_id, b_id].iter().enumerate() {
         ink.switch(id).unwrap();
@@ -2287,7 +2317,8 @@ fn bench_fork(o: &Opts) {
             println!("  (f2) step_many([A, B], {n2}) after fork A -> B, different user turns: {} tok in {:.0} ms",
                      res.iter().map(|g| g.toks.len()).sum::<usize>(), t.elapsed().as_secs_f64() * 1e3);
             for (b, g) in res.iter().enumerate() {
-                println!("    {} vs its T=1 chain alone: {}", ["A (source)", "B (fork)"][b], first_div(&g.toks, &refs[b]));
+                let st = if steer { format!(" | T=1 chain steered {} of {} steps", refs[b].1, refs[b].0.len() - 1) } else { String::new() };
+                println!("    {} vs its T=1 chain alone: {}{st}", ["A (source)", "B (fork)"][b], first_div(&g.toks, &refs[b].0));
             }
         }
     }

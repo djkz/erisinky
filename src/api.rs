@@ -469,6 +469,8 @@ pub struct Forked {
     pub alloc_ms: f64,
     /// Encoding, running and waiting for the copy.
     pub copy_ms: f64,
+    /// Copying the session state on the host: history and SAM (both grow with the tokens), L17 state, counters.
+    pub host_ms: f64,
 }
 
 /// Encode with `b` the copy of sequence `src`'s state at `pos` positions into `dst` (a `new_seq`, reserved for at
@@ -1036,8 +1038,8 @@ impl Inkling {
 
     /// A new session holding a copy of `from`'s state at its position: as `new_session(ctx)` makes one (`ctx` at least
     /// `from`'s position), then on the GPU its conv state, tokens, sliding-window rings, verify buffers, full-attention
-    /// K/V `[0, fed)` and, with DSpark, the drafter's context rings, plus `from`'s depth, synced passes, L17 / dyn_think
-    /// state, history, SAM, RNG and counters. Its snapshots are not copied: they stay `from`'s, and the new session
+    /// K/V `[0, fed)` and, with DSpark, the drafter's context rings; on the host the `f_rnn` row and `from`'s depth,
+    /// synced passes, L17 / dyn_think state, history, SAM, RNG and counters. Its snapshots are not copied: they stay `from`'s, and the new session
     /// starts with no splices. `from` may be current or parked; the current session stays current. The two are
     /// independent from here on.
     pub fn fork_session(&mut self, from: SessionId, ctx: usize) -> Result<SessionId, String> {
@@ -1086,6 +1088,7 @@ impl Inkling {
         cb.commit();
         cb.waitUntilCompleted();
         let copy_ms = t1.elapsed().as_secs_f64() * 1e3;
+        let t2 = Instant::now();
         let s = self.sess(from.0).expect("checked above");
         let id = self.parked.len();
         let sess = Sess {
@@ -1106,8 +1109,9 @@ impl Inkling {
             // a snapshot's `gen` indexes its own session's list, and no snapshot of this one exists yet
             splices: Vec::new(),
         };
+        let host_ms = t2.elapsed().as_secs_f64() * 1e3;
         self.parked.push(Some(Parked { sess, seq, ds }));
-        Ok((SessionId(id), Forked { pos, bytes, alloc_ms, copy_ms }))
+        Ok((SessionId(id), Forked { pos, bytes, alloc_ms, copy_ms, host_ms }))
     }
 
     /// A new engine sequence with its K/V reserved for `ctx` positions.
