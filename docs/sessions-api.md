@@ -1,0 +1,116 @@
+# Several live sessions on one engine (`inkling::api`)
+
+Branch `sessions`. One `Inkling` holds several conversations on one copy of the weights. One of them is current, and
+every existing call acts on it. With one session the API behaves exactly as before.
+
+## API
+
+- `new_session(ctx) -> SessionId`: a new, empty session with up to `ctx` positions, at most the engine's. It gets its
+  own `SeqState` (K/V reserved at `ctx` now, conv state, tokens, verify buffers) and, with DSpark, its own drafter
+  context (`DsSeq`: three context K/V rings, the `f_rnn` row, the ingest positions; about 142 MiB). It starts at the
+  policy's depth with seed 42.
+- `switch(id)`: trades `Inkling::cur` (the session state), `Engine::seq` and the drafter rings by pointer. DSpark's
+  `f_rnn` row (4.5 KiB) is copied. Then the session's depth is set on the engine. Nothing is copied in proportion to
+  the context.
+- `drop_session(id)`: refused for the current session. Ids are never reused.
+- `current()`, `sessions()`, `Snapshot::session()`.
+- `step_many(&[(SessionId, anchor)], max, sampling, on_token(SessionId, tok) -> bool)`.
+  - One job runs `generate` on that session: the single path, with DSpark when the policy has it.
+  - Two to eight jobs at the same depth decode one token per session per step through
+    `encode_verify_tokens_dense_multi`, without a drafter. Greedy keeps two steps in flight.
+  - A session stops at EOS, at `max`, or when `on_token` returns false.
+  - It returns one `GenOut` per job, with the same anchor, pending and next convention as `generate`. A session that
+    stopped while its next step was already on the GPU had its last token fed by that step: it reports
+    `pending: None, next: Some(_)`.
+  - It refuses (`Err`, never the engine's abort):
+    - while the engine runs a feature the multi verify does not (`Engine::multi_verify_blocker`, checked at the jobs'
+      depth): LoopCD, coda or dyn_think steering, an adapter (persona), an expert budget, sticky routing;
+    - sessions at different depths;
+    - more than 8 jobs;
+    - while a query capture is armed.
+- The anchor is passed in, as `generate` takes it. The API stores no tail, so the harness's `Tail` stays the only copy.
+
+## Per-field table (`Inkling` before -> now)
+
+| Field | Now | How |
+|---|---|---|
+| `eng.seq` (tokens, conv state, full and sliding-window K/V, verify buffers) | per session | swapped by pointer; parked ones get verify buffers in `step_many` (`ensure_verify_buf_of`) |
+| DSpark context rings, `f_rnn`, `ingested_pos`, `first_ingested_pos` | per session (`DsSeq`) | rings swapped by pointer, `f_rnn` copied |
+| `loops` | per session | `apply_loops` on switch |
+| `synced` | per session | |
+| `think` (L17 state, dyn_think ring, `in_think`, L17 counters) | per session | |
+| `hist` | per session | |
+| `sam`, `sam_upto`, `static_len` | per session | |
+| `rng` | per session | new sessions start at 42 |
+| `waves`, `hb_started`, `whiteboard_swaps`, `graceful_finishes` | per session | |
+| `splices` | per session | a snapshot's `gen` indexes its own session's list |
+| `ctx` (new) | per session | every context check reads it; session 0's is `eng.max_ctx`, as before |
+| snapshots / marks | tagged with their session | `restore`, `splice(base)` and `check_snapshot` refuse another session's |
+| weights, tokenizer, special ids | shared | |
+| policy (`use_dspark`, `base_lc`, `base_moe`, `base_loops`, `l17`) and `spec_k` | shared | engine flags follow the session's depth through `apply_loops` |
+| `zrk` paste cache | shared | content-addressed and position-free, so a block packed by one session pastes into another; its key has no adapter (see below) |
+| `seam_cap`, `splice_debug` | shared | settings |
+| `capture_tail` (engine `qcap`) | not per session | `switch` and `step_many` refuse while armed |
+| engine K/V disk tier | not per session | `new_session` and `switch` refuse while it is on |
+| engine persona hook (adapter) | engine-global | not swapped by the API; the harness swaps it (`set_adapter`) |
+| `think_steer_scales` | nothing to carry | `generate` sets them from `think` at its start and zeroes them at its end |
+| AdaptiveK, K0 tap ring, draft scratch | nothing to carry | local to one `generate` call |
+| DSpark shortlist | shared | the API never sets it |
+
+## Known limits
+
+- `step_many` tokens are not ingested into the drafter. A DSpark session's next `generate` drafts without context
+  until it has ingested its own tokens again. The output is the same, with fewer accepted drafts for about one
+  window. The fix is to capture taps in the multi verify and ingest per session (or use `BatchDSpark`).
+- Sampled `step_many` draws from each row's top 64, as the batched path does. `generate` draws from the full logits.
+- Without DSpark, `generate` runs the plain decode (`eng.step`). `step_many` runs the dense verify. check-spec counts
+  those as different kernels, so with no drafter the two may diverge late. With DSpark, both are the dense verify.
+
+## Inkarus side (design only)
+
+- **`Model` trait.** Add `new_session(ctx) -> Res<Sid>`, `switch(Sid)`, `drop_session(Sid)`, and
+  `generate_many(&[Sid], max, &Sampling, on_token(Sid, tok)) -> Res<Vec<Vec<u32>>>`. Every existing method stays and
+  acts on the current session. A model without sessions returns an error from `new_session`, so the kernel falls back
+  to asides.
+- **`InklingModel` (`crates/engine-inkling`).** What is per conversation there becomes one struct per session, traded
+  on switch like the engine's:
+  - `tail`: the per-session anchor that `generate_many` takes;
+  - `marks` (a mark records its session; the engine already refuses another's);
+  - `seed`, decode/prefill stats, `last_loop_toks`;
+  - the adapter in use (`adapter_id`).
+  - Shared: `adapters` (the pool), `banks`, `zrk_dir`, `tk`.
+- **Adapters.** `switch` must also move the session's hook into `eng.persona`. The pool already makes that a pointer
+  move.
+  - The multi verify refuses any persona, so sessions under an adapter decode alone, or the engine grows adapter
+    support in the multi verify: per row for different roles, or one hook for all rows, which needs a parity check.
+  - The paste cache key has no adapter id. Sessions under different adapters must not share `append_cached` blocks.
+    Either add the adapter id to the in-memory key (engine), or keep `append_cached` off in a session whose adapter
+    differs from the one the cache directory is named for.
+- **Policy.**
+  - The default `4L+ws5p+dspark+loopcd:0.25+dyn_think` cannot batch: `step_many` refuses LoopCD and dyn_think.
+  - Options: run batched roles under `4L+ws5p+dspark`, which costs an accuracy eval, or extend the multi verify.
+    `think_steer_scales` is already one scale per block row, so per-row dyn_think may be cheap; LoopCD needs an
+    amateur pass per row.
+  - L17 depth changes split a batch, because sessions must share a depth. Batched roles should run at a fixed depth,
+    or the scheduler should group by depth.
+- **Kernel (one core thread owns the model).** Roles become sessions, not asides. Today an aside marks main (about
+  257 MB), appends on top of main's context, generates and rewinds, so it sees the whole conversation. A session sees
+  only what was fed into it. Two ways to give a role its context:
+  1. The role keeps its own transcript: a role system prompt plus what the kernel forwards. `append_cached` pastes
+     blocks main already packed: the cache is shared and position-free.
+  2. A new engine primitive, `fork_session(from)`: a new session with the source's K/V `[0, pos)`, ring, conv state
+     and drafter context copied on the GPU (about 48 KiB per position; 1.5 GiB at 32K in milliseconds). That is an
+     aside's semantics without the rewind, with main free to go on. **Not built; the next engine step if roles need
+     main's context.**
+
+  A scheduler on the core thread, per tick:
+  - collect the sessions ready to decode (not waiting on a tool, not being fed);
+  - one ready session: `generate` on the single DSpark path, which is the fast path for B=1;
+  - two or more at one depth: `generate_many` in slices of 16-64 tokens, routing each token to its session's context
+    and plugins through `on_token`;
+  - appends, mounts and splices: run one session at a time between slices (`switch`, then feed).
+
+  The kernel then holds one `Context` and the tail and marks per session, instead of one conversation.
+- **Memory per session** (5-pass load): about 48 KiB per position of full-attention K/V, 240 MiB of sliding-window
+  rings, 142 MiB of DSpark context and 12 MiB of verify buffers. A 32K role is about 1.9 GiB; a 128K main is about
+  6.4 GiB.
