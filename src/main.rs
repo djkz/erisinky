@@ -2008,7 +2008,7 @@ fn bench_sessions(o: &Opts) {
     while st.iter().any(Option::is_some) {
         let live: Vec<usize> = (0..b_len).filter(|&b| st[b].is_some()).collect();
         let jobs: Vec<(SessionId, u32)> = live.iter().map(|&b| (sess[b].0, st[b].unwrap().0)).collect();
-        let res = ink.step_many(&jobs, MANY_CHUNK + 1, &s, &[]).expect("step_many");
+        let res = ink.step_many(&jobs, MANY_CHUNK + 1, &s, &mut |_, _| true).expect("step_many");
         calls += 1;
         alone_calls += (live.len() == 1) as usize;
         for (&b, g) in live.iter().zip(&res) {

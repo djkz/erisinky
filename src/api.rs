@@ -473,8 +473,8 @@ fn many_tail(toks: &[u32], fed: usize, p0: usize) -> (usize, Option<u32>) {
     (p0 + fed, (fed < toks.len()).then(|| toks[toks.len() - 1]))
 }
 
-/// `step_many`'s loop, as `dspark::generate_multiseq_plain` with a start, an anchor and a limit per sequence and stop
-/// tokens. Each step verifies every active sequence's anchor in one block and commits its row; greedy, it copies each
+/// `step_many`'s loop, as `dspark::generate_multiseq_plain` with a start, an anchor and a limit per sequence, and
+/// `keep(b, token)` deciding after each emitted token whether sequence `b` goes on. Each step verifies every active sequence's anchor in one block and commits its row; greedy, it copies each
 /// row's top token into the sequence's next position on the GPU, so two steps stay in flight; sampled, one step, and the
 /// CPU draws each token from its row's top 64 with the sequence's RNG. `starts[b]`: (first position, anchor, most
 /// tokens counting the anchor). Every cache must hold `p0 + max + 1` positions and have its verify buffers.
@@ -483,7 +483,7 @@ fn decode_many(
     seqs: &[&SeqState],
     starts: &[(usize, u32, usize)],
     s: &Sampling,
-    is_stop: &dyn Fn(u32) -> bool,
+    keep: &mut dyn FnMut(usize, u32) -> bool,
     rngs: &mut [u64],
 ) -> Vec<ManyOut> {
     let n = seqs.len();
@@ -496,7 +496,8 @@ fn decode_many(
     // per sequence: the next position to verify, and its tokens emitted or in flight (both advanced at encode time)
     let mut pos: Vec<usize> = starts.iter().map(|s| s.0).collect();
     let mut queued = vec![1usize; n];
-    let mut done: Vec<bool> = starts.iter().map(|&(_, a, m)| m <= 1 || is_stop(a)).collect();
+    // the anchor is emitted first, as `generate` emits it
+    let mut done: Vec<bool> = starts.iter().enumerate().map(|(b, &(_, a, m))| !keep(b, a) || m <= 1).collect();
     for (st, &(p0, a, _)) in seqs.iter().zip(starts) {
         st.set_tokens(p0, &[a]);
     }
@@ -548,7 +549,7 @@ fn decode_many(
                 o.next_token
             };
             out[b].toks.push(tok);
-            if is_stop(tok) || out[b].toks.len() >= starts[b].2 {
+            if !keep(b, tok) || out[b].toks.len() >= starts[b].2 {
                 done[b] = true;
             }
         }
@@ -992,8 +993,10 @@ impl Inkling {
     }
 
     /// Decode `jobs` together: each a session and its anchor, sitting unfed at that session's `fed()` as `generate`
-    /// takes it. Up to `max` tokens each (the anchor counted, as in `generate`); a session stops after `eos()` or a
-    /// token in `stop`. One `GenOut` per job, in order, with the whole call's `wall_ms`. The current session stays.
+    /// takes it. Up to `max` tokens each (the anchor counted, as in `generate`). `on_token` sees every emitted token
+    /// with its session (each session's in order, the anchor first, as `generate`'s); a session stops right after
+    /// `eos()` or a token `on_token` returns false for. One `GenOut` per job, in order, with the whole call's `wall_ms`.
+    /// The current session stays current.
     ///
     /// - One job: that session alone on the single path, `generate` (DSpark when the policy has it).
     /// - Several (at most 8, all at the same depth): one token per session per step through one multi-sequence dense
@@ -1002,8 +1005,8 @@ impl Inkling {
     ///   budget) or a query capture is armed.
     /// - Sampled (`temp > 0`), each token is drawn from its row's top 64 with the session's RNG, as the batched path
     ///   does, not from the full logits as `generate` does.
-    /// - A stop token seen while the session's next step was already on the GPU (greedy) was fed by that step: that
-    ///   `GenOut` has `pending: None` and the prediction after it in `next`, as `generate` reports a fed last token.
+    /// - A session that stops while its next step is already on the GPU (greedy) has its last token fed by that step:
+    ///   its `GenOut` has `pending: None` and the prediction after it in `next`, as `generate` reports a fed last token.
     /// - The drafter does not see these tokens: a DSpark session's next `generate` drafts without context until it has
     ///   ingested its own again (same output, fewer accepted drafts for about a window).
     pub fn step_many(
@@ -1011,11 +1014,10 @@ impl Inkling {
         jobs: &[(SessionId, u32)],
         max: usize,
         s: &Sampling,
-        stop: &[u32],
+        on_token: &mut dyn FnMut(SessionId, u32) -> bool,
     ) -> Result<Vec<GenOut>, String> {
         let home = self.current();
         let eos = self.eos();
-        let is_stop = |t: u32| t == eos || stop.contains(&t);
         if max == 0 {
             return Err("step_many: max 0".into());
         }
@@ -1023,7 +1025,7 @@ impl Inkling {
             [] => return Ok(Vec::new()),
             [(id, anchor)] => {
                 self.switch(*id)?;
-                let out = self.generate(*anchor, max, s, &mut |t| !is_stop(t));
+                let out = self.generate(*anchor, max, s, &mut |t| on_token(*id, t) && t != eos);
                 self.switch(home)?;
                 return out.map(|g| vec![g]);
             }
@@ -1068,7 +1070,7 @@ impl Inkling {
             for st in &seqs {
                 self.eng.ensure_verify_buf_of(st);
             }
-            decode_many(&self.eng, &seqs, &starts, s, &is_stop, &mut rngs)
+            decode_many(&self.eng, &seqs, &starts, s, &mut |b, t| on_token(jobs[b].0, t) && t != eos, &mut rngs)
         };
         let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
         let mut res = Vec::with_capacity(jobs.len());
