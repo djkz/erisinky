@@ -1367,8 +1367,10 @@ impl Inkling {
 
     /// Main decodes on its single DSpark path while `riders` ride along, one token each per main step: every verify
     /// block holds main's anchor and drafts and then one row per rider (`dspark::Ride`). `main` and each rider are
-    /// (session, anchor) as `step_many` takes them; a rider computes under its hook (or none), main under the engine's,
-    /// as `generate` does. Up to `max` tokens each, the anchor counted. Returns main's `GenOut`, then one per rider.
+    /// (session, anchor) as `step_many` takes them. Main runs the single path, under the engine's hook as `generate`
+    /// (and a one-job `step_many`) does; each rider under the hook passed with it, `None` meaning none, never the
+    /// engine's (as `step_many_with`). Up to `max` tokens each, the anchor counted. Returns main's `GenOut`, then one
+    /// per rider.
     ///
     /// - Main's tokens and steps are `generate`'s: its rows compute as its single verify, its drafter ingests its own
     ///   taps, its SAM observes its tokens. A rider's are its T = 1 verify chain's (as `step_many`'s), its dyn_think per
