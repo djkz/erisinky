@@ -4681,6 +4681,32 @@ fn generate_multiseq_plain(
 mod tests {
     use super::*;
 
+    /// dyn_think: a think marker restarts the ring; from 192 tokens the scale follows the low-margin share of the
+    /// last 64 (under 4%: contract, over 14%: extend, else none); an end marker leaves think; a stop steers nothing.
+    #[test]
+    fn dyn_think_scale_follows_the_ring() {
+        let cfg = crate::engine::ThinkSteerCfg { scale: 2.5, think_id: 7, end_msg_id: 8, text_id: 9, dyn_mode: true, extend_scale: -2.0 };
+        let mut dt = DynThink::start(Some(&L17CtrlState::default()), &cfg, 7);
+        assert!(dt.in_think && dt.steer(&cfg, true) == 0.0);
+        for i in 0..192 {
+            dt.observe(&cfg, true, 100, false);
+            dt.retune(&cfg);
+            assert_eq!(dt.steer(&cfg, true), if i < 191 { 0.0 } else { 2.5 }, "token {i}");
+        }
+        for _ in 0..9 {
+            dt.observe(&cfg, true, 100, true);
+            dt.retune(&cfg);
+        }
+        assert_eq!((dt.seen, dt.steer(&cfg, true), dt.steer(&cfg, false)), (201, -2.0, 0.0));
+        dt.observe(&cfg, true, 7, false);
+        assert_eq!((dt.seen, dt.ring_pos, dt.steer(&cfg, true)), (0, 0, 0.0));
+        dt.observe(&cfg, true, 8, false);
+        assert!(!dt.in_think);
+        let mut lst = L17CtrlState::default();
+        dt.store(&mut lst);
+        assert!(!lst.in_think && lst.dyn_think_seen == 0);
+    }
+
     /// A K row stored at position `p`, rotated on by `d`, equals the row stored at `p + d` (fp16 rounding aside).
     #[test]
     fn ds_rope_shift_matches_rotation_at_new_position() {

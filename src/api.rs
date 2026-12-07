@@ -10,7 +10,7 @@
 //! `on_token` and returns the token it stopped on as `pending` (emitted, not yet fed), exactly like `SpecStats`.
 
 pub use crate::bank::{BankKeys, BlockRef, PAGE as BANK_PAGE};
-use crate::dspark::{self, DSpark, DsSeq, L17CtrlCfg, L17CtrlState, L17Event};
+use crate::dspark::{self, DSpark, DsSeq, DynThink, L17CtrlCfg, L17CtrlState, L17Event};
 use crate::engine::{slot_of, Engine, SeqState, ThinkSteerCfg, VerifyMoeOpt, E, EXT, HD, LOOP_END, LOOP_START, NKV, N_PHYS};
 use crate::kv_share::{self, ZeroRopeKvCache};
 use crate::loopcd::LoopCdCfg;
@@ -474,10 +474,16 @@ fn many_tail(toks: &[u32], fed: usize, p0: usize) -> (usize, Option<u32>) {
 }
 
 /// `step_many`'s loop, as `dspark::generate_multiseq_plain` with a start, an anchor and a limit per sequence, and
-/// `keep(b, token)` deciding after each emitted token whether sequence `b` goes on. Each step verifies every active sequence's anchor in one block and commits its row; greedy, it copies each
-/// row's top token into the sequence's next position on the GPU, so two steps stay in flight; sampled, one step, and the
-/// CPU draws each token from its row's top 64 with the sequence's RNG. `starts[b]`: (first position, anchor, most
-/// tokens counting the anchor). Every cache must hold `p0 + max + 1` positions and have its verify buffers.
+/// `keep(b, token)` deciding after each emitted token whether sequence `b` goes on. Each step verifies every active
+/// sequence's anchor in one block and commits its row; greedy, it copies each row's top token into the sequence's next
+/// position on the GPU, so two steps stay in flight; sampled, one step, and the CPU draws each token from its row's top
+/// 64 with the sequence's RNG. `starts[b]`: (first position, anchor, most tokens counting the anchor). Every cache must
+/// hold `p0 + max + 1` positions and have its verify buffers.
+///
+/// `think` (steering on): sequence `b`'s rows take `think[b]`'s scale, and each emitted token updates `think[b]` as
+/// `generate_spec_dense_varloop` does (one token per step). A step's scales follow the step before, so one step is on
+/// the GPU at a time; the next is encoded meanwhile as if no sequence stops and no scale changes, and encoded again
+/// when one does.
 fn decode_many(
     eng: &Engine,
     seqs: &[&SeqState],
@@ -485,15 +491,18 @@ fn decode_many(
     s: &Sampling,
     keep: &mut dyn FnMut(usize, u32) -> bool,
     rngs: &mut [u64],
+    mut think: Option<(&ThinkSteerCfg, &mut [DynThink])>,
 ) -> Vec<ManyOut> {
     let n = seqs.len();
     assert!(n == starts.len() && n == rngs.len() && (1..=8).contains(&n), "decode_many: {n} sequences");
+    assert!(think.as_ref().is_none_or(|t| t.1.len() == n), "decode_many: a think state per sequence");
     let greedy = s.temp <= 0.0;
-    let depth = if greedy { 2 } else { 1 };
+    let steered = think.is_some();
+    let depth = if greedy && !steered { 2 } else { 1 };
     let softcap = eng.effective_decode_softcap();
     let no_draft = DraftProposal { tokens: Vec::new(), dists: None };
     let mut out: Vec<ManyOut> = starts.iter().map(|&(_, a, _)| ManyOut { toks: vec![a], fed: 0, steps: 0 }).collect();
-    // per sequence: the next position to verify, and its tokens emitted or in flight (both advanced at encode time)
+    // per sequence: the next position to verify, and its tokens emitted or in flight (both advanced at commit time)
     let mut pos: Vec<usize> = starts.iter().map(|s| s.0).collect();
     let mut queued = vec![1usize; n];
     // the anchor is emitted first, as `generate` emits it
@@ -501,25 +510,49 @@ fn decode_many(
     for (st, &(p0, a, _)) in seqs.iter().zip(starts) {
         st.set_tokens(p0, &[a]);
     }
+    let next_rows = |done: &[bool], queued: &[usize], pos: &[usize]| -> Vec<(usize, usize)> {
+        (0..n).filter(|&b| !done[b] && queued[b] < starts[b].2).map(|b| (b, pos[b])).collect()
+    };
+    let scales = |think: &Option<(&ThinkSteerCfg, &mut [DynThink])>, rows: &[(usize, usize)]| -> [u32; 8] {
+        let mut sc = [0u32; 8];
+        if let Some((cfg, dts)) = think {
+            for (a, &(b, _)) in rows.iter().enumerate() {
+                sc[a] = dts[b].steer(cfg, true).to_bits();
+            }
+        }
+        sc
+    };
+    let encode = |rows: &[(usize, usize)], sc: [u32; 8]| -> CmdBuf {
+        if steered {
+            eng.think_steer_scales.set(sc.map(f32::from_bits));
+        }
+        let jobs: Vec<(&SeqState, usize, usize)> = rows.iter().map(|&(b, p)| (seqs[b], p, 1)).collect();
+        let cb = eng.gpu.cmd();
+        let e = Enc::new(&cb);
+        eng.encode_verify_tokens_dense_multi(&e, &jobs, false);
+        for (a, &(b, p)) in rows.iter().enumerate() {
+            eng.encode_commit_verify_dense_seq(&e, seqs[b], p, 1);
+            if greedy {
+                eng.encode_verify_top1_to_seq(&e, a, seqs[b], p + 1);
+            }
+        }
+        e.end();
+        cb
+    };
     let mut inflight: VecDeque<(Vec<(usize, usize)>, CmdBuf)> = VecDeque::new();
+    // steered: the next step, encoded while one runs (its rows, its scales)
+    let mut ahead: Option<(Vec<(usize, usize)>, [u32; 8], CmdBuf)> = None;
     loop {
         while inflight.len() < depth {
-            let rows: Vec<(usize, usize)> =
-                (0..n).filter(|&b| !done[b] && queued[b] < starts[b].2).map(|b| (b, pos[b])).collect();
+            let rows = next_rows(&done, &queued, &pos);
             if rows.is_empty() {
                 break;
             }
-            let jobs: Vec<(&SeqState, usize, usize)> = rows.iter().map(|&(b, p)| (seqs[b], p, 1)).collect();
-            let cb = eng.gpu.cmd();
-            let e = Enc::new(&cb);
-            eng.encode_verify_tokens_dense_multi(&e, &jobs, false);
-            for (a, &(b, p)) in rows.iter().enumerate() {
-                eng.encode_commit_verify_dense_seq(&e, seqs[b], p, 1);
-                if greedy {
-                    eng.encode_verify_top1_to_seq(&e, a, seqs[b], p + 1);
-                }
-            }
-            e.end();
+            let sc = scales(&think, &rows);
+            let cb = match ahead.take() {
+                Some((r, asc, cb)) if r == rows && asc == sc => cb,
+                _ => encode(&rows, sc),
+            };
             cb.commit();
             for &(b, _) in &rows {
                 pos[b] += 1;
@@ -528,9 +561,17 @@ fn decode_many(
             inflight.push_back((rows, cb));
         }
         let Some((rows, cb)) = inflight.pop_front() else { break };
+        if steered {
+            let next = next_rows(&done, &queued, &pos);
+            if !next.is_empty() {
+                let sc = scales(&think, &next);
+                let cb = encode(&next, sc);
+                ahead = Some((next, sc, cb));
+            }
+        }
         cb.waitUntilCompleted();
-        // sampled: one step in flight, so the block's top-64 rows are still this step's
-        let top = if greedy { Vec::new() } else { eng.read_verify_topk(rows.len()) };
+        // one step in flight (sampled or steered), so the block's top-64 rows are still this step's
+        let top = if greedy && !steered { Vec::new() } else { eng.read_verify_topk(rows.len()) };
         for (a, &(b, p)) in rows.iter().enumerate() {
             out[b].fed += 1;
             out[b].steps += 1;
@@ -549,10 +590,19 @@ fn decode_many(
                 o.next_token
             };
             out[b].toks.push(tok);
+            if let Some((cfg, dts)) = think.as_mut() {
+                dts[b].observe(cfg, true, tok, dspark::low_margin(&top[a]));
+            }
             if !keep(b, tok) || out[b].toks.len() >= starts[b].2 {
                 done[b] = true;
             }
+            if let Some((cfg, dts)) = think.as_mut() {
+                dts[b].retune(cfg);
+            }
         }
+    }
+    if steered {
+        eng.think_steer_scales.set([0.0; 8]);
     }
     out
 }
@@ -1001,8 +1051,12 @@ impl Inkling {
     /// - One job: that session alone on the single path, `generate` (DSpark when the policy has it).
     /// - Several (at most 8, all at the same depth): one token per session per step through one multi-sequence dense
     ///   verify block, no drafter; greedy keeps two steps in flight. Refused while the engine runs a feature that
-    ///   verify does not (`Engine::multi_verify_blocker`: LoopCD, coda / dyn_think steering, an adapter, an expert
-    ///   budget) or a query capture is armed.
+    ///   verify does not (`Engine::multi_verify_blocker`: LoopCD-Logits, an adapter, an expert budget) or a query
+    ///   capture is armed.
+    /// - With think steering (coda, dyn_think), each session's rows take its own scale and every token updates its own
+    ///   `think` state as `generate` does, one token per step: the same tokens as that session's T = 1 verify chain
+    ///   with dyn_think. One step is on the GPU at a time (the next is encoded meanwhile), so a stop is never fed by a
+    ///   step in flight.
     /// - Sampled (`temp > 0`), each token is drawn from its row's top 64 with the session's RNG, as the batched path
     ///   does, not from the full logits as `generate` does.
     /// - A session that stops while its next step is already on the GPU (greedy) has its last token fed by that step:
@@ -1064,28 +1118,36 @@ impl Inkling {
             return Err(format!("step_many: the multi-sequence verify does not run with {f} on"));
         }
         self.eng.ensure_batch(64);
+        let ts_cfg = self.eng.think_steer_cfg.get();
+        let steered = dspark::think_steer_on(&ts_cfg);
+        let mut thinks: Vec<DynThink> = jobs
+            .iter()
+            .map(|&(id, anchor)| DynThink::start(self.sess(id.0).map(|ss| &ss.think), &ts_cfg, anchor))
+            .collect();
         let t0 = Instant::now();
         let outs = {
             let seqs: Vec<&SeqState> = jobs.iter().map(|j| self.seq_of(j.0 .0)).collect();
             for st in &seqs {
                 self.eng.ensure_verify_buf_of(st);
             }
-            decode_many(&self.eng, &seqs, &starts, s, &mut |b, t| on_token(jobs[b].0, t) && t != eos, &mut rngs)
+            let think = steered.then_some((&ts_cfg, &mut thinks[..]));
+            decode_many(&self.eng, &seqs, &starts, s, &mut |b, t| on_token(jobs[b].0, t) && t != eos, &mut rngs, think)
         };
         let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
         let mut res = Vec::with_capacity(jobs.len());
         for (b, (&(id, _), o)) in jobs.iter().zip(outs).enumerate() {
             self.switch(id)?;
             self.cur.rng = rngs[b];
-            res.push(self.commit_many(starts[b].0, o, wall_ms));
+            res.push(self.commit_many(starts[b].0, o, wall_ms, steered.then_some(&thinks[b])));
         }
         self.switch(home)?;
         Ok(res)
     }
 
     /// The bookkeeping of a `decode_many` run on the current session from `p0`, as `gen_once` keeps it: history,
-    /// synced passes, SAM (each token observed once), `in_think`.
-    fn commit_many(&mut self, p0: usize, o: ManyOut, wall_ms: f64) -> GenOut {
+    /// synced passes, SAM (each token observed once), `in_think`. `think`: the dyn_think state `decode_many` kept
+    /// (steering on), stored as `generate` stores its own; without it, `in_think` follows the fed tokens.
+    fn commit_many(&mut self, p0: usize, o: ManyOut, wall_ms: f64, think: Option<&DynThink>) -> GenOut {
         let (end_pos, pending) = many_tail(&o.toks, o.fed, p0);
         self.cur.hist.extend_from_slice(&o.toks[..o.fed]);
         for p in 0..self.cur.loops.min(6) {
@@ -1097,7 +1159,10 @@ impl Inkling {
             }
         }
         self.cur.sam_upto = self.cur.sam_upto.max(p0 + o.toks.len());
-        self.update_think(&o.toks[..o.fed]);
+        match think {
+            Some(dt) => dt.store(&mut self.cur.think),
+            None => self.update_think(&o.toks[..o.fed]),
+        }
         let next = if pending.is_none() { Some(self.eng.token_at(end_pos)) } else { None };
         let loop_toks = o.toks.len() * self.cur.loops;
         GenOut { toks: o.toks, end_pos, pending, next, steps: o.steps, wall_ms, prefill_ms: 0.0, loop_toks }
