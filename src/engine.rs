@@ -1398,6 +1398,14 @@ impl Engine {
         }
         let borrow = self.think_steer.borrow();
         let Some(ref dir_buf) = *borrow else { return; };
+        self.dispatch_think_steer(e, dir_buf, t, fout_f32_off, fout_h_off, tok_base, scales);
+        e.barrier();
+    }
+
+    /// One `k_steer_fout_masked` dispatch: `t` rows from `fout_off` (in place, or into the half copy at `fouth_off`
+    /// when not 0) take `scales[row] * dir`, masked by the tokens at `tok_base` in the buffer bound at 6. No barrier.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_think_steer(&self, e: &Enc, dir_buf: &Buf, t: usize, fout_off: u32, fouth_off: u32, tok_base: u32, scales: [f32; 8]) {
         let cfg = self.think_steer_cfg.get();
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -1413,7 +1421,7 @@ impl Engine {
             scales: [f32; 8],
         }
         let sa = SteerFoutArgs {
-            fout_off: fout_f32_off, fouth_off: fout_h_off, e: E as u32, t: t as u32,
+            fout_off, fouth_off, e: E as u32, t: t as u32,
             tok_base, end_msg_id: cfg.end_msg_id, text_id: cfg.text_id, pad0: 0, scales,
         };
         let n = (t * E) as u32;
@@ -1421,7 +1429,30 @@ impl Engine {
         e.buf(dir_buf, 0, 8);
         e.bytes(&sa, 5);
         e.dispatch(((n as usize).div_ceil(256), 1, 1), 256);
-        e.barrier();
+    }
+
+    /// Think steering on a verify block that is not the engine's own sequence alone: each sequence's rows take the
+    /// scales of their block rows and are masked by that sequence's own tokens, as its single verify would be. `dir`:
+    /// `think_steer` (the output; `fouth_off` its half copy) or `think_steer_l17` (a loop exit, in place: `fouth_off` 0).
+    fn encode_think_steer_rows(&self, e: &Enc, rows: &[VerRow], dir: &RefCell<Option<Buf>>, fout_off: u32, fouth_off: u32) {
+        let all = self.think_steer_scales.get();
+        let borrow = dir.borrow();
+        let Some(ref dir_buf) = *borrow else { return; };
+        let mut any = false;
+        for r in rows {
+            let mut scales = [0.0f32; 8];
+            scales[..r.t].copy_from_slice(&all[r.off..r.off + r.t]);
+            if !scales.iter().any(|&s| s.abs() > 1e-6) {
+                continue;
+            }
+            e.buf(&r.st.toks, 0, 6);
+            let h = if fouth_off == 0 { 0 } else { fouth_off + (r.off * E / 2) as u32 };
+            self.dispatch_think_steer(e, dir_buf, r.t, fout_off + (r.off * E) as u32, h, r.p0 as u32, scales);
+            any = true;
+        }
+        if any {
+            e.barrier();
+        }
     }
 
     /// Install or clear an opt-in Mid-Network `L17` (Loop Exit -> Coda Entry!) Effort/Density-Circuit residual steering vector (`len == E` F32).
@@ -1450,29 +1481,7 @@ impl Engine {
         }
         let borrow = self.think_steer_l17.borrow();
         let Some(ref dir_buf) = *borrow else { return; };
-        let cfg = self.think_steer_cfg.get();
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct SteerFoutArgs {
-            fout_off: u32,
-            fouth_off: u32,
-            e: u32,
-            t: u32,
-            tok_base: u32,
-            end_msg_id: u32,
-            text_id: u32,
-            pad0: u32,
-            scales: [f32; 8],
-        }
-        let sa = SteerFoutArgs {
-            fout_off: cur_off, fouth_off: 0, e: E as u32, t: t as u32,
-            tok_base, end_msg_id: cfg.end_msg_id, text_id: cfg.text_id, pad0: 0, scales,
-        };
-        let n = (t * E) as u32;
-        e.pso(&self.gpu.pso("k_steer_fout_masked"));
-        e.buf(dir_buf, 0, 8);
-        e.bytes(&sa, 5);
-        e.dispatch(((n as usize).div_ceil(256), 1, 1), 256);
+        self.dispatch_think_steer(e, dir_buf, t, cur_off, 0, tok_base, scales);
         e.barrier();
     }
 
@@ -4125,15 +4134,16 @@ impl Engine {
 
     /// The first single-sequence feature that is on and that `encode_verify_tokens_dense_multi` does not run, or `None`
     /// when it can run. MoE options act per token (top-k cap, mass threshold, renorm) except the block-shared expert
-    /// budget (and its root pin) and sticky routing, which couple a block's rows.
+    /// budget (and its root pin) and sticky routing, which couple a block's rows. LoopCD-Hidden acts per row (each
+    /// row's final loop output against its own reference pass); think steering (coda, dyn_think) takes each block row's
+    /// scale from `think_steer_scales` and masks it by that row's sequence.
     pub fn multi_verify_blocker(&self) -> Option<&'static str> {
         let per_token = |m: &VerifyMoeOpt| m.budget == 0;
         if self.persona.borrow().is_some() { Some("persona (adapter)") }
         else if self.ws_harvest.borrow().is_some() { Some("ws harvest") }
-        else if self.loopcd.get().is_enabled() { Some("LoopCD") }
+        else if self.loopcd.get().is_logits() { Some("LoopCD-Logits") }
         else if self.ws_bridge_active() || self.ws_p0_bridge_active() { Some("ws bridge") }
         else if self.skip_pass0.get() { Some("skip pass 0") }
-        else if self.think_steer_cfg.get().scale.abs() > 1e-6 || self.think_steer_scales.get().iter().any(|s| s.abs() > 1e-6) { Some("think steering (coda / dyn_think)") }
         else if self.moe_sticky_eps_u8.get() != 0 { Some("sticky routing") }
         else if !per_token(&self.verify_moe.get()) || !self.per_pass_moe.get().is_none_or(|a| a.iter().all(per_token))
                 || !self.per_stage_moe.get().is_none_or(|a| a.iter().all(per_token)) { Some("MoE expert budget") }
@@ -4145,7 +4155,8 @@ impl Engine {
     /// stages that read or write a sequence's own state once per sequence. The taps land in the first sequence's taps
     /// buffer (stride 8) and the top-64 rows in `read_verify_topk(rows)`, both in block-row order; commit each sequence with
     /// `encode_commit_verify_dense_seq`. Each cache must hold `p0 + t + 1` positions, and the single-sequence features
-    /// (persona, think-steer, LoopCD, bridges, harvest, MoE expert budget, sticky routing) must be off.
+    /// (persona, LoopCD-Logits, bridges, harvest, MoE expert budget, sticky routing) must be off. Think steering takes
+    /// each block row's scale from `think_steer_scales`.
     pub fn encode_verify_tokens_dense_multi(&self, e: &Enc, seqs: &[(&SeqState, usize, usize)], capture_taps: bool) {
         let rows_n: usize = seqs.iter().map(|s| s.2).sum();
         assert!(!seqs.is_empty() && seqs.iter().all(|s| s.2 >= 1) && rows_n <= 8, "multi-sequence dense verify takes 1..=8 rows, got {rows_n}");
@@ -4165,7 +4176,8 @@ impl Engine {
     fn encode_verify_rows(&self, e: &Enc, rows: &[VerRow], capture_taps: bool) {
         assert!(!self.kv8 && !self.tier_on() && self.hgemm, "encode_verify_tokens_dense requires FP16 in-memory hgemm engine");
         let t: usize = rows.iter().map(|r| r.t).sum();
-        // single-sequence features (think-steer) address the first sequence's positions; they are off with several
+        // think steering: the engine's own sequence alone as the single verify always did; any other block per sequence
+        let own = rows.len() == 1 && std::ptr::eq(rows[0].st, &self.seq);
         let p0 = rows[0].p0;
         let vb = &*rows[0].vb;
         let b = self.ba.get();
@@ -4262,10 +4274,14 @@ impl Engine {
                 let slot_pass = if n_pass == 2 && pass == 1 && self.use_pass2_slot_for_2p.get() { 2 } else { pass };
                 cur = self.layer_verify_dense(e, rows, slot_of(slot_pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
-            if self.think_steer_cfg.get().scale.abs() > 1e-6 {
-                e.buf(&self.toks, 0, 6);
+            if own {
+                if self.think_steer_cfg.get().scale.abs() > 1e-6 {
+                    e.buf(&self.toks, 0, 6);
+                }
+                self.encode_think_steer_l17(e, t, b.vec(cur), pass == n_pass - 1, p0 as u32);
+            } else if pass == n_pass - 1 || self.think_steer_l17_all_pass.get() {
+                self.encode_think_steer_rows(e, rows, &self.think_steer_l17, b.vec(cur), 0);
             }
-            self.encode_think_steer_l17(e, t, b.vec(cur), pass == n_pass - 1, p0 as u32);
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
             if let Some(ref h) = *self.ws_harvest.borrow() {
                 if pass < 3 {
@@ -4353,10 +4369,14 @@ impl Engine {
             self.go(e, C_OMIX, "k_buf_copy_f32", &bc, ((n_f32 as usize).div_ceil(256), 1, 1), 256);
         }
         cap_tap(e, b.ver_fout, 3); // visit 48 (final normalized output)
-        if self.think_steer_cfg.get().scale.abs() > 1e-6 {
-            e.buf(&self.toks, 0, 6);
+        if own {
+            if self.think_steer_cfg.get().scale.abs() > 1e-6 {
+                e.buf(&self.toks, 0, 6);
+            }
+            self.encode_think_steer_fout(e, t, b.ver_fout, b.ver_fout_h, p0 as u32);
+        } else {
+            self.encode_think_steer_rows(e, rows, &self.think_steer, b.ver_fout, b.ver_fout_h);
         }
-        self.encode_think_steer_fout(e, t, b.ver_fout, b.ver_fout_h, p0 as u32);
 
         // Fused persistent Q6_K/Q8_0 LM head + top-8/TG -> 1024-elem bitonic top-64 (zero ver_lm_slice DRAM round-trip!)
         if loopcd_logits_ready && (self.output.ty == T_Q6_K || self.output.ty == T_Q8_0) {
