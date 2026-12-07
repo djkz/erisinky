@@ -2284,7 +2284,7 @@ impl DynThink {
 
 /// Sessions riding along main's `generate_spec_dense_varloop` (`api::Inkling::step_ride`). Every verify block holds
 /// main's rows first (anchor and drafts, so its taps and top-64 rows sit where the single verify puts them), then one
-/// row per active rider: the rider's next token at its own position, under its own adapter hook or none (main's rows
+/// row per active rider (those under no hook first, then each hook's together): the rider's next token at its own position, under its own adapter hook or none (main's rows
 /// under none; the engine holds no hook). Each rider accepts its one token per step as `step_many` does (greedy its top id; sampled from its row's
 /// top 64 with its own RNG), with dyn_think per rider; its row is committed with main's next commit. A rider stops
 /// after `keep` returns false or at its `max` tokens (the anchor counted); from then on main's blocks go without it,
@@ -2355,7 +2355,18 @@ impl<'a> Ride<'a> {
     /// none, exactly main's single verify.
     fn encode_verify(&mut self, eng: &Engine, e: &Enc, p0: usize, t: usize) {
         assert!(self.rows.is_empty(), "ride: the last block's riders are committed before the next verify");
-        self.rows = (0..self.seqs.len()).filter(|&r| !self.done[r]).collect();
+        // riders under no hook first, in main's group (main runs under none), then each hook's riders together in the
+        // order the hooks first appear: one row group per hook, whose hook stages the multi verify runs once
+        let active: Vec<usize> = (0..self.seqs.len()).filter(|&r| !self.done[r]).collect();
+        let same = |q: usize, h: &crate::persona::PersonaHook| self.hooks[q].is_some_and(|g| std::ptr::eq(g, h));
+        let mut rows: Vec<usize> = active.iter().copied().filter(|&r| self.hooks[r].is_none()).collect();
+        for &r in &active {
+            let Some(h) = self.hooks[r] else { continue };
+            if !rows.iter().any(|&q| same(q, h)) {
+                rows.extend(active.iter().copied().filter(|&q| same(q, h)));
+            }
+        }
+        self.rows = rows;
         self.w = t;
         if self.rows.is_empty() {
             return eng.encode_verify_tokens_dense(e, p0, t, true);

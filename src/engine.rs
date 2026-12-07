@@ -3648,6 +3648,67 @@ impl Engine {
         self.go(e, C_CTRLN, "k_ctrl_apply_b", &a, (t, jobs.len(), 1), 256);
     }
 
+    /// `ctrl_b_rows` for every row group of a verify block under several adapter hooks, stage by stage: each stage
+    /// dispatches once per group (its rows, under its parameter buffer), so the groups of a stage run concurrently and
+    /// one barrier follows them (3 in all, not 3 per group). Per group the same dispatches as `ctrl_b_rows`'s fp16 path:
+    /// `k_mv_t_bf16` (down), `k_ctrl_gf_verify`, `k_ctrl_apply_b`. The base's buffer is bound after.
+    fn ctrl_b_groups(&self, e: &Enc, lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], groups: &[PGroup], hout: &[(u32, bool)]) {
+        assert!(self.hgemm && jobs.len() <= 4 && groups.iter().all(|g| g.2 <= 8), "ctrl_b_groups: fp16 verify block");
+        let b = self.ba.get();
+        let on = |cls: u32| self.skip.get() & (1 << cls) == 0;
+        // row shifts in f32 units, as in ctrl_b_rows
+        let sh = |r0: usize| ((r0 * E) as u32, (r0 * 32) as u32);
+        if on(C_CTRLD) {
+            for &(h, r0, n) in groups {
+                let (f, gh) = sh(r0);
+                let mut a = GemmHArgs { nseg: jobs.len() as u32, t: n as u32, ..Default::default() };
+                let mut tiles = 0u32;
+                for (i, &(c, _, _, _, _)) in jobs.iter().enumerate() {
+                    let mut s = Self::hseg_pb(lw.down[c], 64, (2 * E) as u32, b.cath[c] + f, b.gh[c] + gh);
+                    s.hout = 1;
+                    s.tile_start = tiles;
+                    tiles += s.nrows.div_ceil(4);
+                    a.seg[i] = s;
+                }
+                self.bind_pb(e, h);
+                e.pso(&self.gpu.pso(if n <= 4 { "k_mv_t_bf16_4" } else { "k_mv_t_bf16_8" }));
+                e.bytes(&a, 5);
+                e.dispatch((tiles as usize, 1, 1), 128);
+            }
+            e.barrier();
+        }
+        if on(C_CTRLA) {
+            e.pso(&self.gpu.pso("k_ctrl_gf_verify"));
+            for &(h, r0, n) in groups {
+                let (f, gh) = sh(r0);
+                let mut ga = CtrlGfArgs { t: n as u32, njobs: jobs.len() as u32, ..Default::default() };
+                for (i, &(c, u, m, _, _)) in jobs.iter().enumerate() {
+                    ga.job[i] = CtrlGfJob { gain_w: lw.gain[c], forget_w: lw.forget[c], gh_off: b.gh[c] + gh, u_off: u + f, m_off: m + f, raw_off: b.gain_o[c] + f, pad: [0; 2] };
+                }
+                self.bind_pb(e, h);
+                e.bytes(&ga, 5);
+                e.dispatch((E / 32, jobs.len(), 1), 256);
+            }
+            e.barrier();
+        }
+        if on(C_CTRLN) {
+            e.pso(&self.gpu.pso("k_ctrl_apply_b"));
+            for &(h, r0, n) in groups {
+                let (f, _) = sh(r0);
+                let mut a = CtrlBArgs { n: jobs.len() as u32, ..Default::default() };
+                for (i, &(c, _, _, out, nw)) in jobs.iter().enumerate() {
+                    let (ho, nof) = hout.get(i).map(|&(h, n)| ((h + f / 2) as i32, n as u32)).unwrap_or((-1, 0));
+                    a.job[i] = CtrlBJob { u_off: b.gain_o[c] + f, m_off: u32::MAX, g_off: 0, f_off: 0, out_off: out + f, norm_w: nw, h_off: ho, nof32: nof };
+                }
+                self.bind_pb(e, h);
+                e.bytes(&a, 5);
+                e.dispatch((n, jobs.len(), 1), 256);
+            }
+            e.barrier();
+        }
+        self.bind_pb(e, None);
+    }
+
     /// f32 [rows][k] (row stride src_stride, optional row gather) -> half [rows][dst_stride] at dst
     #[allow(clippy::too_many_arguments)]
     fn tohalf(&self, e: &Enc, cls: u32, src: u32, src_stride: usize, dst: u32, dst_stride: usize, k: usize, rows: usize, perm: Option<u32>) {
@@ -4677,23 +4738,34 @@ impl Engine {
         let mixed = groups.len() > 1;
         let ctrl = |lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], ho: &[(u32, bool)]| {
             if !mixed { return self.ctrl_b(e, lw, jobs, t, ho); }
-            for &(h, r0, n) in &groups {
-                self.bind_pb(e, h);
-                self.ctrl_b_rows(e, lw, jobs, r0, n, ho);
-            }
-            self.bind_pb(e, None);
+            self.ctrl_b_groups(e, lw, jobs, &groups, ho);
         };
-        let lora = |specs: &dyn Fn(&PersonaHook) -> Vec<crate::persona::LinSpec>| {
+        // a base GEMM (it ends in a barrier) and the LoRA deltas on its outputs. Under several hooks: each group's stage
+        // A beside the GEMM (it reads only the GEMM's input) in tmp rows of its own (8 segments of 32 per block row, from
+        // the group's first row; `plora_tmp` holds 256 per batch row), then every group's stage B, one barrier
+        let lora = |gemm: &dyn Fn(), specs: &dyn Fn(&PersonaHook) -> Vec<crate::persona::LinSpec>| {
             if !mixed {
+                gemm();
                 if let Some(p) = groups[0].0.filter(|p| p.has_attn_lora()) { p.encode_lin(self, e, t, b.plora_tmp, &specs(p)); }
                 return;
             }
-            for &(h, r0, n) in &groups {
-                let Some(p) = h.filter(|p| p.has_attn_lora()) else { continue };
+            let plans: Vec<(&PersonaHook, crate::persona::PLoraArgs)> = groups.iter().filter_map(|&(h, r0, n)| {
+                let p = h.filter(|p| p.has_attn_lora())?;
+                Some((p, p.lin_args(r0, n, b.plora_tmp + (r0 * 256) as u32, &specs(p))?))
+            }).collect();
+            for (p, a) in &plans {
                 self.bind_pb(e, Some(p));
-                p.encode_lin_at(self, e, r0, n, b.plora_tmp, &specs(p));
+                PersonaHook::encode_lin_a(self, e, a);
+            }
+            if !plans.is_empty() { self.bind_pb(e, None); }
+            gemm();
+            if plans.is_empty() { return; }
+            for (p, a) in &plans {
+                self.bind_pb(e, Some(p));
+                PersonaHook::encode_lin_b(self, e, a);
             }
             self.bind_pb(e, None);
+            e.barrier();
         };
 
         // 1. Attention input mix (+ optional loop controller)
@@ -4736,8 +4808,7 @@ impl Engine {
             hs.push(Self::hseg(kp, b.xh[xi[1]], b.kdyn));
             hs.push(Self::hseg(vp, b.xh[xi[2]], b.vdyn));
         }
-        self.gemm_h(e, C_QKV, &hs, t);
-        lora(&|p| {
+        lora(&|| self.gemm_h(e, C_QKV, &hs, t), &|p| {
             let (l0, l1) = (&p.ad0.layers[ip], &p.ad1.layers[ip]);
             use crate::persona::LinSpec;
             vec![
@@ -4811,8 +4882,7 @@ impl Engine {
 
         // 5. Output projection (Split-K=4) + fused post-conv & CS stash (1 dispatch, 1 barrier!)
         let wo_sk = 4u32;
-        self.gemm_h_sk(e, C_WO, &[Self::hseg(&l.wo, b.agh, b.wo_y)], t, wo_sk);
-        lora(&|p| {
+        lora(&|| self.gemm_h_sk(e, C_WO, &[Self::hseg(&l.wo, b.agh, b.wo_y)], t, wo_sk), &|p| {
             let (l0, l1) = (&p.ad0.layers[ip], &p.ad1.layers[ip]);
             vec![crate::persona::LinSpec { p0: l0.wo, p1: l1.wo, x_off: b.agh, y_off: b.wo_y, in_half: true, out_half: false }]
         });
