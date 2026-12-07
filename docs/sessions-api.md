@@ -79,10 +79,12 @@ On the GPU (`M`, `D`, `P` as in the multiseq runs; `A0` is `api_ab` built from d
 |---|---|
 | `check-spec -m $M --dspark $D` | bit-exact as before (engine and DSpark edits) |
 | `bench-multiseq -m $M --no-spec -b 1,2,3,4 -n 256 --prompts $P --check --n-pass 4 --ws5p` | every stream identical (the multi verify's precondition moved into `multi_verify_blocker`) |
-| `api_ab` from d66f3d4 and from this tree, `ms` fields stripped, diffed | no difference (single-session API unchanged, under the inkarus default policy) |
-| `bench-sessions -m $M --dspark $D --spec-k 3 -b 3 -n 256 --prompts $P` (and `-b 4`) | (a) and session 0 identical to their references; (b) identical to the T=1 chain; generate vs T=1 likely identical (both dense verify) |
-| `bench-sessions -m $M --no-spec -b 3 -n 256 --prompts $P` | (a) and (b) identical as above; generate (plain decode) vs T=1 chain may diverge |
+| `api_ab` from d66f3d4 twice, then from this tree; stdout, `(ms N)` stripped, diffed | the two base runs agree (else the A/B proves nothing); this tree's run agrees with them (single-session API unchanged, under the inkarus default policy) |
+| `bench-sessions -m $M --dspark $D --spec-k 3 -b 3 -n 256 --prompts $P` (and `-b 4`) | (a) and session 0 identical to their references; (b) identical to the T=1 chain, including the first call's stop (`B/B fed by the step in flight`) and the 32-token tail run alone on DSpark with a stale drafter; generate vs T=1 likely identical (both dense verify) |
+| `bench-sessions -m $M --no-spec -b 3 -n 256 --prompts $P` | (a) identical; (b) identical to the T=1 chain up to its last 32 tokens (the tail runs alone on the plain decode, which may diverge); generate (plain decode) vs T=1 chain may diverge |
 | `bench-sessions ... -b 2 -n 128 --policy 4L+ws5p+dspark+loopcd:0.25+dyn_think` | (b) refused (LoopCD); (a) identical to the same turns alone (per-session dyn_think state); generate vs in turns may diverge (dyn_think follows step boundaries) |
+
+These runs do not exercise sampled `step_many` or its refusal of sessions at different depths.
 
 ## Inkarus side (design only)
 
@@ -108,8 +110,11 @@ On the GPU (`M`, `D`, `P` as in the multiseq runs; `A0` is `api_ab` built from d
     support in the multi verify: per row for different roles, or one hook for all rows, which needs a parity check.
   - Paste cache: `set_kv_cache_dir` names the directory by model and the session's own adapter (`zrk_dir::cache_dir`)
     and replaces the engine's one cache. The in-memory key has no adapter id, and the cache is shared by every
-    session. Sessions under different adapters must not share `append_cached` blocks. Either add the adapter id to
-    the key (engine), or keep `append_cached` off in a session whose adapter differs from the directory's.
+    session. `append_cached` already falls back to a plain `append` while a role's adapter is in (`adapters.active()`).
+    With sessions, that test becomes "this session's adapter is not the directory's". The other way is an adapter id
+    in the key (engine).
+  - `splice` picks its base among all marks with `check_snapshot`, which now also rejects another session's marks. So
+    the shared mark map stays correct, but a per-session map is cheaper to search.
 - **Policy.**
   - The default `4L+ws5p+dspark+loopcd:0.25+dyn_think` cannot batch: `step_many` refuses LoopCD and dyn_think.
   - Options: run batched roles under `4L+ws5p+dspark`, which costs an accuracy eval, or extend the multi verify.

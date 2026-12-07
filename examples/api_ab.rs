@@ -72,7 +72,9 @@ fn main() {
     println!("cached again: pasted {} packed {} prefilled {} greedy {}", p.pasted, p.packed, p.prefilled, p.fed.greedy);
     let held = gen(&mut ink, "gen4", p.fed.greedy, n);
 
-    // Splice: drop 8 tokens of the prompt's user text, keep the rest's K/V moved.
+    // Splice: drop 8 tokens of the prompt's user text, recompute a 32-token seam, keep the rest's K/V moved (so the
+    // held token stays the anchor).
+    ink.set_splice_seam(32);
     let at = prompt.len() - 12;
     let sp = ink.splice(None, at, 8, &[]).expect("splice");
     println!("splice: moved {} inserted {} seam {} refed {}", sp.moved, sp.inserted, sp.seam, sp.refed);

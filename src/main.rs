@@ -1873,8 +1873,10 @@ fn bench_multiseq(o: &Opts) {
 /// - References, each prompt alone in a fresh session: `generate` uninterrupted, `generate` in the turns of (a), and the
 ///   T = 1 dense verify chain.
 /// - (a) round robin: `switch` + `generate` 16 tokens per turn; every switch timed.
-/// - (b) `step_many` over all sessions in calls of 64 tokens, one of them current (the last session left runs the single
-///   path). A refusal (a policy the multi verify does not run) is printed and the arm skipped.
+/// - (b) `step_many` over all sessions in calls of up to 64 tokens, one of them current. The first call stops every
+///   session at its 40th token with its next step in flight; the batched calls end 32 tokens short of `-n` and each
+///   session finishes alone (the single path, its drafter context stale). A refusal (a policy the multi verify does
+///   not run) is printed and the arm skipped.
 /// - Session 0 is prefilled first, stays parked through both arms, then generates: its state must have survived.
 ///
 /// Parity: (a) against the same turns alone (only the switches differ), session 0 against `generate` alone, (b) against
@@ -2017,39 +2019,60 @@ fn bench_sessions(o: &Opts) {
         println!("    session {b} vs the same turns alone: {} | vs generate alone: {}", first_div(&outs[b], &ref_rr[b]), first_div(&outs[b], &ref_gen[b]));
     }
 
-    // (b) step_many, with one of its sessions current (the engine's own sequence in the block, as main would be).
+    // (b) step_many, with one of its sessions current (the engine's own sequence in the block, as main would be). The
+    // first call stops every session at its STOP_AT-th token, while its next step is already on the GPU (that step feeds
+    // the token: `pending: None`, `next` set). The batched calls end TAIL tokens short and each session finishes alone
+    // (a one-job step_many: the single path, its drafter context stale). Only the batched calls are timed.
+    const STOP_AT: usize = 40;
+    const TAIL: usize = 32;
     let sess: Vec<(SessionId, u32)> = prompts.iter().map(|p| fresh(&mut ink, p)).collect();
     ink.switch(sess[0].0).unwrap();
     let mut st: Vec<Option<(u32, bool)>> = sess.iter().map(|&(_, a)| Some((a, false))).collect();
     let mut outs: Vec<Vec<u32>> = vec![Vec::new(); b_len];
-    let (mut calls, mut alone_calls, mut refused) = (0usize, 0usize, None);
-    let t0 = std::time::Instant::now();
-    while st.iter().any(Option::is_some) {
-        let live: Vec<usize> = (0..b_len).filter(|&b| st[b].is_some()).collect();
+    let target = n.saturating_sub(TAIL).max(STOP_AT + 1);
+    let (mut calls, mut fed_stops, mut refused, mut many_ms) = (0usize, 0usize, None, 0f64);
+    loop {
+        let live: Vec<usize> = (0..b_len).filter(|&b| st[b].is_some() && outs[b].len() < target).collect();
+        if live.is_empty() { break; }
+        let first = calls == 0;
+        let max = live.iter().map(|&b| (target - outs[b].len()).min(MANY_CHUNK) + st[b].unwrap().1 as usize).min().unwrap();
         let jobs: Vec<(SessionId, u32)> = live.iter().map(|&b| (sess[b].0, st[b].unwrap().0)).collect();
-        let res = match ink.step_many(&jobs, MANY_CHUNK + 1, &s, &mut |_, _| true) {
-            Ok(r) => r,
-            Err(e) => { refused = Some(e); break; }
-        };
+        let mut count = vec![0usize; b_len];
+        let t = std::time::Instant::now();
+        let r = ink.step_many(&jobs, max, &s, &mut |id, _| {
+            let b = sess.iter().position(|x| x.0 == id).unwrap();
+            count[b] += 1;
+            !(first && count[b] == STOP_AT)
+        });
+        many_ms += t.elapsed().as_secs_f64() * 1e3;
+        let res = match r { Ok(r) => r, Err(e) => { refused = Some(e); break; } };
         assert_eq!(ink.current(), sess[0].0, "step_many keeps the current session");
         calls += 1;
-        alone_calls += (live.len() == 1) as usize;
         for (&b, g) in live.iter().zip(&res) {
+            fed_stops += (first && g.pending.is_none()) as usize;
             let seen = st[b].unwrap().1 as usize;
             outs[b].extend_from_slice(&g.toks[seen..]);
-            outs[b].truncate(n);
-            st[b] = if outs[b].len() >= n || outs[b].contains(&eos) { None } else { cont(g) };
+            st[b] = if outs[b].len() >= n || outs[b].last() == Some(&eos) { None } else { cont(g) };
         }
     }
-    let many_ms = t0.elapsed().as_secs_f64() * 1e3;
     let many_toks: usize = outs.iter().map(Vec::len).sum();
+    let mut alone_toks = 0usize;
+    if refused.is_none() {
+        for b in 0..b_len {
+            let Some((a, seen)) = st[b] else { continue };
+            let m = n - outs[b].len() + seen as usize;
+            let g = ink.step_many(&[(sess[b].0, a)], m, &s, &mut |_, _| true).expect("step_many alone");
+            alone_toks += g[0].toks.len() - seen as usize;
+            outs[b].extend_from_slice(&g[0].toks[seen as usize..]);
+        }
+    }
     ink.switch(main_id).unwrap();
     for &(id, _) in &sess { ink.drop_session(id).unwrap(); }
     if let Some(e) = refused {
         println!("  (b) step_many refused: {e}");
     } else {
-        println!("  (b) step_many, {MANY_CHUNK} tok per call: {many_toks} tok in {many_ms:.0} ms -> {:.1} tok/s ({:.2}x round robin, {:.2}x alone) | {calls} calls, {alone_calls} on the single path",
-                 many_toks as f64 / (many_ms * 1e-3), rr_ms / many_ms * many_toks as f64 / rr_toks as f64,
+        println!("  (b) step_many, up to {MANY_CHUNK} tok per call: {many_toks} tok batched in {many_ms:.0} ms -> {:.1} tok/s ({:.2}x round robin, {:.2}x alone) | {calls} calls; first call stopped at token {STOP_AT}: {fed_stops}/{b_len} fed by the step in flight | then {alone_toks} tok alone on the single path",
+                 many_toks as f64 / (many_ms * 1e-3), (many_toks as f64 / many_ms) / (rr_toks as f64 / rr_ms),
                  (many_toks as f64 / many_ms) / (ref_toks as f64 / ref_ms));
         for b in 0..b_len {
             println!("    session {b} vs T=1 chain alone: {} | vs generate alone: {}", first_div(&outs[b], &ref_t1[b]), first_div(&outs[b], &ref_gen[b]));
