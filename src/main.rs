@@ -84,7 +84,7 @@ options:
   --interrupt-at T  tick to inject --interrupt (default 14)
   --peer-kv STR     auto-peer key=val list (e.g. 'code_18=831', multistream CLI)
   -p, --prompt TEXT prompt text (run/bench/batch/multistream)  -f FILE  read the prompt from a file
-  --prompts FILE    file with one prompt per line (batch / bench-batch independent mode)
+  --prompts FILE    file with one prompt per line (batch; bench-batch: stream i gets line i mod n)
   -b, --batch N     batch size or comma-separated sweep (e.g. -b 256 or -b 1,16,64,128,256)
   --shared          share prompt prefix KV cache across streams (batch/bench-batch/prof-batch)
   --independent     give each stream its own independent KV cache (bench-batch/prof-batch)
@@ -1637,23 +1637,43 @@ fn bench_batch(o: &Opts) {
     let sizes: Vec<usize> = o.batch.split(',').map(|s| s.trim().parse().expect("batch size")).collect();
     let sample = if o.temp <= 0.0 || !std::env::args().any(|a| a == "--temp") { None } else { Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, seed: o.seed }) };
     let need_slice = sample.is_some();
-    let shared_mode = !o.independent;
+    // --prompts FILE (one prompt per line, as `batch --prompts` reads it): stream i gets prompt i mod n, wrapped like -p.
+    let file_toks: Vec<Vec<u32>> = if o.prompts_file.is_empty() { Vec::new() } else {
+        std::fs::read_to_string(&o.prompts_file).expect("read prompts file")
+            .lines().map(|l| l.trim()).filter(|l| !l.is_empty())
+            .map(|p| tk.encode(&if o.raw { p.to_string() } else { first_turn(o, p) }, true)).collect()
+    };
+    if !o.prompts_file.is_empty() && file_toks.is_empty() { eprintln!("error: no prompts in {}", o.prompts_file); std::process::exit(1) }
+    let shared_mode = !o.independent && file_toks.is_empty();
+    let mode = if !file_toks.is_empty() { format!("prompts={}", o.prompts_file) }
+               else if shared_mode { "shared-prefix".into() } else { "independent".into() };
+    let prompt_desc = if file_toks.is_empty() { format!("{} tok", base_toks.len()) }
+                      else { format!("{:?} tok", file_toks.iter().map(|p| p.len()).collect::<Vec<_>>()) };
+    let p_max = file_toks.iter().map(|p| p.len()).max().unwrap_or(base_toks.len());
+    let stream_prompts = |b: usize| -> Vec<Vec<u32>> {
+        if !file_toks.is_empty() { return (0..b).map(|i| file_toks[i % file_toks.len()].clone()).collect(); }
+        // B slightly distinct prompts of the same length (one token changed)
+        (0..b).map(|i| {
+            let mut v = base_toks.clone();
+            let vl = v.len();
+            if vl > 8 { v[vl / 2] = 1000 + ((i * 7919) % 50000) as u32; }
+            v
+        }).collect()
+    };
 
     if o.dspark_on {
         let ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16)
             .unwrap_or_else(|e| { eprintln!("error loading DSpark: {e}"); std::process::exit(1) });
         let k_tag = if o.spec_k > 0 { format!("K={}", o.spec_k) } else { "K=auto".into() };
-        println!("bench-batch (DSpark {k_tag}): prompt {} tok, gen {} tok/stream, mode={}, kv={}, opt={}, sampling={}, mem_cap={:.2} GiB",
-                 base_toks.len(), n,
-                 if shared_mode { "shared-prefix" } else { "independent" },
+        println!("bench-batch (DSpark {k_tag}): prompt {prompt_desc}, gen {} tok/stream, mode={mode}, kv={}, opt={}, sampling={}, mem_cap={:.2} GiB",
+                 n,
                  if eng.kv8 { "kv8" } else { "fp16" },
                  turbo_tag,
                  if sample.is_some() { format!("temp={}", o.temp) } else { "greedy".into() },
                  max_mem as f64 / (1u64 << 30) as f64);
         for &b in &sizes {
             let spec_k = if o.spec_k > 0 { o.spec_k } else if b == 1 { 4 } else { 3 };
-            let p_len = base_toks.len();
-            let pf = (p_len + n + spec_k + 8).div_ceil(batch::KV_BLK);
+            let pf = (p_max + n + spec_k + 8).div_ceil(batch::KV_BLK);
             let init_swa = b * pf.min(batch::SWA_RING_BLKS);
             let init_full = b * pf;
             let mut be = match BatchEngine::try_new(&eng, b, o.ctx, init_swa, init_full, need_slice, max_mem) {
@@ -1663,13 +1683,7 @@ fn bench_batch(o: &Opts) {
             let (_, stats) = if shared_mode {
                 dspark::generate_batch_spec_shared(&mut be, &ds, &base_toks, b, n, spec_k, sample, tk.eos, false)
             } else {
-                let prompts: Vec<Vec<u32>> = (0..b).map(|i| {
-                    let mut v = base_toks.clone();
-                    let vl = v.len();
-                    if vl > 8 { v[vl / 2] = 1000 + ((i * 7919) % 50000) as u32; }
-                    v
-                }).collect();
-                dspark::generate_batch_spec_independent(&mut be, &ds, &prompts, n, spec_k, sample, tk.eos, false)
+                dspark::generate_batch_spec_independent(&mut be, &ds, &stream_prompts(b), n, spec_k, sample, tk.eos, false)
             };
             let step_ms = stats.gen_time_ms / stats.steps.max(1) as f64;
             println!(
@@ -1682,20 +1696,18 @@ fn bench_batch(o: &Opts) {
         }
         return;
     }
-    println!("bench-batch: prompt {} tok, gen {} tok/stream, mode={}, kv={}, opt={}, sampling={}, mem_cap={:.2} GiB",
-             base_toks.len(), n,
-             if shared_mode { "shared-prefix" } else { "independent" },
+    println!("bench-batch: prompt {prompt_desc}, gen {} tok/stream, mode={mode}, kv={}, opt={}, sampling={}, mem_cap={:.2} GiB",
+             n,
              if eng.kv8 { "kv8" } else { "fp16" },
              turbo_tag,
              if sample.is_some() { format!("temp={}", o.temp) } else { "greedy".into() },
              max_mem as f64 / (1u64 << 30) as f64);
     for &b in &sizes {
-        let p_len = base_toks.len();
         let (init_swa, init_full) = if shared_mode {
             let pf = n.div_ceil(batch::KV_BLK);
             (b * pf.min(batch::SWA_RING_BLKS), b * pf)
         } else {
-            let pf = (p_len + n).div_ceil(batch::KV_BLK);
+            let pf = (p_max + n).div_ceil(batch::KV_BLK);
             (b * pf.min(batch::SWA_RING_BLKS), b * pf)
         };
         let mut be = match BatchEngine::try_new(&eng, b, o.ctx, init_swa, init_full, need_slice, max_mem) {
@@ -1705,14 +1717,7 @@ fn bench_batch(o: &Opts) {
         let (_, stats) = if shared_mode {
             be.generate_shared(&base_toks, b, n, sample, tk.eos, false)
         } else {
-            // Create B slightly distinct prompts of the same length so routing diverges realistically
-            let prompts: Vec<Vec<u32>> = (0..b).map(|i| {
-                let mut v = base_toks.clone();
-                let vl = v.len();
-                if vl > 8 { v[vl / 2] = 1000 + ((i * 7919) % 50000) as u32; }
-                v
-            }).collect();
-            be.generate_independent(&prompts, n, sample, tk.eos, false)
+            be.generate_independent(&stream_prompts(b), n, sample, tk.eos, false)
         };
         let agg = stats.gen_tokens as f64 / stats.gen_time.as_secs_f64();
         let per = agg / b as f64;
