@@ -31,6 +31,7 @@ commands:
   bench-multiseq    sequences through one dense verify block (--prompts FILE: stream i gets line i; -b 1,2,3; --no-spec; --check; --n-pass N --ws5p)
   bench-sessions    sessions of inkling::api on one engine: round-robin switch+generate vs step_many, parity vs each alone (-b 3; --prompts FILE; --policy; --no-spec)
   bench-fork        fork_session of inkling::api: a fork and its source vs no fork, a fork batched with its source, fork cost (--prompts FILE; --policy; --no-spec; -n)
+  bench-persona     step_many_with: sessions under an .ilora persona or none in one verify block vs each one's T=1 chain, speed (--adapter PATH; --prompts FILE; --policy; --no-spec; -n)
   check-verify      verify Dense & Sparse small-T (T <= 8) speculative verification parity
   bench-verify      measure Dense & Sparse 128K verification cost curve across T = 1..8
   check-spec        verify 100% lossless bit-exact DSpark speculative decoding on Dense & Sparse
@@ -79,7 +80,8 @@ options:
   --loop-cd-alpha F LoopCD Adaptive Plausibility Constraint threshold alpha in [0,1) (default 0.0; 0.1 = APC)
   --loop-cd-pass N  LoopCD reference (weak) recurrent loop pass 0..N_PASS-2 (default 0 = Pass 1 of 3)
   --loop-cd-no-coda skip 6-layer coda readout for z_ref in logits/adaptive mode (faster direct-head contrast)
-  -a, --adapter PATH  .imsa Multi-Stream adapter file (multistream/serve)
+  -a, --adapter PATH  .imsa Multi-Stream adapter file (multistream/serve); .ilora persona (bench-persona)
+  --adapter-strength F  bench-persona: the persona's blend strength (default 1.0)
   --port N          HTTP port for WebUI (serve, default 8765)
   --ticks N         max ticks for multistream CLI (default 96)
   --max-kv N        max non-silent KV keys for multistream/serve (default 4096)
@@ -111,7 +113,7 @@ struct Opts {
     model: String, model_set: bool, prompt: String, n: usize, ctx: usize, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
     system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool,
     batch: String, prompts_file: String, shared: bool, independent: bool, max_mem: Option<f64>, check: bool,
-    adapter: String, adapter_set: bool, port: u16, ticks: usize, max_kv: usize, silence_penalty: f32,
+    adapter: String, adapter_set: bool, adapter_strength: f32, port: u16, ticks: usize, max_kv: usize, silence_penalty: f32,
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
@@ -132,7 +134,7 @@ fn parse() -> (String, Opts) {
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false,
                        batch: "64".into(), prompts_file: String::new(), shared: false, independent: false, max_mem: None, check: false,
-                       adapter: DEFAULT_ADAPTER.into(), adapter_set: false, port: 8765, ticks: 96, max_kv: 4096, silence_penalty: 0.0,
+                       adapter: DEFAULT_ADAPTER.into(), adapter_set: false, adapter_strength: 1.0, port: 8765, ticks: 96, max_kv: 4096, silence_penalty: 0.0,
                        interrupt: String::new(), interrupt_at: 14, peer_kv: String::new(), temp_set: false,
                        eris: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/eris/pass3_think/adapter_final.ilora".into(),
                        ziz: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/zizzyinky/run1/adapter_best.ilora".into(),
@@ -152,6 +154,7 @@ fn parse() -> (String, Opts) {
         match a.as_str() {
             "-m" | "--model" => { o.model = v(); o.model_set = true; }
             "-a" | "--adapter" => { o.adapter = v(); o.adapter_set = true; }
+            "--adapter-strength" => o.adapter_strength = v().parse().expect("adapter-strength"),
             "--eris" => o.eris = v(),
             "--ziz" => o.ziz = v(),
             "--webui" => o.webui = v(),
@@ -1328,6 +1331,11 @@ fn main() {
             ensure_dspark_if_enabled(&mut o);
             bench_fork(&o);
         }
+        "bench-persona" => {
+            o.dspark_on = !o.no_spec;
+            ensure_dspark_if_enabled(&mut o);
+            bench_persona(&o);
+        }
         "check-batch" => check_batch(&o),
         "prof-batch" => prof_batch(&o),
         "bench-offload" => {
@@ -2113,6 +2121,164 @@ fn bench_sessions(o: &Opts) {
     // Session 0, parked through all of it.
     let g = ink.generate(main_anchor, n, &s, &mut |t| t != eos).expect("generate");
     println!("  session 0 after both arms vs generate alone: {} ({} sessions live)", first_div(&g.toks, &ref_gen[0]), ink.sessions().len());
+}
+
+/// `bench-persona`: `Inkling::step_many_with`, sessions under the persona `--adapter PATH.ilora` (blended at
+/// `--adapter-strength`, default 1.0, as the harness blends a role adapter) or under none; greedy, `--policy` (default
+/// `4L+ws5p+dspark`, `4L+ws5p` without a drafter), spec K `--spec-k` (default 3), `-n` tokens (default 128). Row i takes
+/// prompt line i of `--prompts` (default `bench_prompts.txt`). Patterns (`A` the adapter, `-` none), B = 2 then 3: none,
+/// mixed (`A-`, `A-A`: one hook on two rows not next to each other), all (`AA`, `AAA`); then `AA` through `step_many`
+/// with the hook in the engine.
+/// - Each row's tokens against its prompt's T = 1 dense verify chain alone under the same persona (a fresh session
+///   prefilled under it, as the batched sessions are): must be identical. The chains with and without the adapter
+///   must differ (else the parity proves nothing about the adapter).
+/// - Speed: each pattern's tok/s (tokens after the anchors over the call's wall time), against the no-adapter pattern
+///   at the same B and against the same sessions served one after another alone on the single path (`generate`, with
+///   DSpark when the policy has it), each under its persona.
+/// - Refusals: one job with a hook; a hook held by the engine.
+fn bench_persona(o: &Opts) {
+    use inkling::api::{Inkling, LoadCfg, Sampling, SessionId};
+    use persona::{PersonaAdapter, PersonaHook, PersonaParts};
+    let spec = o.dspark_on;
+    let policy = if o.policy != "sweep" { o.policy.clone() } else if spec { "4L+ws5p+dspark".into() } else { "4L+ws5p".into() };
+    if !o.adapter_set { eprintln!("error: bench-persona needs --adapter PATH.ilora"); std::process::exit(2) }
+    let cfg = LoadCfg { model: o.model.clone(), dspark: spec.then(|| o.dspark.clone()), ctx: o.ctx, policy: policy.clone() };
+    let (mut ink, info) = Inkling::load(&cfg).unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
+    let k = if o.spec_k > 0 { o.spec_k } else { 3 };
+    ink.set_spec_k(k);
+    let n = if o.n_set { o.n } else { 128 };
+    let ad = PersonaAdapter::load(&ink.eng, &o.adapter).unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
+    let mut hook = PersonaHook::new(&ink.eng, ad, PersonaAdapter::empty(&ink.eng, "none"));
+    hook.set_blend(&ink.eng, 0.0, o.adapter_strength, PersonaParts::All);
+    let (lin, moe, router) = (hook.has_attn_lora(), hook.has_moe_lora(), hook.merges_router());
+    // the hook is outside the engine (`held`) or in its slot (`Engine::persona`)
+    let mut held = Some(hook);
+    let slot = |ink: &Inkling, held: &mut Option<PersonaHook>, on: bool| {
+        let mut sl = ink.eng.persona.borrow_mut();
+        if on && sl.is_none() { *sl = held.take(); }
+        if !on && sl.is_some() { *held = sl.take(); }
+    };
+    let path = if o.prompts_file.is_empty() { format!("{}/bench_prompts.txt", env!("CARGO_MANIFEST_DIR")) } else { o.prompts_file.clone() };
+    let lines: Vec<String> = std::fs::read_to_string(&path).unwrap_or_else(|e| { eprintln!("error: {path}: {e}"); std::process::exit(1) })
+        .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    assert!(!lines.is_empty(), "no prompts in {path}");
+    const ROWS: usize = 3;
+    let prompts: Vec<Vec<u32>> = (0..ROWS).map(|i| {
+        let p = &lines[i % lines.len()];
+        ink.encode(&if o.raw { p.clone() } else { first_turn(o, p) }, true)
+    }).collect();
+    let role_ctx = prompts.iter().map(Vec::len).max().unwrap() + n + 256;
+    let s = Sampling { temp: 0.0, top_p: o.top_p, top_k: o.top_k };
+    let eos = ink.eos();
+    println!("bench-persona: policy {policy} (loops {}, dspark {}, ignored {:?}), K={k}, adapter {} at strength {} (LoRA deltas {lin}, expert LoRA {moe} (the dense verify applies none), router LoRA {router}), prompts {:?} tok, {n} tok each, greedy",
+             info.loops, info.dspark, info.ignored, o.adapter, o.adapter_strength, prompts.iter().map(Vec::len).collect::<Vec<_>>());
+    let first_div = |got: &[u32], exp: &[u32]| -> String {
+        let m = got.len().min(exp.len());
+        match (0..m).find(|&i| got[i] != exp[i]) {
+            None if got.len() == exp.len() => format!("identical ({m} tok)"),
+            None => format!("identical over {m} tok (lengths {} vs {})", got.len(), exp.len()),
+            Some(i) => format!("FIRST DIVERGENCE at token {i} of {m}"),
+        }
+    };
+    let main_id = ink.current();
+    // A fresh session with `p` prefilled under the adapter or none: (id, greedy first token). Main stays current, the
+    // hook ends outside the engine.
+    let fresh = |ink: &mut Inkling, held: &mut Option<PersonaHook>, p: &[u32], on: bool| -> (SessionId, u32) {
+        slot(ink, held, on);
+        let id = ink.new_session(role_ctx).expect("new_session");
+        ink.switch(id).expect("switch");
+        let fed = ink.prefill(p).expect("prefill");
+        let a = ink.first_token(&fed, &s);
+        ink.switch(main_id).expect("switch");
+        slot(ink, held, false);
+        (id, a)
+    };
+
+    // References per (prompt, adapter): the T=1 dense verify chain and generate, each alone in a fresh session.
+    let ts_cfg = ink.eng.think_steer_cfg.get();
+    let steer = dspark::think_steer_on(&ts_cfg);
+    let at = |i: usize, on: bool| i * 2 + on as usize;
+    let mut chain: Vec<Vec<u32>> = vec![Vec::new(); ROWS * 2];
+    let mut alone: Vec<(usize, f64)> = vec![(0, 0.0); ROWS * 2];
+    for i in 0..ROWS {
+        for on in [false, true] {
+            let (id, a) = fresh(&mut ink, &mut held, &prompts[i], on);
+            slot(&ink, &mut held, on);
+            ink.switch(id).unwrap();
+            let (mut toks, mut cur, mut pos) = (vec![a], a, ink.fed());
+            let mut dt = dspark::DynThink::start(Some(ink.l17_state()), &ts_cfg, a);
+            while toks.len() < n && cur != eos {
+                if steer { ink.eng.think_steer_scales.set([dt.steer(&ts_cfg, true); 8]); }
+                let (t64, _) = ink.eng.verify_tokens_dense(pos, &[cur], false);
+                ink.eng.commit_verify_dense(pos, 1);
+                cur = t64[0].ids[0];
+                toks.push(cur);
+                dt.observe(&ts_cfg, true, cur, dspark::low_margin(&t64[0]));
+                dt.retune(&ts_cfg);
+                pos += 1;
+            }
+            if steer { ink.eng.think_steer_scales.set([0.0; 8]); }
+            ink.switch(main_id).unwrap();
+            ink.drop_session(id).unwrap();
+
+            let (id, a) = fresh(&mut ink, &mut held, &prompts[i], on);
+            slot(&ink, &mut held, on);
+            ink.switch(id).unwrap();
+            let g = ink.generate(a, n, &s, &mut |t| t != eos).expect("generate");
+            ink.switch(main_id).unwrap();
+            ink.drop_session(id).unwrap();
+            slot(&ink, &mut held, false);
+            println!("  prompt {i} {}: alone, generate {:.1} tok/s | generate vs T=1 chain: {}", if on { "adapter" } else { "none   " },
+                     (g.toks.len() - 1) as f64 / (g.wall_ms * 1e-3), first_div(&g.toks, &toks));
+            alone[at(i, on)] = (g.toks.len() - 1, g.wall_ms);
+            chain[at(i, on)] = toks;
+        }
+        println!("  prompt {i}: T=1 chain with the adapter vs without: {}", first_div(&chain[at(i, true)], &chain[at(i, false)]));
+    }
+
+    // The patterns through step_many_with (the hook outside the engine), then `AA` through step_many (the hook in it).
+    let mut none_tps = [0f64; ROWS + 1];
+    for pat in ["--", "A-", "AA", "---", "A-A", "AAA", "AA*"] {
+        let via_engine = pat.ends_with('*');
+        let ons: Vec<bool> = pat.trim_end_matches('*').chars().map(|c| c == 'A').collect();
+        let b_len = ons.len();
+        let sess: Vec<(SessionId, u32)> = (0..b_len).map(|i| fresh(&mut ink, &mut held, &prompts[i], ons[i])).collect();
+        let r = if via_engine {
+            slot(&ink, &mut held, true);
+            let jobs: Vec<(SessionId, u32)> = sess.clone();
+            let r = ink.step_many(&jobs, n, &s, &mut |_, _| true);
+            slot(&ink, &mut held, false);
+            r
+        } else {
+            let h = held.as_ref().expect("the hook outside the engine");
+            let jobs: Vec<(SessionId, u32, Option<&PersonaHook>)> = sess.iter().zip(&ons).map(|(&(id, a), &on)| (id, a, on.then_some(h))).collect();
+            ink.step_many_with(&jobs, n, &s, &mut |_, _| true)
+        };
+        for &(id, _) in &sess { ink.drop_session(id).unwrap(); }
+        let res = match r { Ok(r) => r, Err(e) => { println!("  B={b_len} [{pat}]: refused: {e}"); continue; } };
+        let toks: usize = res.iter().map(|g| g.toks.len() - 1).sum();
+        let tps = toks as f64 / (res[0].wall_ms * 1e-3);
+        let (a_toks, a_ms) = (0..b_len).fold((0, 0.0), |(t, m), i| (t + alone[at(i, ons[i])].0, m + alone[at(i, ons[i])].1));
+        if !ons.iter().any(|&x| x) { none_tps[b_len] = tps; }
+        let vs_none = if none_tps[b_len] > 0.0 { format!("{:.3}x no adapter", tps / none_tps[b_len]) } else { "no adapter run refused".into() };
+        println!("  B={b_len} [{pat}]{}: {toks} tok in {:.0} ms -> {tps:.1} tok/s ({vs_none}, {:.2}x the sessions alone one after another: {:.1} tok/s)",
+                 if via_engine { " step_many, the hook in the engine" } else { "" }, res[0].wall_ms, tps / (a_toks as f64 / (a_ms * 1e-3)), a_toks as f64 / (a_ms * 1e-3));
+        for (i, g) in res.iter().enumerate() {
+            println!("    row {i} ({}) vs its T=1 chain: {}", if ons[i] { "adapter" } else { "none" }, first_div(&g.toks, &chain[at(i, ons[i])]));
+        }
+    }
+
+    // Refusals.
+    let (id, a) = fresh(&mut ink, &mut held, &prompts[0], true);
+    let (id2, a2) = fresh(&mut ink, &mut held, &prompts[1], false);
+    let lone = { let h = held.as_ref().unwrap(); ink.step_many_with(&[(id, a, Some(h))], 8, &s, &mut |_, _| true) };
+    slot(&ink, &mut held, true);
+    let in_engine = ink.step_many_with(&[(id, a, None), (id2, a2, None)], 8, &s, &mut |_, _| true);
+    slot(&ink, &mut held, false);
+    ink.drop_session(id).unwrap();
+    ink.drop_session(id2).unwrap();
+    let say = |r: Result<Vec<inkling::api::GenOut>, String>| r.err().unwrap_or_else(|| "NOT REFUSED".into());
+    println!("  refusals: one job with a hook: {} | the hook in the engine: {}", say(lone), say(in_engine));
 }
 
 /// `bench-fork`: `Inkling::fork_session` on one engine, greedy, `--policy` (default `4L+ws5p+dspark`, `4L+ws5p` without a
