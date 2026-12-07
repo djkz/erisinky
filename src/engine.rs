@@ -4053,7 +4053,12 @@ impl Engine {
 
     /// Lazily allocate zero-corruption staging buffers (~11.7 MiB) for Dense speculative verification.
     pub fn ensure_verify_buf(&self) {
-        let mut vb = self.verify_buf.borrow_mut();
+        self.ensure_verify_buf_of(&self.seq);
+    }
+
+    /// `ensure_verify_buf` for any sequence (one parked outside the engine too).
+    pub fn ensure_verify_buf_of(&self, st: &SeqState) {
+        let mut vb = st.verify_buf.borrow_mut();
         if vb.is_none() {
             *vb = Some(self.new_verify_buf());
         }
@@ -4118,6 +4123,23 @@ impl Engine {
         self.encode_verify_rows(e, &[self.ver_row(&self.seq, p0, t, 0)], capture_taps);
     }
 
+    /// The first single-sequence feature that is on and that `encode_verify_tokens_dense_multi` does not run, or `None`
+    /// when it can run. MoE options act per token (top-k cap, mass threshold, renorm) except the block-shared expert
+    /// budget (and its root pin) and sticky routing, which couple a block's rows.
+    pub fn multi_verify_blocker(&self) -> Option<&'static str> {
+        let per_token = |m: &VerifyMoeOpt| m.budget == 0;
+        if self.persona.borrow().is_some() { Some("persona (adapter)") }
+        else if self.ws_harvest.borrow().is_some() { Some("ws harvest") }
+        else if self.loopcd.get().is_enabled() { Some("LoopCD") }
+        else if self.ws_bridge_active() || self.ws_p0_bridge_active() { Some("ws bridge") }
+        else if self.skip_pass0.get() { Some("skip pass 0") }
+        else if self.think_steer_cfg.get().scale.abs() > 1e-6 || self.think_steer_scales.get().iter().any(|s| s.abs() > 1e-6) { Some("think steering (coda / dyn_think)") }
+        else if self.moe_sticky_eps_u8.get() != 0 { Some("sticky routing") }
+        else if !per_token(&self.verify_moe.get()) || !self.per_pass_moe.get().is_none_or(|a| a.iter().all(per_token))
+                || !self.per_stage_moe.get().is_none_or(|a| a.iter().all(per_token)) { Some("MoE expert budget") }
+        else { None }
+    }
+
     /// Dense verify of several sequences in one block: sequence `i` verifies the `t` tokens in its `toks[p0..p0+t]` on block
     /// rows following the earlier sequences' (at most 8 rows in all). Token-parallel stages run once over all rows, the
     /// stages that read or write a sequence's own state once per sequence. The taps land in the first sequence's taps
@@ -4127,16 +4149,7 @@ impl Engine {
     pub fn encode_verify_tokens_dense_multi(&self, e: &Enc, seqs: &[(&SeqState, usize, usize)], capture_taps: bool) {
         let rows_n: usize = seqs.iter().map(|s| s.2).sum();
         assert!(!seqs.is_empty() && seqs.iter().all(|s| s.2 >= 1) && rows_n <= 8, "multi-sequence dense verify takes 1..=8 rows, got {rows_n}");
-        // MoE options act per token (top-k cap, mass threshold, renorm) except the block-shared expert budget (and its
-        // root pin) and sticky routing, which couple a block's rows
-        let per_token = |m: &VerifyMoeOpt| m.budget == 0;
-        assert!(self.persona.borrow().is_none() && self.ws_harvest.borrow().is_none() && !self.loopcd.get().is_enabled()
-                && !self.ws_bridge_active() && !self.ws_p0_bridge_active() && !self.skip_pass0.get()
-                && self.think_steer_cfg.get().scale.abs() <= 1e-6 && self.think_steer_scales.get().iter().all(|s| s.abs() <= 1e-6)
-                && self.moe_sticky_eps_u8.get() == 0 && per_token(&self.verify_moe.get())
-                && self.per_pass_moe.get().is_none_or(|a| a.iter().all(per_token))
-                && self.per_stage_moe.get().is_none_or(|a| a.iter().all(per_token)),
-                "multi-sequence dense verify runs with the single-sequence features off");
+        if let Some(f) = self.multi_verify_blocker() { panic!("multi-sequence dense verify runs with the single-sequence features off ({f} is on)"); }
         let mut off = 0;
         let rows: Vec<VerRow> = seqs.iter().map(|&(st, p0, t)| {
             let cap = if st.swa_cap.get() >= EXT { st.full_cap.get() } else { st.swa_cap.get().min(st.full_cap.get()) };

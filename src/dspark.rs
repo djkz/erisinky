@@ -432,6 +432,15 @@ struct DsShortlist {
     fold_bias: Buf,
 }
 
+/// What one sequence owns in the drafter besides the weights: its context K/V rings, its `f_rnn` row and how far it
+/// has ingested. The drafter holds one; `DSpark::swap_seq` trades it for another.
+pub struct DsSeq {
+    kv: Vec<Buf>,
+    frnn: Vec<u8>,
+    first_ingested_pos: usize,
+    ingested_pos: usize,
+}
+
 pub struct DSpark {
     psos: HashMap<String, Pso>,
     pub use_q8: bool,
@@ -819,6 +828,31 @@ impl DSpark {
     pub fn reset(&mut self) {
         self.first_ingested_pos = usize::MAX;
         self.ingested_pos = 0;
+    }
+
+    /// A fresh drafter context for another sequence: one context K/V ring per layer, sized as the drafter's own.
+    pub fn new_seq(&self, eng: &Engine) -> DsSeq {
+        DsSeq {
+            kv: self.layers.iter().map(|l| eng.gpu.buffer(l.kv_cache.length())).collect(),
+            frnn: vec![0; E * 2],
+            first_ingested_pos: usize::MAX,
+            ingested_pos: 0,
+        }
+    }
+
+    /// Trade the drafter's sequence state with `s`: the rings by pointer, the `f_rnn` row (`E` halves) by copy, the
+    /// ingest positions. Nothing may be in flight on the GPU.
+    pub fn swap_seq(&mut self, s: &mut DsSeq) {
+        assert_eq!(s.kv.len(), self.layers.len(), "swap_seq: not this drafter's DsSeq");
+        for (l, kv) in self.layers.iter_mut().zip(&mut s.kv) {
+            assert_eq!(kv.length(), l.kv_cache.length(), "swap_seq: ring size");
+            std::mem::swap(&mut l.kv_cache, kv);
+        }
+        let mine = self.frnn();
+        self.set_frnn(&s.frnn);
+        s.frnn = mine;
+        std::mem::swap(&mut self.first_ingested_pos, &mut s.first_ingested_pos);
+        std::mem::swap(&mut self.ingested_pos, &mut s.ingested_pos);
     }
 
     /// Draft-side state for an exact rewind: each context K/V ring that later positions can overwrite (a ring

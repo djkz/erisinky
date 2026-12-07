@@ -10,13 +10,15 @@
 //! `on_token` and returns the token it stopped on as `pending` (emitted, not yet fed), exactly like `SpecStats`.
 
 pub use crate::bank::{BankKeys, BlockRef, PAGE as BANK_PAGE};
-use crate::dspark::{self, DSpark, L17CtrlCfg, L17CtrlState, L17Event};
-use crate::engine::{slot_of, Engine, ThinkSteerCfg, VerifyMoeOpt, E, EXT, HD, LOOP_END, LOOP_START, NKV, N_PHYS};
+use crate::dspark::{self, DSpark, DsSeq, L17CtrlCfg, L17CtrlState, L17Event};
+use crate::engine::{slot_of, Engine, SeqState, ThinkSteerCfg, VerifyMoeOpt, E, EXT, HD, LOOP_END, LOOP_START, NKV, N_PHYS};
 use crate::kv_share::{self, ZeroRopeKvCache};
 use crate::loopcd::LoopCdCfg;
-use crate::spec::DualSamDrafter;
+use crate::metal::{CmdBuf, Enc};
+use crate::spec::{verify_draft_topk_with_policy_masked, AcceptPolicy, DraftProposal, DualSamDrafter};
 use crate::tokenizer::Tokenizer;
 use objc2_metal::{MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Instant;
 
@@ -146,6 +148,8 @@ fn copy_l17(s: &L17CtrlState) -> L17CtrlState {
 
 /// A saved engine state at `fed` positions: conv state, sliding-window rings, depth, and the per-call carries.
 pub struct Snapshot {
+    /// The session it was taken in: `restore` and `splice` refuse it in any other.
+    sid: usize,
     fed: usize,
     /// Splices done before it was taken: `restore` refuses it if a later splice edited at or before `fed`.
     gen: usize,
@@ -171,22 +175,26 @@ impl Snapshot {
     pub fn bytes(&self) -> usize {
         self.state.0.len() + self.state.1.len() + self.ds_ctx.iter().map(Vec::len).sum::<usize>()
     }
+
+    pub fn session(&self) -> SessionId {
+        SessionId(self.sid)
+    }
 }
 
-pub struct Inkling {
-    pub eng: Engine,
-    pub tk: Tokenizer,
-    pub ds: Option<DSpark>,
-    use_dspark: bool,
+/// One live conversation of an `Inkling` (`new_session`). Session 0 is the one `load` made. Ids are never reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SessionId(pub usize);
+
+/// Everything one conversation owns besides its engine sequence (`SeqState`) and its drafter context (`DsSeq`). The
+/// current session's is `Inkling::cur`; a session switch trades all three at once.
+struct Sess {
+    id: usize,
+    /// Most positions this session may hold (its K/V is reserved for them when it is made).
+    ctx: usize,
     loops: usize,
-    base_lc: LoopCdCfg,
-    base_moe: Option<[VerifyMoeOpt; 7]>,
     /// `synced[p]`: pass `p` holds K/V for positions `< synced[p]`. Passes below `loops` are always synced to `fed`.
     synced: [usize; 6],
     think: L17CtrlState,
-    think_id: u32,
-    text_id: u32,
-    end_msg_id: u32,
     /// Fed tokens, position by position.
     hist: Vec<u32>,
     sam: DualSamDrafter,
@@ -195,24 +203,69 @@ pub struct Inkling {
     /// Length of the first prefill, kept as the SAM's static corpus (the bench's prompt).
     static_len: usize,
     rng: u64,
-    spec_k: usize,
-    /// The policy's base depth (`init_l`): `SpikeTo4L` returns to it.
-    base_loops: usize,
-    l17: Option<L17Params>,
     /// Whiteboard waves done by the harness; `wave_allowed` is `waves + 1 < max_waves`, as in the bench.
     waves: usize,
     hb_started: usize,
     whiteboard_swaps: usize,
     graceful_finishes: usize,
-    /// Content-addressed blocks for `prefill_cached`.
-    zrk: ZeroRopeKvCache,
     /// The `at` of every splice, in order (a snapshot's `gen` indexes it).
     splices: Vec<usize>,
+}
+
+impl Sess {
+    fn new(id: usize, ctx: usize, loops: usize) -> Sess {
+        Sess {
+            id,
+            ctx,
+            loops,
+            synced: [0; 6],
+            think: L17CtrlState::default(),
+            hist: Vec::new(),
+            sam: DualSamDrafter::new(6, dspark::DS_MAX_SPEC),
+            sam_upto: 0,
+            static_len: 0,
+            rng: 42,
+            waves: 0,
+            hb_started: 0,
+            whiteboard_swaps: 0,
+            graceful_finishes: 0,
+            splices: Vec::new(),
+        }
+    }
+}
+
+/// A session off the engine: its state, its engine sequence and its drafter context (`None` without DSpark).
+struct Parked {
+    sess: Sess,
+    seq: SeqState,
+    ds: Option<DsSeq>,
+}
+
+pub struct Inkling {
+    pub eng: Engine,
+    pub tk: Tokenizer,
+    pub ds: Option<DSpark>,
+    use_dspark: bool,
+    base_lc: LoopCdCfg,
+    base_moe: Option<[VerifyMoeOpt; 7]>,
+    think_id: u32,
+    text_id: u32,
+    end_msg_id: u32,
+    spec_k: usize,
+    /// The policy's base depth (`init_l`): `SpikeTo4L` returns to it.
+    base_loops: usize,
+    l17: Option<L17Params>,
+    /// Content-addressed blocks for `prefill_cached`, shared by every session (a block's K/V has no position in it).
+    zrk: ZeroRopeKvCache,
     /// Most tokens after a splice's edit it recomputes (`EXT` unless `set_splice_seam`).
     seam_cap: usize,
     splice_debug: SpliceDebug,
     /// While a query capture is armed (`capture_next`): the engine's tail-trimming switch to put back after it.
     capture_tail: Option<bool>,
+    /// The current session; its sequence is `eng.seq` and its drafter context is in `ds`.
+    cur: Sess,
+    /// The other sessions by id: `None` for the current one and for dropped ones.
+    parked: Vec<Option<Parked>>,
 }
 
 /// Probe switches for bisecting `splice`; all off in use.
@@ -404,6 +457,105 @@ fn move_full_rows(eng: &Engine, slots: &[usize], src: usize, dst: usize, n: usiz
     cb.waitUntilCompleted();
 }
 
+/// What `decode_many` did for one sequence: the tokens emitted (the anchor first), the rows committed (`toks[..fed]` are
+/// fed), the verify steps it was in.
+struct ManyOut {
+    toks: Vec<u32>,
+    fed: usize,
+    steps: usize,
+}
+
+/// Where a `decode_many` run from `p0` that emitted `toks` and committed `fed` rows ends: (first unfed position, the
+/// emitted token not fed). Every step commits the row of a token emitted before it, so `fed < toks.len()` but for a
+/// stop token a step already on the GPU fed.
+fn many_tail(toks: &[u32], fed: usize, p0: usize) -> (usize, Option<u32>) {
+    assert!(fed <= toks.len() && !toks.is_empty(), "decode_many: {fed} rows fed for {} tokens", toks.len());
+    (p0 + fed, (fed < toks.len()).then(|| toks[toks.len() - 1]))
+}
+
+/// `step_many`'s loop, as `dspark::generate_multiseq_plain` with a start, an anchor and a limit per sequence and stop
+/// tokens. Each step verifies every active sequence's anchor in one block and commits its row; greedy, it copies each
+/// row's top token into the sequence's next position on the GPU, so two steps stay in flight; sampled, one step, and the
+/// CPU draws each token from its row's top 64 with the sequence's RNG. `starts[b]`: (first position, anchor, most
+/// tokens counting the anchor). Every cache must hold `p0 + max + 1` positions and have its verify buffers.
+fn decode_many(
+    eng: &Engine,
+    seqs: &[&SeqState],
+    starts: &[(usize, u32, usize)],
+    s: &Sampling,
+    is_stop: &dyn Fn(u32) -> bool,
+    rngs: &mut [u64],
+) -> Vec<ManyOut> {
+    let n = seqs.len();
+    assert!(n == starts.len() && n == rngs.len() && (1..=8).contains(&n), "decode_many: {n} sequences");
+    let greedy = s.temp <= 0.0;
+    let depth = if greedy { 2 } else { 1 };
+    let softcap = eng.effective_decode_softcap();
+    let no_draft = DraftProposal { tokens: Vec::new(), dists: None };
+    let mut out: Vec<ManyOut> = starts.iter().map(|&(_, a, _)| ManyOut { toks: vec![a], fed: 0, steps: 0 }).collect();
+    // per sequence: the next position to verify, and its tokens emitted or in flight (both advanced at encode time)
+    let mut pos: Vec<usize> = starts.iter().map(|s| s.0).collect();
+    let mut queued = vec![1usize; n];
+    let mut done: Vec<bool> = starts.iter().map(|&(_, a, m)| m <= 1 || is_stop(a)).collect();
+    for (st, &(p0, a, _)) in seqs.iter().zip(starts) {
+        st.set_tokens(p0, &[a]);
+    }
+    let mut inflight: VecDeque<(Vec<(usize, usize)>, CmdBuf)> = VecDeque::new();
+    loop {
+        while inflight.len() < depth {
+            let rows: Vec<(usize, usize)> =
+                (0..n).filter(|&b| !done[b] && queued[b] < starts[b].2).map(|b| (b, pos[b])).collect();
+            if rows.is_empty() {
+                break;
+            }
+            let jobs: Vec<(&SeqState, usize, usize)> = rows.iter().map(|&(b, p)| (seqs[b], p, 1)).collect();
+            let cb = eng.gpu.cmd();
+            let e = Enc::new(&cb);
+            eng.encode_verify_tokens_dense_multi(&e, &jobs, false);
+            for (a, &(b, p)) in rows.iter().enumerate() {
+                eng.encode_commit_verify_dense_seq(&e, seqs[b], p, 1);
+                if greedy {
+                    eng.encode_verify_top1_to_seq(&e, a, seqs[b], p + 1);
+                }
+            }
+            e.end();
+            cb.commit();
+            for &(b, _) in &rows {
+                pos[b] += 1;
+                queued[b] += 1;
+            }
+            inflight.push_back((rows, cb));
+        }
+        let Some((rows, cb)) = inflight.pop_front() else { break };
+        cb.waitUntilCompleted();
+        // sampled: one step in flight, so the block's top-64 rows are still this step's
+        let top = if greedy { Vec::new() } else { eng.read_verify_topk(rows.len()) };
+        for (a, &(b, p)) in rows.iter().enumerate() {
+            out[b].fed += 1;
+            out[b].steps += 1;
+            // a step encoded before this sequence's stop was seen: it fed the stop token, its prediction is discarded
+            if done[b] {
+                continue;
+            }
+            let tok = if greedy {
+                seqs[b].token_at(p + 1)
+            } else {
+                let rows1 = &top[a..a + 1];
+                let o = verify_draft_topk_with_policy_masked(
+                    rows1, &no_draft, s.temp, s.top_p, s.top_k, softcap, AcceptPolicy::exact(), 0, &mut rngs[b],
+                );
+                seqs[b].set_tokens(p + 1, &[o.next_token]);
+                o.next_token
+            };
+            out[b].toks.push(tok);
+            if is_stop(tok) || out[b].toks.len() >= starts[b].2 {
+                done[b] = true;
+            }
+        }
+    }
+    out
+}
+
 /// The result of a prefill: the next position's logits, kept so the first token can be chosen later.
 #[derive(Clone)]
 pub struct Fed {
@@ -505,32 +657,21 @@ impl Inkling {
         let one = |lit: &str| tk.encode(lit, true).last().copied().unwrap_or(0);
         let (think_id, text_id, end_msg_id) = (one("<|content_thinking|>"), one("<|content_text|>"), one("<|end_message|>"));
         let mut ink = Inkling {
+            cur: Sess::new(0, eng.max_ctx, 1),
+            parked: vec![None],
             eng,
             tk,
             ds,
             use_dspark: false,
-            loops: 1,
             base_lc: LoopCdCfg::off(),
             base_moe: None,
-            synced: [0; 6],
-            think: L17CtrlState::default(),
             think_id,
             text_id,
             end_msg_id,
-            hist: Vec::new(),
-            sam: DualSamDrafter::new(6, dspark::DS_MAX_SPEC),
-            sam_upto: 0,
-            static_len: 0,
-            rng: 42,
             spec_k: 0,
             base_loops: 1,
             l17: None,
-            waves: 0,
-            hb_started: 0,
-            whiteboard_swaps: 0,
-            graceful_finishes: 0,
             zrk: ZeroRopeKvCache::new(ZRK_CACHE_BYTES),
-            splices: Vec::new(),
             seam_cap: EXT,
             splice_debug: SpliceDebug::default(),
             capture_tail: None,
@@ -665,7 +806,7 @@ impl Inkling {
         self.base_loops = info.loops;
         self.base_lc = self.eng.loopcd_cfg();
         self.base_moe = self.eng.per_pass_moe.get();
-        self.loops = info.loops;
+        self.cur.loops = info.loops;
         self.apply_loops(info.loops);
         Ok(info)
     }
@@ -696,19 +837,20 @@ impl Inkling {
     // ----------------------------------------------------------------------------------------------- state
 
     pub fn fed(&self) -> usize {
-        self.hist.len()
+        self.cur.hist.len()
     }
 
+    /// The current session's context (the engine's for session 0).
     pub fn max_ctx(&self) -> usize {
-        self.eng.max_ctx
+        self.cur.ctx
     }
 
     pub fn loops(&self) -> usize {
-        self.loops
+        self.cur.loops
     }
 
     pub fn reseed(&mut self, seed: u64) {
-        self.rng = if seed == 0 { 42 } else { seed };
+        self.cur.rng = if seed == 0 { 42 } else { seed };
     }
 
     /// `apply_loops` of `run_policy_dspark_inner`: below 3 loops LoopCD is off and ws5p falls back to its safe preset.
@@ -731,36 +873,230 @@ impl Inkling {
     /// after every depth change (varloop_bench.rs:2203-2218): the caller's job (`InklingModel::set_loops`).
     pub fn set_loops(&mut self, n: usize) {
         let n = n.clamp(1, self.eng.max_passes);
-        if n > self.loops {
-            self.think.on_depth_switch();
+        if n > self.cur.loops {
+            self.cur.think.on_depth_switch();
         }
         let fed = self.fed();
-        let cur = self.loops;
+        let cur = self.cur.loops;
         for p in 0..cur.min(6) {
-            self.synced[p] = fed;
+            self.cur.synced[p] = fed;
         }
         for p in cur..n.min(6) {
-            let from = self.synced[p];
+            let from = self.cur.synced[p];
             self.eng.mirror_pass_kv_cs_range(from, fed.saturating_sub(from), p - 1, p + 1, true);
-            self.synced[p] = fed;
+            self.cur.synced[p] = fed;
         }
-        self.loops = n;
+        self.cur.loops = n;
         self.apply_loops(n);
     }
 
     fn update_think(&mut self, toks: &[u32]) {
         for &t in toks {
             if t == self.think_id {
-                self.think.in_think = true;
-                self.think.dyn_ring = [false; 64];
-                self.think.dyn_ring_pos = 0;
-                self.think.dyn_think_seen = 0;
-                self.think.dyn_scale = 0.0;
+                self.cur.think.in_think = true;
+                self.cur.think.dyn_ring = [false; 64];
+                self.cur.think.dyn_ring_pos = 0;
+                self.cur.think.dyn_think_seen = 0;
+                self.cur.think.dyn_scale = 0.0;
             } else if t == self.text_id || t == self.end_msg_id {
-                self.think.in_think = false;
-                self.think.dyn_scale = 0.0;
+                self.cur.think.in_think = false;
+                self.cur.think.dyn_scale = 0.0;
             }
         }
+    }
+
+    // ----------------------------------------------------------------------------------------------- sessions
+
+    pub fn current(&self) -> SessionId {
+        SessionId(self.cur.id)
+    }
+
+    /// The live sessions, by id.
+    pub fn sessions(&self) -> Vec<SessionId> {
+        (0..self.parked.len()).filter(|&i| i == self.cur.id || self.parked[i].is_some()).map(SessionId).collect()
+    }
+
+    /// A new, empty session of up to `ctx` positions (rounded as `load` rounds the engine's, at most the engine's). It
+    /// gets its own K/V cache, reserved now (at 5 passes ~48 KiB per position plus the sliding-window rings), its own
+    /// conv state and verify buffers and, with DSpark, its own drafter context (~142 MiB). It starts at the policy's
+    /// depth with the default seed; the current session stays current.
+    pub fn new_session(&mut self, ctx: usize) -> Result<SessionId, String> {
+        if self.eng.tier_on() {
+            return Err("new_session: not with the K/V disk tier".into());
+        }
+        let ctx = ctx.max(EXT).div_ceil(64) * 64;
+        if ctx > self.eng.max_ctx {
+            return Err(format!("new_session: {ctx} positions > the engine's {}", self.eng.max_ctx));
+        }
+        let mut seq = self.eng.new_seq();
+        // `reserve` sizes the engine's sequence: the new one, swapped in for it.
+        std::mem::swap(&mut self.eng.seq, &mut seq);
+        self.eng.reserve(ctx, false);
+        std::mem::swap(&mut self.eng.seq, &mut seq);
+        let ds = self.ds.as_ref().map(|d| d.new_seq(&self.eng));
+        let id = self.parked.len();
+        self.parked.push(Some(Parked { sess: Sess::new(id, ctx, self.base_loops), seq, ds }));
+        Ok(SessionId(id))
+    }
+
+    /// Make `id` the current session: every other call acts on it from now on. The session state, the engine sequence
+    /// and the drafter rings are traded by pointer, DSpark's `f_rnn` row (4.5 KiB) by copy; then the session's depth is
+    /// set on the engine. Nothing else is per session: policy, spec K, splice settings and the paste cache are shared.
+    pub fn switch(&mut self, id: SessionId) -> Result<(), String> {
+        if id.0 == self.cur.id {
+            return Ok(());
+        }
+        if self.capture_tail.is_some() {
+            return Err("switch: a query capture is armed (score_last or capture_free first)".into());
+        }
+        if self.eng.tier_on() {
+            return Err("switch: not with the K/V disk tier".into());
+        }
+        let mut p = self.parked.get_mut(id.0).and_then(Option::take).ok_or_else(|| format!("switch: no session {}", id.0))?;
+        std::mem::swap(&mut self.cur, &mut p.sess);
+        std::mem::swap(&mut self.eng.seq, &mut p.seq);
+        if let (Some(ds), Some(d)) = (self.ds.as_mut(), p.ds.as_mut()) {
+            ds.swap_seq(d);
+        }
+        let out = p.sess.id;
+        self.parked[out] = Some(p);
+        self.apply_loops(self.cur.loops);
+        Ok(())
+    }
+
+    /// Drop a session that is not current, freeing its K/V cache and drafter context.
+    pub fn drop_session(&mut self, id: SessionId) -> Result<(), String> {
+        if id.0 == self.cur.id {
+            return Err(format!("drop_session: session {} is current", id.0));
+        }
+        match self.parked.get_mut(id.0).and_then(Option::take) {
+            Some(_) => Ok(()),
+            None => Err(format!("drop_session: no session {}", id.0)),
+        }
+    }
+
+    fn sess(&self, id: usize) -> Option<&Sess> {
+        if id == self.cur.id {
+            Some(&self.cur)
+        } else {
+            self.parked.get(id)?.as_ref().map(|p| &p.sess)
+        }
+    }
+
+    fn seq_of(&self, id: usize) -> &SeqState {
+        if id == self.cur.id {
+            &self.eng.seq
+        } else {
+            &self.parked[id].as_ref().expect("a live session").seq
+        }
+    }
+
+    /// Decode `jobs` together: each a session and its anchor, sitting unfed at that session's `fed()` as `generate`
+    /// takes it. Up to `max` tokens each (the anchor counted, as in `generate`); a session stops after `eos()` or a
+    /// token in `stop`. One `GenOut` per job, in order, with the whole call's `wall_ms`. The current session stays.
+    ///
+    /// - One job: that session alone on the single path, `generate` (DSpark when the policy has it).
+    /// - Several (at most 8, all at the same depth): one token per session per step through one multi-sequence dense
+    ///   verify block, no drafter; greedy keeps two steps in flight. Refused while the engine runs a feature that
+    ///   verify does not (`Engine::multi_verify_blocker`: LoopCD, coda / dyn_think steering, an adapter, an expert
+    ///   budget) or a query capture is armed.
+    /// - Sampled (`temp > 0`), each token is drawn from its row's top 64 with the session's RNG, as the batched path
+    ///   does, not from the full logits as `generate` does.
+    /// - A stop token seen while the session's next step was already on the GPU (greedy) was fed by that step: that
+    ///   `GenOut` has `pending: None` and the prediction after it in `next`, as `generate` reports a fed last token.
+    /// - The drafter does not see these tokens: a DSpark session's next `generate` drafts without context until it has
+    ///   ingested its own again (same output, fewer accepted drafts for about a window).
+    pub fn step_many(
+        &mut self,
+        jobs: &[(SessionId, u32)],
+        max: usize,
+        s: &Sampling,
+        stop: &[u32],
+    ) -> Result<Vec<GenOut>, String> {
+        let home = self.current();
+        let eos = self.eos();
+        let is_stop = |t: u32| t == eos || stop.contains(&t);
+        if max == 0 {
+            return Err("step_many: max 0".into());
+        }
+        match jobs {
+            [] => return Ok(Vec::new()),
+            [(id, anchor)] => {
+                self.switch(*id)?;
+                let out = self.generate(*anchor, max, s, &mut |t| !is_stop(t));
+                self.switch(home)?;
+                return out.map(|g| vec![g]);
+            }
+            _ => {}
+        }
+        if jobs.len() > 8 {
+            return Err(format!("step_many: {} sessions; one verify block holds 8", jobs.len()));
+        }
+        if let Some(f) = self.eng.multi_verify_blocker() {
+            return Err(format!("step_many: the multi-sequence verify does not run with {f} on"));
+        }
+        if self.capture_tail.is_some() {
+            return Err("step_many: a query capture is armed".into());
+        }
+        let mut starts = Vec::with_capacity(jobs.len());
+        let mut rngs = Vec::with_capacity(jobs.len());
+        let mut loops = None;
+        for (i, &(id, anchor)) in jobs.iter().enumerate() {
+            if jobs[..i].iter().any(|j| j.0 == id) {
+                return Err(format!("step_many: session {} twice", id.0));
+            }
+            let ss = self.sess(id.0).ok_or_else(|| format!("step_many: no session {}", id.0))?;
+            if *loops.get_or_insert(ss.loops) != ss.loops {
+                return Err("step_many: the sessions run at different depths".into());
+            }
+            let p0 = ss.hist.len();
+            let m = max.min(ss.ctx.saturating_sub(p0 + 16 + 64));
+            if m == 0 {
+                return Err(format!("step_many: session {} context full at {p0} of {}", id.0, ss.ctx));
+            }
+            starts.push((p0, anchor, m));
+            rngs.push(ss.rng);
+        }
+        let loops = loops.expect("two jobs or more");
+        self.apply_loops(loops);
+        self.eng.ensure_batch(64);
+        let t0 = Instant::now();
+        let outs = {
+            let seqs: Vec<&SeqState> = jobs.iter().map(|j| self.seq_of(j.0 .0)).collect();
+            for st in &seqs {
+                self.eng.ensure_verify_buf_of(st);
+            }
+            decode_many(&self.eng, &seqs, &starts, s, &is_stop, &mut rngs)
+        };
+        let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let mut res = Vec::with_capacity(jobs.len());
+        for (b, (&(id, _), o)) in jobs.iter().zip(outs).enumerate() {
+            self.switch(id)?;
+            self.cur.rng = rngs[b];
+            res.push(self.commit_many(starts[b].0, o, wall_ms));
+        }
+        self.switch(home)?;
+        Ok(res)
+    }
+
+    /// The bookkeeping of a `decode_many` run on the current session from `p0`, as `gen_once` keeps it: history,
+    /// synced passes, SAM (each token observed once), `in_think`.
+    fn commit_many(&mut self, p0: usize, o: ManyOut, wall_ms: f64) -> GenOut {
+        let (end_pos, pending) = many_tail(&o.toks, o.fed, p0);
+        self.cur.hist.extend_from_slice(&o.toks[..o.fed]);
+        for p in 0..self.cur.loops.min(6) {
+            self.cur.synced[p] = end_pos;
+        }
+        for (i, &t) in o.toks.iter().enumerate() {
+            if p0 + i >= self.cur.sam_upto {
+                self.cur.sam.observe_committed(t);
+            }
+        }
+        self.cur.sam_upto = self.cur.sam_upto.max(p0 + o.toks.len());
+        self.update_think(&o.toks[..o.fed]);
+        let next = if pending.is_none() { Some(self.eng.token_at(end_pos)) } else { None };
+        let loop_toks = o.toks.len() * self.cur.loops;
+        GenOut { toks: o.toks, end_pos, pending, next, steps: o.steps, wall_ms, prefill_ms: 0.0, loop_toks }
     }
 
     // ----------------------------------------------------------------------------------------------- prefill
@@ -799,10 +1135,10 @@ impl Inkling {
         let t0 = Instant::now();
         let mut laps = kv_share::Laps::new("prefill_cached");
         let p0 = self.begin_feed(toks.len())?;
-        laps.note(|| format!("pos={p0} n={} loops={}", toks.len(), self.loops));
+        laps.note(|| format!("pos={p0} n={} loops={}", toks.len(), self.cur.loops));
         laps.lap("begin");
         let body = &toks[..toks.len() - 1];
-        let pack = pack_loops.clamp(1, self.loops);
+        let pack = pack_loops.clamp(1, self.cur.loops);
         let (mut pasted, mut packed, mut stored) = (0, 0, false);
         let live = if self.eng.kv8 || !self.use_dspark || body.len() < MIN_PASTE_TOKS {
             toks
@@ -817,20 +1153,20 @@ impl Inkling {
             laps.note(|| format!("from={}", if !hit { "miss" } else if in_mem { "mem" } else { "disk" }));
             if hit {
                 let blk = self.zrk.get(key).expect("loaded above");
-                kv_share::paste_zero_rope_block(&self.eng, ds, blk, p0, self.loops, pack);
+                kv_share::paste_zero_rope_block(&self.eng, ds, blk, p0, self.cur.loops, pack);
                 pasted = body.len();
                 laps.lap("paste");
             } else {
                 let mut rng = 0u64;
                 let (_, blk) =
-                    kv_share::pack_zero_rope_block(&self.eng, ds, p0, body, self.loops, pack, false, 0.0, 1.0, 1, &mut rng);
+                    kv_share::pack_zero_rope_block(&self.eng, ds, p0, body, self.cur.loops, pack, false, 0.0, 1.0, 1, &mut rng);
                 self.zrk.insert(key, blk);
                 packed = body.len();
                 // `insert` drops a block larger than the cache.
                 stored = self.zrk.get(key).is_some();
                 laps.lap("pack");
             }
-            self.apply_loops(self.loops);
+            self.apply_loops(self.cur.loops);
             laps.lap("loops");
             &toks[body.len()..]
         };
@@ -852,13 +1188,13 @@ impl Inkling {
         let t0 = Instant::now();
         let mut laps = kv_share::Laps::new("prefill_packed");
         let p0 = self.begin_feed(toks.len())?;
-        let pack = if self.use_dspark { pack_loops.clamp(1, self.loops) } else { self.loops };
+        let pack = if self.use_dspark { pack_loops.clamp(1, self.cur.loops) } else { self.cur.loops };
         laps.note(|| format!("pos={p0} n={} loops={pack}", toks.len()));
         if self.use_dspark {
             let ds = self.ds.as_mut().expect("use_dspark implies a loaded DSpark");
             let mut rng = 0u64;
-            kv_share::prefill_packed(&self.eng, ds, p0, toks, self.loops, pack, false, 0.0, 1.0, 1, &mut rng, None);
-            self.apply_loops(self.loops);
+            kv_share::prefill_packed(&self.eng, ds, p0, toks, self.cur.loops, pack, false, 0.0, 1.0, 1, &mut rng, None);
+            self.apply_loops(self.cur.loops);
         } else {
             self.run_prefill(p0, toks, t0);
         }
@@ -984,11 +1320,11 @@ impl Inkling {
         let p0 = self.begin_feed(n)?;
         if !host {
             let toks = self.mount(keys, ranges, p0, n)?;
-            self.apply_loops(self.loops);
+            self.apply_loops(self.cur.loops);
             self.commit_feed(p0, &toks);
             return Ok(PastedRanges { toks, ms: t0.elapsed().as_secs_f64() * 1e3 });
         }
-        let loops = self.loops;
+        let loops = self.cur.loops;
         let mut toks = Vec::with_capacity(n);
         let mut pos = p0;
         for (i, (b, r)) in ranges.iter().enumerate() {
@@ -1019,7 +1355,7 @@ impl Inkling {
             toks.extend_from_slice(&blk.toks[r.clone()]);
             pos += r.len();
         }
-        self.apply_loops(self.loops);
+        self.apply_loops(self.cur.loops);
         self.commit_feed(p0, &toks);
         Ok(PastedRanges { toks, ms: t0.elapsed().as_secs_f64() * 1e3 })
     }
@@ -1035,7 +1371,7 @@ impl Inkling {
     /// `[paste-timing] mount` line, with page-ins for every step.
     fn mount(&mut self, keys: &BankKeys, ranges: &[(BlockRef, Range<usize>)], p0: usize, n: usize) -> Result<Vec<u32>, String> {
         let mut laps = kv_share::Laps::with_pgin("mount");
-        let loops = self.loops;
+        let loops = self.cur.loops;
         let end_cs = ranges.last().is_some_and(|(b, r)| !r.is_empty() && keys.tokens(*b).is_ok_and(|t| r.end == t.len()));
         let ranges: Vec<(BlockRef, Range<usize>)> = ranges.iter().filter(|(_, r)| !r.is_empty()).cloned().collect();
         // Once, before planning: the plan's offsets are in the buffers as they are now.
@@ -1137,8 +1473,8 @@ impl Inkling {
             return Err("prefill: no tokens".into());
         }
         let end = p0 + n;
-        if end + 64 > self.eng.max_ctx {
-            return Err(format!("context full: {end} + 64 > {}", self.eng.max_ctx));
+        if end + 64 > self.cur.ctx {
+            return Err(format!("context full: {end} + 64 > {}", self.cur.ctx));
         }
         if p0 == 0 {
             self.eng.reset();
@@ -1146,7 +1482,7 @@ impl Inkling {
                 ds.reset();
             }
         }
-        self.apply_loops(self.loops);
+        self.apply_loops(self.cur.loops);
         Ok(p0)
     }
 
@@ -1187,24 +1523,24 @@ impl Inkling {
     /// The bookkeeping of a feed of `toks` at `p0`: history, synced passes, SAM, dyn_think.
     fn commit_feed(&mut self, p0: usize, toks: &[u32]) {
         let end = p0 + toks.len();
-        self.hist.extend_from_slice(toks);
-        for p in 0..self.loops.min(6) {
-            self.synced[p] = end;
+        self.cur.hist.extend_from_slice(toks);
+        for p in 0..self.cur.loops.min(6) {
+            self.cur.synced[p] = end;
         }
         // SAM: the first prefill is the static corpus (the bench's prompt); later feeds are observed in order.
         if p0 == 0 {
-            self.sam.clear();
-            self.sam.add_static_tokens(toks);
-            self.sam.prime_cursors(toks);
-            self.static_len = toks.len();
+            self.cur.sam.clear();
+            self.cur.sam.add_static_tokens(toks);
+            self.cur.sam.prime_cursors(toks);
+            self.cur.static_len = toks.len();
         } else {
             for (i, &t) in toks.iter().enumerate() {
-                if p0 + i >= self.sam_upto {
-                    self.sam.observe_committed(t);
+                if p0 + i >= self.cur.sam_upto {
+                    self.cur.sam.observe_committed(t);
                 }
             }
         }
-        self.sam_upto = self.sam_upto.max(end);
+        self.cur.sam_upto = self.cur.sam_upto.max(end);
         self.update_think(toks);
     }
 
@@ -1214,7 +1550,7 @@ impl Inkling {
         if s.temp <= 0.0 {
             fed.greedy
         } else {
-            dspark::sample_full_logits(&fed.logits, self.eng.softcap, s.temp, s.top_p, s.top_k, &mut self.rng)
+            dspark::sample_full_logits(&fed.logits, self.eng.softcap, s.temp, s.top_p, s.top_k, &mut self.cur.rng)
         }
     }
 
@@ -1248,7 +1584,7 @@ impl Inkling {
         let mut acc = GenOut::default();
         let mut anchor = anchor;
         loop {
-            let loops = self.loops;
+            let loops = self.cur.loops;
             let (part, ev) = self.gen_once(anchor, max - acc.toks.len(), s, on_token)?;
             acc.loop_toks += part.toks.len() * loops;
             acc.toks.extend_from_slice(&part.toks);
@@ -1262,27 +1598,27 @@ impl Inkling {
             match ev {
                 L17Event::None => break,
                 L17Event::DropTo3L => {
-                    if self.loops > 3 {
+                    if self.cur.loops > 3 {
                         self.set_loops(3);
                     }
-                    self.think.on_depth_switch();
+                    self.cur.think.on_depth_switch();
                 }
                 L17Event::SpikeTo4L => {
-                    if self.think.in_heartbeat {
-                        self.hb_started += 1;
+                    if self.cur.think.in_heartbeat {
+                        self.cur.hb_started += 1;
                     }
                     self.set_loops(self.base_loops);
-                    self.think.on_depth_switch();
+                    self.cur.think.on_depth_switch();
                 }
                 L17Event::WhiteboardSwap | L17Event::GracefulFinish => {
                     if ev == L17Event::WhiteboardSwap {
-                        self.whiteboard_swaps += 1;
+                        self.cur.whiteboard_swaps += 1;
                     } else {
-                        self.graceful_finishes += 1;
+                        self.cur.graceful_finishes += 1;
                     }
-                    let in_think = self.think.in_think;
-                    self.think.reset_wave();
-                    self.think.in_think = in_think;
+                    let in_think = self.cur.think.in_think;
+                    self.cur.think.reset_wave();
+                    self.cur.think.in_think = in_think;
                 }
             }
             if acc.toks.len() >= max {
@@ -1298,24 +1634,24 @@ impl Inkling {
     /// Counts of the L17 controller since the session start (restored with snapshots).
     pub fn l17_counts(&self) -> L17Counts {
         L17Counts {
-            drops: self.think.n_drops,
-            spikes: self.think.n_spikes,
-            hb_started: self.hb_started,
-            hb_ret: self.think.n_hb_ret,
-            hb_pro: self.think.n_hb_pro,
-            whiteboard_swaps: self.whiteboard_swaps,
-            graceful_finishes: self.graceful_finishes,
+            drops: self.cur.think.n_drops,
+            spikes: self.cur.think.n_spikes,
+            hb_started: self.cur.hb_started,
+            hb_ret: self.cur.think.n_hb_ret,
+            hb_pro: self.cur.think.n_hb_pro,
+            whiteboard_swaps: self.cur.whiteboard_swaps,
+            graceful_finishes: self.cur.graceful_finishes,
         }
     }
 
     /// The harness ran a whiteboard wave: `wave_allowed` becomes `waves + 1 < max_waves`.
     pub fn set_waves(&mut self, waves: usize) {
-        self.waves = waves;
+        self.cur.waves = waves;
     }
 
     /// The harness saw a new, non-error tool result (`on_fresh_tool` in the bench).
     pub fn l17_fresh_tool(&mut self) {
-        self.think.on_fresh_tool();
+        self.cur.think.on_fresh_tool();
     }
 
     fn gen_once(
@@ -1326,17 +1662,17 @@ impl Inkling {
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(GenOut, L17Event), String> {
         let p0 = self.fed();
-        let room = self.eng.max_ctx.saturating_sub(p0 + 16 + 64);
+        let room = self.cur.ctx.saturating_sub(p0 + 16 + 64);
         let max = max.min(room);
         if max == 0 {
-            return Err(format!("context full at {p0} of {}", self.eng.max_ctx));
+            return Err(format!("context full at {p0} of {}", self.cur.ctx));
         }
-        self.apply_loops(self.loops);
+        self.apply_loops(self.cur.loops);
         // The anchor was already observed (it is a pending token being continued): re-prime the cursors to just
         // before it, since `generate_spec_dense_varloop` observes its anchor again.
-        if self.sam_upto > p0 {
-            let tail = &self.hist[p0.saturating_sub(64)..p0];
-            self.sam.prime_cursors(tail);
+        if self.cur.sam_upto > p0 {
+            let tail = &self.cur.hist[p0.saturating_sub(64)..p0];
+            self.cur.sam.prime_cursors(tail);
         }
         let t0 = Instant::now();
         let (out, end_pos, pending, steps, ev) = if self.use_dspark {
@@ -1350,7 +1686,7 @@ impl Inkling {
                     basin_cos: p.basin_cos,
                     min_wave_toks: p.min_wave_toks,
                     max_wave_toks: p.max_wave_toks,
-                    wave_allowed: self.waves + 1 < p.max_waves,
+                    wave_allowed: self.cur.waves + 1 < p.max_waves,
                     hb_interval: p.hb_interval,
                     hb_toks: p.hb_toks,
                 },
@@ -1369,7 +1705,7 @@ impl Inkling {
             let (out, st) = dspark::generate_spec_dense_varloop(
                 &self.eng,
                 ds,
-                Some(&mut self.sam),
+                Some(&mut self.cur.sam),
                 p0,
                 anchor,
                 max,
@@ -1377,10 +1713,10 @@ impl Inkling {
                 s.temp,
                 s.top_p,
                 s.top_k,
-                &mut self.rng,
+                &mut self.cur.rng,
                 None,
                 None,
-                Some((cfg, &mut self.think)),
+                Some((cfg, &mut self.cur.think)),
                 |t| on_token(t),
             );
             (out, st.end_pos, st.pending_tok, st.steps, st.l17_event)
@@ -1390,10 +1726,10 @@ impl Inkling {
         };
         let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
         let n_fed = end_pos - p0;
-        self.hist.extend_from_slice(&out[..n_fed]);
-        self.sam_upto = p0 + out.len();
-        for p in 0..self.loops.min(6) {
-            self.synced[p] = end_pos;
+        self.cur.hist.extend_from_slice(&out[..n_fed]);
+        self.cur.sam_upto = p0 + out.len();
+        for p in 0..self.cur.loops.min(6) {
+            self.cur.synced[p] = end_pos;
         }
         let next = if pending.is_none() { Some(self.eng.token_at(end_pos)) } else { None };
         Ok((GenOut { toks: out, end_pos, pending, next, steps, wall_ms, ..Default::default() }, ev))
@@ -1425,7 +1761,7 @@ impl Inkling {
                 cur = if greedy {
                     eng.token_at(pos)
                 } else {
-                    dspark::sample_full_logits(eng.logits(), eng.softcap, s.temp, s.top_p, s.top_k, &mut self.rng)
+                    dspark::sample_full_logits(eng.logits(), eng.softcap, s.temp, s.top_p, s.top_k, &mut self.cur.rng)
                 };
                 out.push(cur);
                 if !on_token(cur) || out.len() >= max {
@@ -1446,7 +1782,7 @@ impl Inkling {
         laps.note(|| format!("pos={}", self.fed()));
         let state = self.eng.snapshot();
         laps.lap("engine");
-        let ds_ctx = self.ds.as_ref().map_or_else(Vec::new, |d| d.save_ctx(self.eng.max_ctx));
+        let ds_ctx = self.ds.as_ref().map_or_else(Vec::new, |d| d.save_ctx(self.cur.ctx));
         laps.lap("dspark");
         laps.note(|| {
             let mb = state.0.len() + state.1.len() + ds_ctx.iter().map(Vec::len).sum::<usize>();
@@ -1454,17 +1790,18 @@ impl Inkling {
         });
         laps.print();
         Snapshot {
+            sid: self.cur.id,
             fed: self.fed(),
-            gen: self.splices.len(),
+            gen: self.cur.splices.len(),
             state,
             ds_first,
             ds_ctx,
-            loops: self.loops,
-            synced: self.synced,
-            think: copy_l17(&self.think),
-            hb_started: self.hb_started,
-            whiteboard_swaps: self.whiteboard_swaps,
-            graceful_finishes: self.graceful_finishes,
+            loops: self.cur.loops,
+            synced: self.cur.synced,
+            think: copy_l17(&self.cur.think),
+            hb_started: self.cur.hb_started,
+            whiteboard_swaps: self.cur.whiteboard_swaps,
+            graceful_finishes: self.cur.graceful_finishes,
         }
     }
 
@@ -1492,33 +1829,37 @@ impl Inkling {
             ds.ingested_pos = s.fed;
             ds.first_ingested_pos = if s.fed == 0 { usize::MAX } else { s.ds_first };
         }
-        self.loops = s.loops;
-        self.synced = s.synced;
+        self.cur.loops = s.loops;
+        self.cur.synced = s.synced;
         self.apply_loops(s.loops);
-        self.think = copy_l17(&s.think);
-        self.hb_started = s.hb_started;
-        self.whiteboard_swaps = s.whiteboard_swaps;
-        self.graceful_finishes = s.graceful_finishes;
-        self.hist.truncate(s.fed);
+        self.cur.think = copy_l17(&s.think);
+        self.cur.hb_started = s.hb_started;
+        self.cur.whiteboard_swaps = s.whiteboard_swaps;
+        self.cur.graceful_finishes = s.graceful_finishes;
+        self.cur.hist.truncate(s.fed);
         self.rebuild_sam();
         Ok(())
     }
 
     fn rebuild_sam(&mut self) {
-        let n = self.hist.len();
-        let st = self.static_len.min(n);
-        self.sam.clear();
-        self.sam.add_static_tokens(&self.hist[..st]);
-        self.sam.prime_cursors(&self.hist[..st]);
-        for &t in &self.hist[st..] {
-            self.sam.observe_committed(t);
+        let n = self.cur.hist.len();
+        let st = self.cur.static_len.min(n);
+        self.cur.sam.clear();
+        self.cur.sam.add_static_tokens(&self.cur.hist[..st]);
+        self.cur.sam.prime_cursors(&self.cur.hist[..st]);
+        for &t in &self.cur.hist[st..] {
+            self.cur.sam.observe_committed(t);
         }
-        self.sam_upto = n;
+        self.cur.sam_upto = n;
     }
 
-    /// Whether `restore` would take `s` as far as splices go: it fails when a splice after it edited before its end.
+    /// Whether `restore` would take `s` as far as sessions and splices go: it fails in another session than the one it
+    /// was taken in, and when a splice after it edited before its end.
     pub fn check_snapshot(&self, s: &Snapshot) -> Result<(), String> {
-        match stale_by(&self.splices, s.gen, s.fed) {
+        if s.sid != self.cur.id {
+            return Err(format!("snapshot of session {} used in session {}", s.sid, self.cur.id));
+        }
+        match stale_by(&self.cur.splices, s.gen, s.fed) {
             Some(at) => Err(format!("snapshot at {} was taken before a splice at {at}: its state is gone", s.fed)),
             None => Ok(()),
         }
@@ -1568,8 +1909,8 @@ impl Inkling {
             return Err("splice: not with the K/V disk tier".into());
         }
         let room = plan.fed_new.max(plan.fed) + 64;
-        if room > self.eng.max_ctx {
-            return Err(format!("context full: {room} > {}", self.eng.max_ctx));
+        if room > self.cur.ctx {
+            return Err(format!("context full: {room} > {}", self.cur.ctx));
         }
         let b_fed = match base {
             Some(s) => {
@@ -1587,14 +1928,14 @@ impl Inkling {
         };
         let seam_end = at + remove + plan.seam;
         let feed: Vec<u32> =
-            self.hist[b_fed..at].iter().chain(insert).chain(&self.hist[at + remove..seam_end]).copied().collect();
+            self.cur.hist[b_fed..at].iter().chain(insert).chain(&self.cur.hist[at + remove..seam_end]).copied().collect();
         let reaches_end = plan.moved() == 0;
         if feed.is_empty() && reaches_end {
             return Err("splice: cuts the end and computes nothing to take the last logits from; rewind instead".into());
         }
         let shift = plan.shift();
         self.eng.reserve(room, true);
-        let (swa_slots, full_slots) = depth_slots(&self.eng, self.loops);
+        let (swa_slots, full_slots) = depth_slots(&self.eng, self.cur.loops);
 
         // 1. Save what the base and the feed overwrite: the moved tail's ring rows and draft context, end states.
         let ring = plan.ring_keep(self.eng.swa_cap.get());
@@ -1638,14 +1979,14 @@ impl Inkling {
                 [0; 6]
             }
         };
-        for p in 1..self.loops.min(6) {
+        for p in 1..self.cur.loops.min(6) {
             if synced_b[p] < b_fed {
                 self.eng.mirror_pass_kv_cs_range(synced_b[p], b_fed - synced_b[p], p - 1, p + 1, true);
             }
         }
 
         // 4. Feed the refed part, the insert and the seam at the current depth.
-        self.apply_loops(self.loops);
+        self.apply_loops(self.cur.loops);
         let fed = if feed.is_empty() { None } else { Some(self.run_prefill(b_fed, &feed, t0)) };
 
         // 5. The moved tail's ring rows and draft context at their new positions; the end states back.
@@ -1671,17 +2012,17 @@ impl Inkling {
         }
 
         // 6. Bookkeeping, as after a prefill of the new history.
-        let removed: Vec<u32> = self.hist.splice(at..at + remove, insert.iter().copied()).collect();
-        self.eng.set_tokens(plan.moved_from, &self.hist[plan.moved_from..]);
+        let removed: Vec<u32> = self.cur.hist.splice(at..at + remove, insert.iter().copied()).collect();
+        self.eng.set_tokens(plan.moved_from, &self.cur.hist[plan.moved_from..]);
         for p in 0..6 {
-            self.synced[p] = if p < self.loops { plan.fed_new } else { synced_b[p] };
+            self.cur.synced[p] = if p < self.cur.loops { plan.fed_new } else { synced_b[p] };
         }
-        if self.static_len > at {
-            self.static_len = if self.static_len >= at + remove { self.static_len - remove + insert.len() } else { at + insert.len() };
+        if self.cur.static_len > at {
+            self.cur.static_len = if self.cur.static_len >= at + remove { self.cur.static_len - remove + insert.len() } else { at + insert.len() };
         }
         self.rebuild_sam();
         self.fix_think(at, insert, &removed);
-        self.splices.push(at);
+        self.cur.splices.push(at);
         Ok(Spliced {
             moved: plan.moved(),
             inserted: insert.len(),
@@ -1707,16 +2048,16 @@ impl Inkling {
     /// `in_think` follows the last marker in the history. A marker after the edit still decides it; otherwise it now
     /// comes from the inserted tokens, or from before the edit when a removed marker decided it.
     fn fix_think(&mut self, at: usize, insert: &[u32], removed: &[u32]) {
-        let after = &self.hist[at + insert.len()..];
+        let after = &self.cur.hist[at + insert.len()..];
         if after.iter().any(|&t| self.think_marker(t).is_some()) {
             return;
         }
         if insert.iter().any(|&t| self.think_marker(t).is_some()) {
             self.update_think(insert);
         } else if removed.iter().any(|&t| self.think_marker(t).is_some()) {
-            let last = self.hist[..at].iter().rev().find_map(|&t| self.think_marker(t));
-            self.think.in_think = last == Some(true);
-            self.think.dyn_scale = 0.0;
+            let last = self.cur.hist[..at].iter().rev().find_map(|&t| self.think_marker(t));
+            self.cur.think.in_think = last == Some(true);
+            self.cur.think.dyn_scale = 0.0;
         }
     }
 }
