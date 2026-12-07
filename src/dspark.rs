@@ -4321,15 +4321,14 @@ pub fn generate_batch_spec_independent(
     )
 }
 
-/// Prefill `ptoks` into sequence `st` (swapped into the engine for it) and into stream `b` of `bds`; returns the first
-/// generated token (at position `ptoks.len()`). The sequence's cache is sized for the whole run (`max_new` tokens and a
-/// verify block past the prompt), so the decode loop never grows a buffer under an unretained command buffer.
+/// Prefill `ptoks` into sequence `st` (swapped into the engine for it) and, with a drafter, into its stream `b`; returns
+/// the first generated token (at position `ptoks.len()`). The sequence's cache is sized for the whole run (`max_new`
+/// tokens and a verify block past the prompt), so the decode loop never grows a buffer under an unretained command buffer.
 #[allow(clippy::too_many_arguments)]
 pub fn prefill_seq_with_bds(
     eng: &mut Engine,
     st: &mut crate::engine::SeqState,
-    ds: &DSpark,
-    bds: &mut BatchDSpark,
+    mut draft: Option<(&DSpark, &mut BatchDSpark)>,
     b: usize,
     ptoks: &[u32],
     max_new: usize,
@@ -4353,12 +4352,14 @@ pub fn prefill_seq_with_bds(
         let t = (total - cur).min(chunk_cap);
         let last = cur + t == total;
         let cb = eng_r.gpu.cmd();
-        eng_r.encode_prefill_with_taps(&cb, cur, t, last, last && temp <= 0.0, Some((&taps, t)));
+        eng_r.encode_prefill_with_taps(&cb, cur, t, last, last && temp <= 0.0, draft.as_ref().map(|_| (&taps, t)));
         cb.commit();
         cb.waitUntilCompleted();
-        let rows: Vec<(usize, usize, usize)> = (0..t).map(|j| (j, b, cur + j)).collect();
-        let frnn: &[(usize, usize)] = if last { &[(t - 1, b)] } else { &[] };
-        bds.ingest_rows(eng_r, ds, &taps, t, &rows, frnn);
+        if let Some((ds, bds)) = draft.as_mut() {
+            let rows: Vec<(usize, usize, usize)> = (0..t).map(|j| (j, b, cur + j)).collect();
+            let frnn: &[(usize, usize)] = if last { &[(t - 1, b)] } else { &[] };
+            bds.ingest_rows(eng_r, ds, &taps, t, &rows, frnn);
+        }
         cur += t;
     }
     let first = if temp <= 0.0 { eng_r.token_at(total) } else { sample_full_logits(eng_r.logits(), eng_r.softcap, temp, top_p, top_k, rng) };
@@ -4368,13 +4369,13 @@ pub fn prefill_seq_with_bds(
 
 /// Several sequences decoding together on one engine: each step one dense verify block holds every active sequence's
 /// anchor and `spec_k` drafts (`B * (spec_k + 1) <= 8` rows), then one command buffer commits each sequence, ingests the
-/// accepted taps into `bds` and drafts the next step for all. `starts[b]` = (prompt length, first token) of sequence `b`
+/// accepted taps into the drafter and drafts the next step for all. Without a drafter each sequence verifies its anchor
+/// alone (one token per sequence per step, `B <= 8` rows). `starts[b]` = (prompt length, first token) of sequence `b`
 /// from `prefill_seq_with_bds`. Returns each sequence's tokens (first token included, up to `max_new`).
 #[allow(clippy::too_many_arguments)]
 pub fn generate_multiseq_spec(
     eng: &Engine,
-    ds: &DSpark,
-    bds: &mut BatchDSpark,
+    mut draft: Option<(&DSpark, &mut BatchDSpark)>,
     seqs: &[crate::engine::SeqState],
     starts: &[(usize, u32)],
     max_new: usize,
@@ -4387,11 +4388,13 @@ pub fn generate_multiseq_spec(
     stop_on_eos: bool,
 ) -> (Vec<Vec<u32>>, BatchSpecStats) {
     let b_len = seqs.len();
-    let k = spec_k.clamp(1, DS_MAX_SPEC);
+    let k = if draft.is_some() { spec_k.clamp(1, DS_MAX_SPEC) } else { 0 };
     let w = k + 1;
     assert!(b_len == starts.len() && b_len * w <= 8, "multi-sequence dense verify holds 8 rows: {b_len} x {w}");
-    let greedy = temp <= 0.0;
-    bds.init_rng(seed.wrapping_add(0x517CC1B727220A95), b_len);
+    eng.ensure_batch(64);
+    let policy = draft.as_ref().map_or(AcceptPolicy::exact(), |d| d.0.accept_policy);
+    let no_drafts = |n: usize| (0..n).map(|_| DraftProposal { tokens: Vec::new(), dists: None }).collect::<Vec<_>>();
+    if let Some((_, bds)) = draft.as_mut() { bds.init_rng(seed.wrapping_add(0x517CC1B727220A95), b_len); }
     let mut ver_rngs: Vec<u64> = (0..b_len)
         .map(|b| seed.wrapping_add((b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ 0xA076_1D64_78BD_642F)
         .collect();
@@ -4403,14 +4406,15 @@ pub fn generate_multiseq_spec(
 
     let t_gen = Instant::now();
     let mut active: Vec<usize> = (0..b_len).filter(|&b| out[b].len() < max_new && !(stop_on_eos && next[b] == eos)).collect();
-    let mut proposals = if active.is_empty() {
-        Vec::new()
-    } else {
-        let p0s: Vec<usize> = active.iter().map(|&b| pos[b]).collect();
-        let anchors: Vec<u32> = active.iter().map(|&b| next[b]).collect();
-        let (p, d_ms) = bds.draft_batch(eng, ds, &active, &p0s, &anchors, k, temp, top_p, top_k);
-        stats.draft_ms += d_ms;
-        p
+    let mut proposals = match draft.as_mut() {
+        Some((ds, bds)) if !active.is_empty() => {
+            let p0s: Vec<usize> = active.iter().map(|&b| pos[b]).collect();
+            let anchors: Vec<u32> = active.iter().map(|&b| next[b]).collect();
+            let (p, d_ms) = bds.draft_batch(eng, ds, &active, &p0s, &anchors, k, temp, top_p, top_k);
+            stats.draft_ms += d_ms;
+            p
+        }
+        _ => no_drafts(active.len()),
     };
     let mut cand = Vec::with_capacity(w);
     while !active.is_empty() {
@@ -4425,7 +4429,7 @@ pub fn generate_multiseq_spec(
         let jobs: Vec<(&crate::engine::SeqState, usize, usize)> = active.iter().map(|&si| (&seqs[si], pos[si], w)).collect();
         let cb = eng.gpu.cmd();
         let e = Enc::new(&cb);
-        eng.encode_verify_tokens_dense_multi(&e, &jobs, true);
+        eng.encode_verify_tokens_dense_multi(&e, &jobs, draft.is_some());
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
@@ -4433,30 +4437,17 @@ pub fn generate_multiseq_spec(
         stats.steps += 1;
         stats.active_stream_steps += cur_b;
         let top = eng.read_verify_topk(cur_b * w);
-        let taps = seqs[active[0]].taps();
 
         // 2. Per-sequence acceptance (greedy: longest draft prefix equal to the target argmax; else exact rejection sampling)
+        //    through the single-stream path's own acceptance
         let mut commits: Vec<(usize, usize, usize)> = Vec::with_capacity(cur_b);
         let mut ingest: Vec<(usize, usize, usize)> = Vec::with_capacity(cur_b * w);
         let mut frnn: Vec<(usize, usize)> = Vec::with_capacity(cur_b);
         let mut next_active: Vec<usize> = Vec::with_capacity(cur_b);
         for (a, &si) in active.iter().enumerate() {
             let rows = &top[a * w..(a + 1) * w];
-            let (n_acc, next_tok) = if greedy {
-                let mut acc = k + 1;
-                let mut bonus = rows[k].ids[0];
-                for j in 0..k {
-                    if proposals[a].tokens[j] != rows[j].ids[0] {
-                        acc = j + 1;
-                        bonus = rows[j].ids[0];
-                        break;
-                    }
-                }
-                (acc, bonus)
-            } else {
-                let o = verify_draft_topk_with_policy_masked(rows, &proposals[a], temp, top_p, top_k, softcap, ds.accept_policy, 0, &mut ver_rngs[si]);
-                (o.n_acc, o.next_token)
-            };
+            let o = verify_draft_topk_with_policy_masked(rows, &proposals[a], temp, top_p, top_k, softcap, policy, 0, &mut ver_rngs[si]);
+            let (n_acc, next_tok) = (o.n_acc, o.next_token);
             stats.drafted_tokens += k;
             stats.accepted_tokens += n_acc - 1;
             let rem = max_new.saturating_sub(out[si].len());
@@ -4490,20 +4481,25 @@ pub fn generate_multiseq_spec(
         let cb = eng.gpu.cmd();
         let e = Enc::new(&cb);
         for &(si, p0, n) in &commits { eng.encode_commit_verify_dense_seq(&e, &seqs[si], p0, n); }
-        if !ingest.is_empty() { bds.encode_ingest_chunk(&e, ds, &taps, 8, &ingest, &frnn); }
         let p0s: Vec<usize> = next_active.iter().map(|&b| pos[b]).collect();
         let anchors: Vec<u32> = next_active.iter().map(|&b| next[b]).collect();
-        if !next_active.is_empty() { bds.encode_draft_batch(&e, eng, ds, &next_active, &p0s, &anchors, k, temp, top_p, top_k); }
+        if let Some((ds, bds)) = draft.as_mut() {
+            if !ingest.is_empty() { bds.encode_ingest_chunk(&e, ds, &seqs[active[0]].taps(), 8, &ingest, &frnn); }
+            if !next_active.is_empty() { bds.encode_draft_batch(&e, eng, ds, &next_active, &p0s, &anchors, k, temp, top_p, top_k); }
+        }
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
         let ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
-        if next_active.is_empty() {
-            stats.commit_ms += ms;
-            proposals.clear();
-        } else {
-            stats.draft_ms += ms;
-            proposals = bds.read_draft_proposals(eng, ds, next_active.len(), k, temp, top_p, top_k);
+        match draft.as_mut() {
+            Some((ds, bds)) if !next_active.is_empty() => {
+                stats.draft_ms += ms;
+                proposals = bds.read_draft_proposals(eng, ds, next_active.len(), k, temp, top_p, top_k);
+            }
+            _ => {
+                stats.commit_ms += ms;
+                proposals = no_drafts(next_active.len());
+            }
         }
         active = next_active;
     }

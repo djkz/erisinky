@@ -28,7 +28,7 @@ commands:
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
   bench             greedy prefill + decode benchmark (supports --fast / --spec / --dspark)
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
-  bench-multiseq    2 sequences through one dense DSpark verify (--prompts FILE: B=1 line 1, B=2 lines 1-2; --check)
+  bench-multiseq    sequences through one dense verify block (--prompts FILE: stream i gets line i; -b 1,2,3; --no-spec; --check)
   check-verify      verify Dense & Sparse small-T (T <= 8) speculative verification parity
   bench-verify      measure Dense & Sparse 128K verification cost curve across T = 1..8
   check-spec        verify 100% lossless bit-exact DSpark speculative decoding on Dense & Sparse
@@ -86,7 +86,7 @@ options:
   --peer-kv STR     auto-peer key=val list (e.g. 'code_18=831', multistream CLI)
   -p, --prompt TEXT prompt text (run/bench/batch/multistream)  -f FILE  read the prompt from a file
   --prompts FILE    file with one prompt per line (batch; bench-batch: stream i gets line i mod n)
-  --check           bench-multiseq: greedy, each stream vs its own single-stream dense DSpark run (first divergence)
+  --check           bench-multiseq: greedy, each stream vs its own single-stream dense run (first divergence)
   -b, --batch N     batch size or comma-separated sweep (e.g. -b 256 or -b 1,16,64,128,256)
   --shared          share prompt prefix KV cache across streams (batch/bench-batch/prof-batch)
   --independent     give each stream its own independent KV cache (bench-batch/prof-batch)
@@ -1297,7 +1297,7 @@ fn main() {
             bench_batch(&o);
         }
         "bench-multiseq" => {
-            o.dspark_on = true;
+            o.dspark_on = !o.no_spec;
             ensure_dspark_if_enabled(&mut o);
             bench_multiseq(&o);
         }
@@ -1739,29 +1739,39 @@ fn bench_batch(o: &Opts) {
     }
 }
 
-/// `bench-multiseq`: B = 1 (prompt line 1) and B = 2 (lines 1-2) decoding through one dense DSpark verify block per step
-/// (`B * (K + 1) <= 8` rows). `--check`: greedy, each stream against its own single-stream dense DSpark run.
+/// `bench-multiseq`: B sequences (stream i: prompt line i mod lines; `-b`, default 1,2) decoding through one dense verify
+/// block per step: with DSpark `B * (K + 1) <= 8` rows, with `--no-spec` one token per stream (`B <= 8` rows).
+/// `--check`: greedy, each stream against its own single-stream dense run (DSpark: `generate_spec_dense` at the same K;
+/// `--no-spec`: the T = 1 verify chain).
 fn bench_multiseq(o: &Opts) {
-    if !o.dspark_on { eprintln!("error: bench-multiseq needs a DSpark drafter (--dspark)"); std::process::exit(1) }
+    let spec = o.dspark_on;
+    if !spec && !o.no_spec { eprintln!("error: no DSpark drafter found (--dspark PATH, or --no-spec)"); std::process::exit(1) }
     let mut eng = Engine::load(&o.model, o.ctx);
     let tk = Tokenizer::load(&eng.g);
     let n = if o.n_set { o.n } else { 256 };
-    let k = if o.spec_k > 0 { o.spec_k } else { 3 };
+    let k = if !spec { 0 } else if o.spec_k > 0 { o.spec_k } else { 3 };
+    let sizes: Vec<usize> = if std::env::args().any(|a| a == "-b" || a == "--batch") {
+        o.batch.split(',').map(|s| s.trim().parse().expect("batch size")).collect()
+    } else { vec![1, 2] };
+    let max_b = sizes.iter().copied().max().unwrap_or(1);
     let lines: Vec<String> = if o.prompts_file.is_empty() { vec![o.prompt.clone()] } else {
         std::fs::read_to_string(&o.prompts_file).expect("read prompts file")
             .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
     };
     if lines.is_empty() { eprintln!("error: no prompts in {}", o.prompts_file); std::process::exit(1) }
-    let prompts: Vec<Vec<u32>> = (0..2).map(|i| {
+    let prompts: Vec<Vec<u32>> = (0..max_b).map(|i| {
         let p = &lines[i % lines.len()];
         tk.encode(&if o.raw { p.clone() } else { first_turn(o, p) }, true)
     }).collect();
     let temp = if o.check || !o.temp_set { 0.0 } else { o.temp };
     let ctx_need = prompts.iter().map(|p| p.len()).max().unwrap() + n + dspark::DS_BLOCK + 16;
     assert!(ctx_need <= o.ctx, "context {} too small for {ctx_need}", o.ctx);
-    let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16)
-        .unwrap_or_else(|e| { eprintln!("error loading DSpark: {e}"); std::process::exit(1) });
-    println!("bench-multiseq (DSpark K={k}): prompts {:?} tok, gen {n} tok/stream, sampling={}{}",
+    let mut ds = if spec {
+        Some(dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16)
+            .unwrap_or_else(|e| { eprintln!("error loading DSpark: {e}"); std::process::exit(1) }))
+    } else { None };
+    println!("bench-multiseq ({}): prompts {:?} tok, gen {n} tok/stream, sampling={}{}",
+             if spec { format!("DSpark K={k}") } else { "no spec, 1 tok/stream/step".into() },
              prompts.iter().map(|p| p.len()).collect::<Vec<_>>(),
              if temp > 0.0 { format!("temp={temp}") } else { "greedy".into() }, if o.check { ", check" } else { "" });
     let dec = |ids: &[u32]| -> String {
@@ -1769,30 +1779,49 @@ fn bench_multiseq(o: &Opts) {
         String::from_utf8_lossy(&bytes).replace('\n', "\\n")
     };
 
-    // --check references: each prompt alone on the existing single-stream dense DSpark path (same K, greedy)
+    // --check references: each prompt alone on the existing single-stream dense path, greedy
     let refs: Vec<Vec<u32>> = if !o.check { Vec::new() } else {
-        (0..2).map(|b| {
-            let mut rng = 42u64;
-            let f = dspark::prefill_dense_with_dspark(&eng, &mut ds, &prompts[b], 0.0, o.top_p, o.top_k, &mut rng);
-            let (toks, st) = dspark::generate_spec_dense(&eng, &mut ds, None, prompts[b].len(), f, n, k, 0.0, o.top_p, o.top_k, &mut rng, |_| true);
-            println!("  single-stream stream {b}: {} tok, E[L]={:.2}, ver {:.2} drf {:.2} ms/step",
-                     toks.len(), st.mean_accept_len(), st.verify_ms / st.steps.max(1) as f64, st.draft_ms / st.steps.max(1) as f64);
-            toks
+        (0..max_b).map(|b| {
+            let p = &prompts[b];
+            if let Some(ds) = ds.as_mut() {
+                let mut rng = 42u64;
+                let f = dspark::prefill_dense_with_dspark(&eng, ds, p, 0.0, o.top_p, o.top_k, &mut rng);
+                let (toks, st) = dspark::generate_spec_dense(&eng, ds, None, p.len(), f, n, k, 0.0, o.top_p, o.top_k, &mut rng, |_| true);
+                println!("  single-stream {b}: {} tok, E[L]={:.2}, ver {:.2} drf {:.2} ms/step",
+                         toks.len(), st.mean_accept_len(), st.verify_ms / st.steps.max(1) as f64, st.draft_ms / st.steps.max(1) as f64);
+                toks
+            } else {
+                eng.reset();
+                eng.reserve(p.len() + n + 16, false);
+                eng.ensure_batch(eng.chunk.min(256));
+                let mut cur = Session::new(&eng, &tk).prefill(p);
+                let mut toks = vec![cur];
+                for pos in p.len()..p.len() + n - 1 {
+                    let (t64, _) = eng.verify_tokens_dense(pos, &[cur], false);
+                    eng.commit_verify_dense(pos, 1);
+                    cur = t64[0].ids[0];
+                    toks.push(cur);
+                }
+                toks
+            }
         }).collect()
     };
 
-    for b_len in [1usize, 2] {
+    for &b_len in &sizes {
+        if b_len * (k + 1) > 8 { println!("  B={b_len} | SKIPPED ({b_len} x {} rows > 8)", k + 1); continue; }
         let mut seqs: Vec<engine::SeqState> = (0..b_len).map(|_| eng.new_seq()).collect();
-        let mut bds = dspark::BatchDSpark::new(&eng, b_len, k, ctx_need);
+        let mut bds = ds.as_ref().map(|_| dspark::BatchDSpark::new(&eng, b_len, k, ctx_need));
         let mut rng = o.seed;
         let t0 = std::time::Instant::now();
         let mut starts = Vec::with_capacity(b_len);
         for b in 0..b_len {
-            let f = dspark::prefill_seq_with_bds(&mut eng, &mut seqs[b], &ds, &mut bds, b, &prompts[b], n, temp, o.top_p, o.top_k, &mut rng);
+            let draft = ds.as_ref().zip(bds.as_mut());
+            let f = dspark::prefill_seq_with_bds(&mut eng, &mut seqs[b], draft, b, &prompts[b], n, temp, o.top_p, o.top_k, &mut rng);
             starts.push((prompts[b].len(), f));
         }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let (outs, st) = dspark::generate_multiseq_spec(&eng, &ds, &mut bds, &seqs, &starts, n, k, temp, o.top_p, o.top_k, o.seed, tk.eos, false);
+        let draft = ds.as_ref().zip(bds.as_mut());
+        let (outs, st) = dspark::generate_multiseq_spec(&eng, draft, &seqs, &starts, n, k, temp, o.top_p, o.top_k, o.seed, tk.eos, false);
         let steps = st.steps.max(1) as f64;
         println!(
             "  B={b_len} | E[L]={:4.2} (acc {:4.1}%) | {:5} tok in {:3} steps ({:6.2} ms/step) -> {:6.1} tok/s ({:5.1}/stream) | ver {:5.2} drf {:5.2} ms/step | prefill {:.0} ms",
