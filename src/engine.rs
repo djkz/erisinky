@@ -613,6 +613,7 @@ impl SeqState {
         let p = self.toks.contents().as_ptr() as *mut i32;
         for (i, &t) in toks.iter().enumerate() { unsafe { *p.add(start + i) = t as i32; } }
     }
+    pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
 }
 
 /// One sequence's rows in a dense verify block: its state and verify buffers, first position, token count, first block row.
@@ -4507,6 +4508,15 @@ impl Engine {
         e.buf(&vb.swa_ver, 0, 8);
         let sa = SwaCommitDenseArgs { p0: p0 as u32, n_acc: n_acc as u32, swa_cap: st.swa_cap.get() as u32, pad0: 0 };
         self.go(e, C_KVPREP, "k_swa_commit_dense", &sa, (n_acc, NKV, n_swa), 128);
+    }
+
+    /// The greedy token of verify block row `row` (the first id of its top-64, as greedy acceptance takes it) into
+    /// `st.toks[dst]`, on the GPU: the next step's anchor without a CPU round trip.
+    pub fn encode_verify_top1_to_seq(&self, e: &Enc, row: usize, st: &SeqState, dst: usize) {
+        let b = self.ba.get();
+        e.buf(&st.toks, 0, 8);
+        let bc = BufCopyArgs { a_off: b.ver_topk + (row * 128 + 64) as u32, ext_off: dst as u32, n: 1, to_a: 0 };
+        self.go(e, C_ARGMAX, "k_buf_copy_f32", &bc, (1, 1, 1), 32);
     }
 
     /// Commit `n_acc` (`1 <= n_acc <= T`) accepted tokens after `verify_tokens_dense(p0, toks)`:

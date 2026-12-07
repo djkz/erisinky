@@ -4369,9 +4369,9 @@ pub fn prefill_seq_with_bds(
 
 /// Several sequences decoding together on one engine: each step one dense verify block holds every active sequence's
 /// anchor and `spec_k` drafts (`B * (spec_k + 1) <= 8` rows), then one command buffer commits each sequence, ingests the
-/// accepted taps into the drafter and drafts the next step for all. Without a drafter each sequence verifies its anchor
-/// alone (one token per sequence per step, `B <= 8` rows). `starts[b]` = (prompt length, first token) of sequence `b`
-/// from `prefill_seq_with_bds`. Returns each sequence's tokens (first token included, up to `max_new`).
+/// accepted taps into the drafter and drafts the next step for all. Without a drafter: `generate_multiseq_plain`.
+/// `starts[b]` = (prompt length, first token) of sequence `b` from `prefill_seq_with_bds`. Returns each sequence's tokens
+/// (first token included, up to `max_new`).
 #[allow(clippy::too_many_arguments)]
 pub fn generate_multiseq_spec(
     eng: &Engine,
@@ -4387,6 +4387,9 @@ pub fn generate_multiseq_spec(
     eos: u32,
     stop_on_eos: bool,
 ) -> (Vec<Vec<u32>>, BatchSpecStats) {
+    if draft.is_none() {
+        return generate_multiseq_plain(eng, seqs, starts, max_new, temp, top_p, top_k, seed, eos, stop_on_eos);
+    }
     let b_len = seqs.len();
     let k = if draft.is_some() { spec_k.clamp(1, DS_MAX_SPEC) } else { 0 };
     let w = k + 1;
@@ -4502,6 +4505,87 @@ pub fn generate_multiseq_spec(
             }
         }
         active = next_active;
+    }
+    stats.gen_time_ms = t_gen.elapsed().as_secs_f64() * 1e3;
+    (out, stats)
+}
+
+/// `generate_multiseq_spec` without a drafter: each sequence verifies its anchor alone (one row per sequence, `B <= 8`).
+/// One command buffer per step verifies every active sequence, commits its row and, greedy, copies the row's top token
+/// into the sequence's next position on the GPU, so the next step needs nothing from the CPU and two steps stay in
+/// flight, as the single decode does (one commit and one wait per step). Sampled, the step waits and the CPU samples
+/// each row's top-64 as the single-stream acceptance does.
+#[allow(clippy::too_many_arguments)]
+fn generate_multiseq_plain(
+    eng: &Engine,
+    seqs: &[crate::engine::SeqState],
+    starts: &[(usize, u32)],
+    max_new: usize,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    seed: u64,
+    eos: u32,
+    stop_on_eos: bool,
+) -> (Vec<Vec<u32>>, BatchSpecStats) {
+    let b_len = seqs.len();
+    assert!(b_len == starts.len() && (1..=8).contains(&b_len), "multi-sequence dense verify holds 8 rows: {b_len}");
+    eng.ensure_batch(64);
+    let greedy = temp <= 0.0;
+    let depth = if greedy { 2 } else { 1 };
+    let softcap = eng.effective_decode_softcap();
+    let mut ver_rngs: Vec<u64> = (0..b_len)
+        .map(|b| seed.wrapping_add((b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ 0xA076_1D64_78BD_642F)
+        .collect();
+    let no_draft = DraftProposal { tokens: Vec::new(), dists: None };
+    let mut out: Vec<Vec<u32>> = starts.iter().map(|&(_, f)| vec![f]).collect();
+    // next position to verify per sequence and its tokens emitted or in flight, both advanced when a step is encoded
+    let mut pos: Vec<usize> = starts.iter().map(|s| s.0).collect();
+    let mut queued: Vec<usize> = vec![1; b_len];
+    let mut done: Vec<bool> = (0..b_len).map(|b| max_new <= 1 || (stop_on_eos && out[b][0] == eos)).collect();
+    for b in 0..b_len { seqs[b].set_tokens(pos[b], &[out[b][0]]); }
+    let mut stats = BatchSpecStats { batch_size: b_len, spec_k: 0, gen_tokens: b_len, ..Default::default() };
+
+    let t_gen = Instant::now();
+    let mut inflight: std::collections::VecDeque<(Vec<(usize, usize)>, crate::metal::CmdBuf)> = Default::default();
+    loop {
+        while inflight.len() < depth {
+            let rows: Vec<(usize, usize)> = (0..b_len).filter(|&b| !done[b] && queued[b] < max_new).map(|b| (b, pos[b])).collect();
+            if rows.is_empty() { break; }
+            let jobs: Vec<(&crate::engine::SeqState, usize, usize)> = rows.iter().map(|&(b, p)| (&seqs[b], p, 1)).collect();
+            let cb = eng.gpu.cmd();
+            let e = Enc::new(&cb);
+            eng.encode_verify_tokens_dense_multi(&e, &jobs, false);
+            for (a, &(b, p)) in rows.iter().enumerate() {
+                eng.encode_commit_verify_dense_seq(&e, &seqs[b], p, 1);
+                if greedy { eng.encode_verify_top1_to_seq(&e, a, &seqs[b], p + 1); }
+            }
+            e.end();
+            cb.commit();
+            for &(b, _) in &rows { pos[b] += 1; queued[b] += 1; }
+            inflight.push_back((rows, cb));
+        }
+        let Some((rows, cb)) = inflight.pop_front() else { break };
+        cb.waitUntilCompleted();
+        stats.verify_ms += (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+        stats.steps += 1;
+        stats.active_stream_steps += rows.len();
+        // sampled: one step in flight, so the block's top-64 rows are still this step's
+        let top = if greedy { Vec::new() } else { eng.read_verify_topk(rows.len()) };
+        for (a, &(b, p)) in rows.iter().enumerate() {
+            // a step encoded before the sequence's end of stream was seen
+            if done[b] { continue; }
+            let tok = if greedy {
+                seqs[b].token_at(p + 1)
+            } else {
+                let o = verify_draft_topk_with_policy_masked(&top[a..a + 1], &no_draft, temp, top_p, top_k, softcap, AcceptPolicy::exact(), 0, &mut ver_rngs[b]);
+                seqs[b].set_tokens(p + 1, &[o.next_token]);
+                o.next_token
+            };
+            out[b].push(tok);
+            stats.gen_tokens += 1;
+            if (stop_on_eos && tok == eos) || out[b].len() >= max_new { done[b] = true; }
+        }
     }
     stats.gen_time_ms = t_gen.elapsed().as_secs_f64() * 1e3;
     (out, stats)
