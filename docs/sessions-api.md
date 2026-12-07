@@ -18,13 +18,18 @@ every existing call acts on it. With one session the API behaves exactly as befo
   - One job runs `generate` on that session: the single path, with DSpark when the policy has it.
   - Two to eight jobs at the same depth decode one token per session per step through
     `encode_verify_tokens_dense_multi`, without a drafter. Greedy keeps two steps in flight.
+  - With think steering on (coda, dyn_think), each session's row takes its own scale, masked by its own tokens, and
+    every token updates that session's `think` state as `generate` does (`dspark::DynThink`, one implementation for
+    both). A step's scales follow the step before, so one step is on the GPU at a time; the next is encoded meanwhile
+    as if no session stops and no scale changes, and encoded again when one does.
   - A session stops at EOS, at `max`, or when `on_token` returns false.
   - It returns one `GenOut` per job, with the same anchor, pending and next convention as `generate`. A session that
-    stopped while its next step was already on the GPU had its last token fed by that step: it reports
-    `pending: None, next: Some(_)`.
+    stopped while its next step was already on the GPU (greedy, no steering) had its last token fed by that step: it
+    reports `pending: None, next: Some(_)`.
   - It refuses (`Err`, never the engine's abort):
     - while the engine runs a feature the multi verify does not (`Engine::multi_verify_blocker`, checked at the jobs'
-      depth): LoopCD, coda or dyn_think steering, an adapter (persona), an expert budget, sticky routing;
+      depth): LoopCD-Logits or -Adaptive (`loopcd_adapt`; the default's `loopcd:0.25` is LoopCD-Hidden and runs), an
+      adapter (persona), an expert budget, sticky routing;
     - sessions at different depths;
     - more than 8 jobs;
     - while a query capture is armed.
@@ -53,7 +58,7 @@ every existing call acts on it. With one session the API behaves exactly as befo
 | `capture_tail` (engine `qcap`) | not per session | `switch` and `step_many` refuse while armed |
 | engine K/V disk tier | not per session | `new_session` and `switch` refuse while it is on |
 | engine persona hook (adapter) | engine-global | not swapped by the API; the harness swaps it (`set_adapter`) |
-| `think_steer_scales` | nothing to carry | `generate` sets them from `think` at its start and zeroes them at its end |
+| `think_steer_scales` | nothing to carry | `generate` sets them from `think` at its start and zeroes them at its end; `step_many` sets one per block row from each session's `think` and zeroes them at its end |
 | AdaptiveK, K0 tap ring, draft scratch | nothing to carry | local to one `generate` call |
 | DSpark shortlist | shared | the API never sets it |
 
@@ -65,6 +70,11 @@ every existing call acts on it. With one session the API behaves exactly as befo
 - Sampled `step_many` draws from each row's top 64, as the batched path does. `generate` draws from the full logits.
 - Without DSpark, `generate` runs the plain decode (`eng.step`). `step_many` runs the dense verify. check-spec counts
   those as different kernels, so with no drafter the two may diverge late. With DSpark, both are the dense verify.
+  The plain decode also has no think steering: without DSpark, `generate` ignores dyn_think.
+- dyn_think follows step boundaries: `generate` with DSpark retunes after each draft chain, `step_many` after each
+  token. The same session can differ between the two once a scale changes inside a chain.
+- `step_many` keeps only the dyn_think fields of `think` (`in_think`, ring, seen, scale), not the `+l17_ctrl`
+  controller (EMAs, stay counters, events). With steering off it keeps `in_think` from the fed tokens, as before.
 
 ## Checks
 
@@ -85,6 +95,22 @@ On the GPU (`M`, `D`, `P` as in the multiseq runs; `A0` is `api_ab` built from d
 | `bench-sessions ... -b 2 -n 128 --policy 4L+ws5p+dspark+loopcd:0.25+dyn_think` | (b) refused (LoopCD); (a) identical to the same turns alone (per-session dyn_think state); generate vs in turns may diverge (dyn_think follows step boundaries) |
 
 These runs do not exercise sampled `step_many` or its refusal of sessions at different depths.
+
+### Branch `multi-policy`: the default policy batches
+
+Without the GPU: the release build, its examples and `inkarus-engine-inkling` (pointed at this tree) compile; clippy
+has no new warnings; the unit tests pass (`dyn_think_scale_follows_the_ring`, the `api` tests).
+
+On the GPU (`S` this tree, `S0` the `sessions` worktree at 001d20b):
+
+| Command | Expect |
+|---|---|
+| `check-spec -m $M --dspark $D` | bit-exact (the single verify's steering encodes the same commands) |
+| `api_ab` from 001d20b twice, then from this tree; stdout, `(ms N)` stripped, diffed | the two base runs agree; this tree's run agrees with them (`DynThink` in `generate_spec_dense_varloop` is the same operations in the same order) |
+| `bench-sessions -m $M --no-spec -b 3 -n 512 --prompts $P --policy 4L+ws5p+dyn_think` | (b) batched part identical to the T=1 chain; the prompts' line shows how many T=1 steps were steered (0 everywhere: the run did not reach a steered stretch, raise `-n`) |
+| same with `--policy 4L+ws5p+loopcd:0.25+dyn_think` | the same, with LoopCD-Hidden |
+| `bench-sessions -m $M --dspark $D --spec-k 3 -b 3 -n 512 --prompts $P --policy 4L+ws5p+dspark+loopcd:0.25+dyn_think` | (b) no longer refused; batched part identical to the T=1 chain; the tail (alone on DSpark) and generate vs T=1 may diverge (step boundaries) |
+| `bench-sessions ... -b 2`, `-b 3`, `-b 4`, `-n 256`, the default policy and `--policy 4L+ws5p+dspark` | speed: B=1 is `alone, generate` (DSpark) and `T=1 chain`; B=2..4 is (b); the second policy gives the cost of steering (one step on the GPU, the next encoded meanwhile) |
 
 ## Inkarus side (design only)
 
@@ -116,10 +142,8 @@ These runs do not exercise sampled `step_many` or its refusal of sessions at dif
   - `splice` picks its base among all marks with `check_snapshot`, which now also rejects another session's marks. So
     the shared mark map stays correct, but a per-session map is cheaper to search.
 - **Policy.**
-  - The default `4L+ws5p+dspark+loopcd:0.25+dyn_think` cannot batch: `step_many` refuses LoopCD and dyn_think.
-  - Options: run batched roles under `4L+ws5p+dspark`, which costs an accuracy eval, or extend the multi verify.
-    `think_steer_scales` is already one scale per block row, so per-row dyn_think may be cheap; LoopCD needs an
-    amateur pass per row.
+  - The default `4L+ws5p+dspark+loopcd:0.25+dyn_think` batches (branch `multi-policy`): dyn_think per row, and
+    `loopcd:0.25` is LoopCD-Hidden, which is per row already. `loopcd_adapt` (LoopCD-Adaptive) is still refused.
   - L17 depth changes split a batch, because sessions must share a depth. Batched roles should run at a fixed depth,
     or the scheduler should group by depth.
 - **Kernel (one core thread owns the model).** Roles become sessions, not asides. Today an aside marks main (about
