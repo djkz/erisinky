@@ -15,6 +15,7 @@ use crate::engine::{slot_of, Engine, SeqState, ThinkSteerCfg, VerifyMoeOpt, E, E
 use crate::kv_share::{self, ZeroRopeKvCache};
 use crate::loopcd::LoopCdCfg;
 use crate::metal::{Buf, CmdBuf, Enc};
+use crate::persona::PersonaHook;
 use crate::spec::{verify_draft_topk_with_policy_masked, AcceptPolicy, DraftProposal, DualSamDrafter};
 use crate::tokenizer::Tokenizer;
 use objc2::runtime::ProtocolObject;
@@ -533,9 +534,13 @@ fn many_tail(toks: &[u32], fed: usize, p0: usize) -> (usize, Option<u32>) {
 /// `generate_spec_dense_varloop` does (one token per step). A step's scales follow the step before, so one step is on
 /// the GPU at a time; the next is encoded meanwhile as if no sequence stops and no scale changes, and encoded again
 /// when one does.
+///
+/// `hooks[b]`: the adapter hook sequence `b` computes under, or none.
+#[allow(clippy::too_many_arguments)]
 fn decode_many(
     eng: &Engine,
     seqs: &[&SeqState],
+    hooks: &[Option<&PersonaHook>],
     starts: &[(usize, u32, usize)],
     s: &Sampling,
     keep: &mut dyn FnMut(usize, u32) -> bool,
@@ -543,7 +548,7 @@ fn decode_many(
     mut think: Option<(&ThinkSteerCfg, &mut [DynThink])>,
 ) -> Vec<ManyOut> {
     let n = seqs.len();
-    assert!(n == starts.len() && n == rngs.len() && (1..=8).contains(&n), "decode_many: {n} sequences");
+    assert!(n == starts.len() && n == rngs.len() && n == hooks.len() && (1..=8).contains(&n), "decode_many: {n} sequences");
     assert!(think.as_ref().is_none_or(|t| t.1.len() == n), "decode_many: a think state per sequence");
     let greedy = s.temp <= 0.0;
     let steered = think.is_some();
@@ -576,9 +581,10 @@ fn decode_many(
             eng.think_steer_scales.set(sc.map(f32::from_bits));
         }
         let jobs: Vec<(&SeqState, usize, usize)> = rows.iter().map(|&(b, p)| (seqs[b], p, 1)).collect();
+        let row_hooks: Vec<Option<&PersonaHook>> = rows.iter().map(|&(b, _)| hooks[b]).collect();
         let cb = eng.gpu.cmd();
         let e = Enc::new(&cb);
-        eng.encode_verify_tokens_dense_multi(&e, &jobs, false);
+        eng.encode_verify_tokens_dense_multi_hooks(&e, &jobs, &row_hooks, false);
         for (a, &(b, p)) in rows.iter().enumerate() {
             eng.encode_commit_verify_dense_seq(&e, seqs[b], p, 1);
             if greedy {
@@ -1185,8 +1191,10 @@ impl Inkling {
     /// - One job: that session alone on the single path, `generate` (DSpark when the policy has it).
     /// - Several (at most 8, all at the same depth): one token per session per step through one multi-sequence dense
     ///   verify block, no drafter; greedy keeps two steps in flight. Refused while the engine runs a feature that
-    ///   verify does not (`Engine::multi_verify_blocker`: LoopCD-Logits, an adapter, an expert budget) or a query
-    ///   capture is armed.
+    ///   verify does not (`Engine::multi_verify_blocker`: LoopCD-Logits, an expert budget) or a query capture is
+    ///   armed.
+    /// - Every session computes under the engine's adapter hook (`Engine::persona`), if any; `step_many_with` gives
+    ///   each its own.
     /// - With think steering (coda, dyn_think), each session's rows take its own scale and every token updates its own
     ///   `think` state as `generate` does, one token per step: the same tokens as that session's T = 1 verify chain
     ///   with dyn_think. One step is on the GPU at a time (the next is encoded meanwhile), so a stop is never fed by a
@@ -1200,6 +1208,56 @@ impl Inkling {
     pub fn step_many(
         &mut self,
         jobs: &[(SessionId, u32)],
+        max: usize,
+        s: &Sampling,
+        on_token: &mut dyn FnMut(SessionId, u32) -> bool,
+    ) -> Result<Vec<GenOut>, String> {
+        self.step_many_in(jobs, None, max, s, on_token)
+    }
+
+    /// `step_many` with each job's adapter: `(session, anchor, hook)`, the session computing under `hook` (a LoRA
+    /// persona hook kept outside the engine, as a harness's adapter pool keeps them) or under none. Each session's
+    /// tokens are those of its T = 1 verify chain under its own hook. Sessions under the same hook, placed next to
+    /// each other, share its dispatches.
+    ///
+    /// Refused (`Err`, before anything runs) besides as `step_many`:
+    /// - while the engine holds a hook (`Engine::persona`): every hook is passed per job (take the engine's out);
+    /// - one job with a hook: one job runs `generate`, which computes under the engine's hook (put it there and call
+    ///   `step_many`);
+    /// - a hook that merges a router LoRA in a block with another hook or none: the multi verify routes all of a
+    ///   block's rows in one dispatch, under one parameter buffer.
+    pub fn step_many_with(
+        &mut self,
+        jobs: &[(SessionId, u32, Option<&PersonaHook>)],
+        max: usize,
+        s: &Sampling,
+        on_token: &mut dyn FnMut(SessionId, u32) -> bool,
+    ) -> Result<Vec<GenOut>, String> {
+        if self.eng.persona.borrow().is_some() {
+            return Err("step_many_with: the engine holds an adapter hook; take it out and pass it per job".into());
+        }
+        if let [(_, _, Some(_))] = jobs {
+            return Err("step_many_with: one job runs `generate`, under the engine's hook: put it there and call `step_many`".into());
+        }
+        let hooks: Vec<Option<&PersonaHook>> = jobs.iter().map(|j| j.2).collect();
+        let ptr = |h: &Option<&PersonaHook>| h.map(|h| h as *const PersonaHook);
+        if hooks.iter().any(|h| ptr(h) != ptr(&hooks[0])) {
+            if let Some(h) = hooks.iter().flatten().find(|h| h.merges_router()) {
+                return Err(format!(
+                    "step_many_with: adapter `{}` merges a router LoRA, which batches with no other adapter (the multi verify routes a block's rows together)",
+                    h.ad0.name
+                ));
+            }
+        }
+        let ids: Vec<(SessionId, u32)> = jobs.iter().map(|j| (j.0, j.1)).collect();
+        self.step_many_in(&ids, Some(&hooks), max, s, on_token)
+    }
+
+    /// `step_many` with the jobs' hooks (`None`: every job under the engine's).
+    fn step_many_in(
+        &mut self,
+        jobs: &[(SessionId, u32)],
+        hooks: Option<&[Option<&PersonaHook>]>,
         max: usize,
         s: &Sampling,
         on_token: &mut dyn FnMut(SessionId, u32) -> bool,
@@ -1265,7 +1323,9 @@ impl Inkling {
                 self.eng.ensure_verify_buf_of(st);
             }
             let think = steered.then_some((&ts_cfg, &mut thinks[..]));
-            decode_many(&self.eng, &seqs, &starts, s, &mut |b, t| on_token(jobs[b].0, t) && t != eos, &mut rngs, think)
+            let slot = self.eng.persona.borrow();
+            let hooks = hooks.map_or_else(|| vec![slot.as_ref(); jobs.len()], <[_]>::to_vec);
+            decode_many(&self.eng, &seqs, &hooks, &starts, s, &mut |b, t| on_token(jobs[b].0, t) && t != eos, &mut rngs, think)
         };
         let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
         let mut res = Vec::with_capacity(jobs.len());
