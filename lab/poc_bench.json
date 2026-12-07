@@ -1,0 +1,106 @@
+{
+  "train": [
+    {
+      "id": "lcb_E0_3811",
+      "category": "code",
+      "split": "train",
+      "difficulty": "easy",
+      "prompt": "Solve this competitive programming problem in Python 3. Return a clean, complete solution. Title: reverse-degree-of-a-string Given a string s, calculate its reverse degree. The reverse degree is calculated as follows: For each character, multiply its position in the reversed alphabet ('a' = 26, 'b' = 25, ..., 'z' = 1) with its position in the string (1-indexed). Sum these products for all characters in the string. Return the reverse degree of s. Example 1: Input: s = \"abc\" Output: 148 Explanation: Letter Index in Reversed Alphabet Index in String Product 'a' 26 1 26 'b' 25 2 50 'c' 24 3 72 The reversed degree is 26 + 50 + 72 = 148. Example 2: Input: s = \"zaza\" Output: 160 Explanation: Letter Index in Reversed Alphabet Index in String Product 'z' 1 1 1 'a' 26 2 52 'z' 1 3 3 'a' 26 4 104 The reverse degree is 1 + 52 + 3 + 104 = 160. Constraints: 1 <= s.length <= 1000 s contains only lowercase English letters. Starter code: ```python class Solution: def reverseDegree(self, s: str) -> int: ```",
+      "check_type": "lcb"
+    },
+    {
+      "id": "lcb_M0_3737",
+      "category": "code",
+      "split": "train",
+      "difficulty": "medium",
+      "prompt": "Solve this competitive programming problem in Python 3. Return a clean, complete solution. Title: paint-house-iv You are given an even integer n representing the number of houses arranged in a straight line, and a 2D array cost of size n x 3, where cost[i][j] represents the cost of painting house i with color j + 1. The houses will look beautiful if they satisfy the following conditions: No two adjacent houses are painted the same color. Houses equidistant from the ends of the row are not painted the same color. For example, if n = 6, houses at positions (0, 5), (1, 4), and (2, 3) are considered equidistant. Return the minimum cost to paint the houses such that they look beautiful. Example 1: Input: n = 4, cost = [[3,5,7],[6,2,9],[4,8,1],[7,3,5]] Output: 9 Explanation: The optimal painting sequence is [1, 2, 3, 2] with corresponding costs [3, 2, 1, 3]. This satisfies the following conditions: No adjacent houses have the same color. Houses at positions 0 and 3 (equidistant from the ends) are not painted the same color (1 != 2). Houses at positions 1 and 2 (equidistant from the ends) are not painted the same color (2 != 3). The minimum cost to paint the houses so that they look beautiful is 3 + 2 + 1 + 3 = 9. Example 2: Input: n = 6, cost = [[2,4,6],[5,3,8],[7,1,9],[4,6,2],[3,5,7],[8,2,4]] Output: 18 Explanation: The optimal painting sequence is [1, 3, 2, 3, 1, 2] with corresponding costs [2, 8, 1, 2, 3, 2]. This satisfies the following conditions: No adjacent houses have the same color. Houses at positions 0 and 5 (equidistant from the ends) are not painted the same color (1 != 2). Houses at positions 1 and 4 (equidistant from the ends) are not painted the same color (3 != 1). Houses at positions 2 and 3 (equidistant from the ends) are not painted the same color (2 != 3). The minimum cost to paint the houses so that they look beautiful is 2 + 8 + 1 + 2 + 3 + 2 = 18. Constraints: 2 <= n <= 10^5 n is even. cost.length == n cost[i].length == 3 0 <= cost[i][j] <= 10^5 Starter code: ```python class Solution: def minCost(self, n: int, cost: List[List[int]]) -> int: ```",
+      "check_type": "lcb"
+    },
+    {
+      "id": "m500_L3_0",
+      "category": "math",
+      "split": "train",
+      "difficulty": "L3",
+      "answer": "56",
+      "prompt": "Solve the following math problem step by step and put your final answer in \\boxed{}. Recently, Frank took a one-hundred question aptitude test where each correct answer scored $5$ points, each incorrect answer scored $-2$ points, and each question not answered scored zero points. Frank answered $80$ questions and scored $232$ points. How many questions did he answer correctly?",
+      "check_type": "math_exact"
+    },
+    {
+      "id": "m500_L5_0",
+      "category": "math",
+      "split": "train",
+      "difficulty": "L5",
+      "answer": "160",
+      "prompt": "Solve the following math problem step by step and put your final answer in \\boxed{}. Five points $A$, $B$, $C$, $D$, and $O$ lie on a flat field. $A$ is directly north of $O$, $B$ is directly west of $O$, $C$ is directly south of $O$, and $D$ is directly east of $O$. The distance between $C$ and $D$ is 140 m. A hot-air balloon is positioned in the air at $H$ directly above $O$. The balloon is held in place by four ropes $HA$, $HB$, $HC$, and $HD$. Rope $HC$ has length 150 m and rope $HD$ has length 130 m. [asy] size(250); pair A, B, C, D, O, H, W, X, Y, Z; O=(0,0); A=(1,1); D=(1.5,-.3); B=(-1.5,.3); C=(-1,-1); H=(0,2.5); W=(5/3)*(A+D); X=(5/3)*(A+B); Y=(-1)*(W); Z=(-1)*(X); draw(W--X--Y--Z--W); draw(A--C); draw(B--D); draw(O--H, linewidth(1)); draw(A--H, dashed); draw(B--H, dashed); draw(C--H, dashed); draw(D--H, dashed); dot(A); dot(B); dot(C); dot(D); dot(O); dot(H); label(\"A\", A, NE); label(\"B\", B, SW); label(\"C\", C, SE); label(\"D\", D, NE); label(\"O\", O, SE); label(\"H\", H, NW); [/asy] To reduce the total length of rope used, rope $HC$ and rope $HD$ are to be replaced by a single rope $HP$ where $P$ is a point on the straight line between $C$ and $D$. (The balloon remains at the same position $H$ above $O$ as described above.) Determine the greatest length of rope that can be saved.",
+      "check_type": "math_exact"
+    },
+    {
+      "id": "dom_train_rust_duration",
+      "category": "domain",
+      "split": "train",
+      "difficulty": "medium",
+      "prompt": "Write a Rust function `pub fn parse_duration(s: &str) -> Result<std::time::Duration, String>` that parses compound durations like '1h30m', '45s', '2m5s', '500ms', '1h250ms', rejects empty strings, duplicate or out-of-order units, negative numbers, overflow, and trailing garbage with clear error messages, and includes a `#[cfg(test)]` module with 6 unit tests covering valid and invalid edge cases.",
+      "check_type": "rust_compile_test"
+    },
+    {
+      "id": "dom_train_metal_roofline",
+      "category": "domain",
+      "split": "train",
+      "difficulty": "medium",
+      "prompt": "An Apple Silicon GPU has 546 GB/s unified memory bandwidth and 48 MB L2 cache. A 24-layer looped MoE runs 6 prelude layers, 4 passes over 12 loop layers, and 6 coda layers (60 layer visits total). Each layer has 30.1 MB of dense weights and 128 experts of 5.81 MB each; a 5-token verify step touches 23 unique experts per layer and reads 492 MB for lm_head plus 0.88 GB of KV cache. Calculate the exact total memory traffic per verify step in GB, the theoretical max steps/sec at 80% effective bus efficiency, and the effective tok/s if mean accepted tokens per step is 3.8. Show all intermediate arithmetic clearly.",
+      "check_type": "numeric_rubric"
+    }
+  ],
+  "holdout": [
+    {
+      "id": "lcb_E1_3753",
+      "category": "code",
+      "split": "holdout",
+      "difficulty": "easy",
+      "prompt": "Solve this competitive programming problem in Python 3. Return a clean, complete solution. Title: maximum-difference-between-even-and-odd-frequency-i You are given a string s consisting of lowercase English letters. Your task is to find the maximum difference between the frequency of two characters in the string such that: One of the characters has an even frequency in the string. The other character has an odd frequency in the string. Return the maximum difference, calculated as the frequency of the character with an odd frequency minus the frequency of the character with an even frequency. Example 1: Input: s = \"aaaaabbc\" Output: 3 Explanation: The character 'a' has an odd frequency of 5, and 'b' has an even frequency of 2. The maximum difference is 5 - 2 = 3. Example 2: Input: s = \"abcabcab\" Output: 1 Explanation: The character 'a' has an odd frequency of 3, and 'c' has an even frequency of 2. The maximum difference is 3 - 2 = 1. Constraints: 3 <= s.length <= 100 s consists only of lowercase English letters. s contains at least one character with an odd frequency and one with an even frequency. Starter code: ```python class Solution: def maxDifference(self, s: str) -> int: ```",
+      "check_type": "lcb"
+    },
+    {
+      "id": "lcb_M1_3779",
+      "category": "code",
+      "split": "holdout",
+      "difficulty": "medium",
+      "prompt": "Solve this competitive programming problem in Python 3. Return a clean, complete solution. Title: eat-pizzas You are given an integer array pizzas of size n, where pizzas[i] represents the weight of the i^th pizza. Every day, you eat exactly 4 pizzas. Due to your incredible metabolism, when you eat pizzas of weights W, X, Y, and Z, where W <= X <= Y <= Z, you gain the weight of only 1 pizza! On odd-numbered days (1-indexed), you gain a weight of Z. On even-numbered days, you gain a weight of Y. Find the maximum total weight you can gain by eating all pizzas optimally. Note: It is guaranteed that n is a multiple of 4, and each pizza can be eaten only once. Example 1: Input: pizzas = [1,2,3,4,5,6,7,8] Output: 14 Explanation: On day 1, you eat pizzas at indices [1, 2, 4, 7] = [2, 3, 5, 8]. You gain a weight of 8. On day 2, you eat pizzas at indices [0, 3, 5, 6] = [1, 4, 6, 7]. You gain a weight of 6. The total weight gained after eating all the pizzas is 8 + 6 = 14. Example 2: Input: pizzas = [2,1,1,1,1,1,1,1] Output: 3 Explanation: On day 1, you eat pizzas at indices [4, 5, 6, 0] = [1, 1, 1, 2]. You gain a weight of 2. On day 2, you eat pizzas at indices [1, 2, 3, 7] = [1, 1, 1, 1]. You gain a weight of 1. The total weight gained after eating all the pizzas is 2 + 1 = 3. Constraints: 4 <= n == pizzas.length <= 2 * 10^5 1 <= pizzas[i] <= 10^5 n is a multiple of 4. Starter code: ```python class Solution: def maxWeight(self, pizzas: List[int]) -> int: ```",
+      "check_type": "lcb"
+    },
+    {
+      "id": "m500_L3_3",
+      "category": "math",
+      "split": "holdout",
+      "difficulty": "L3",
+      "answer": "2",
+      "prompt": "Solve the following math problem step by step and put your final answer in \\boxed{}. The two-digit number $``B6,''$ where $B$ is the tens digit, is the square of a positive integer. How many distinct possible values are there for $B$?",
+      "check_type": "math_exact"
+    },
+    {
+      "id": "m500_L5_4",
+      "category": "math",
+      "split": "holdout",
+      "difficulty": "L5",
+      "answer": "110",
+      "prompt": "Solve the following math problem step by step and put your final answer in \\boxed{}. There are 360 people in my school. 15 take calculus, physics, and chemistry, and 15 don't take any of them. 180 take calculus. Twice as many students take chemistry as take physics. 75 take both calculus and chemistry, and 75 take both physics and chemistry. Only 30 take both physics and calculus. How many students take physics?",
+      "check_type": "math_exact"
+    },
+    {
+      "id": "dom_hold_rust_swaring",
+      "category": "domain",
+      "split": "holdout",
+      "difficulty": "medium",
+      "prompt": "Write a zero-dependency Rust struct `pub struct SwaRing<T>` implementing a fixed-capacity sliding-window ring buffer of capacity `cap` (power of two or arbitrary > 0) with methods `push(&mut self, pos: usize, val: T)`, `get(&self, pos: usize) -> Option<&T>`, `window_range(&self) -> std::ops::Range<usize>`, and `rewind(&mut self, new_len: usize)` (truncating back to an earlier logical length without losing valid earlier entries still inside the ring). Include a `#[cfg(test)]` module with 6 unit tests covering wrap-around, eviction, and rewind.",
+      "check_type": "rust_compile_test"
+    },
+    {
+      "id": "dom_hold_systems_moe_btree",
+      "category": "domain",
+      "split": "holdout",
+      "difficulty": "medium",
+      "prompt": "Compare two bottlenecks in systems engineering with exact math: (1) On a 546 GB/s GPU running 60 layer visits, explain why a 4-agent batch sharing 8 pinned experts (46.5 MB/layer + 30.1 MB dense + 492 MB lm_head + 1.0 GB KV) achieves much higher aggregate tok/s than an unpinned 4-agent batch touching 29 unique experts/layer, computing both GB/step figures and expected aggregate tok/s at 80% bus efficiency; (2) Explain why a SQL composite B-tree index on (repo_id, created_at) serves `WHERE repo_id = 7 AND created_at > '2026-01-01'` cleanly but degrades on `WHERE LOWER(repo_id) = '7'` or `WHERE created_at > '2026-01-01'` alone.",
+      "check_type": "numeric_rubric"
+    }
+  ]
+}
