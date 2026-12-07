@@ -464,7 +464,7 @@ fn l17_path() -> Result<String, String> {
 }
 
 /// Same values as the private `varloop_bench::preset_ws5p`.
-fn preset_ws5p(pass0_top2: bool) -> [VerifyMoeOpt; 7] {
+pub fn preset_ws5p(pass0_top2: bool) -> [VerifyMoeOpt; 7] {
     let m = |mass_pct: u8, pin_k: u8| VerifyMoeOpt {
         topk: 0, budget: 0, pin_k, mass_pct, renorm_k2: 8, renorm_damp_pct: 50, root_pin: 0,
     };

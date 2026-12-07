@@ -4122,16 +4122,19 @@ impl Engine {
     /// stages that read or write a sequence's own state once per sequence. The taps land in the first sequence's taps
     /// buffer (stride 8) and the top-64 rows in `read_verify_topk(rows)`, both in block-row order; commit each sequence with
     /// `encode_commit_verify_dense_seq`. Each cache must hold `p0 + t + 1` positions, and the single-sequence features
-    /// (persona, think-steer, LoopCD, bridges, harvest, MoE routing options that couple tokens) must be off.
+    /// (persona, think-steer, LoopCD, bridges, harvest, MoE expert budget, sticky routing) must be off.
     pub fn encode_verify_tokens_dense_multi(&self, e: &Enc, seqs: &[(&SeqState, usize, usize)], capture_taps: bool) {
         let rows_n: usize = seqs.iter().map(|s| s.2).sum();
         assert!(!seqs.is_empty() && seqs.iter().all(|s| s.2 >= 1) && rows_n <= 8, "multi-sequence dense verify takes 1..=8 rows, got {rows_n}");
-        let exact = VerifyMoeOpt::exact();
+        // MoE options act per token (top-k cap, mass threshold, renorm) except the block-shared expert budget (and its
+        // root pin) and sticky routing, which couple a block's rows
+        let per_token = |m: &VerifyMoeOpt| m.budget == 0;
         assert!(self.persona.borrow().is_none() && self.ws_harvest.borrow().is_none() && !self.loopcd.get().is_enabled()
                 && !self.ws_bridge_active() && !self.ws_p0_bridge_active() && !self.skip_pass0.get()
                 && self.think_steer_cfg.get().scale.abs() <= 1e-6 && self.think_steer_scales.get().iter().all(|s| s.abs() <= 1e-6)
-                && self.moe_sticky_eps_u8.get() == 0 && self.per_pass_moe.get().is_none() && self.per_stage_moe.get().is_none()
-                && self.verify_moe.get().pack() == exact.pack() && self.verify_moe.get().pack_renorm() == exact.pack_renorm(),
+                && self.moe_sticky_eps_u8.get() == 0 && per_token(&self.verify_moe.get())
+                && self.per_pass_moe.get().is_none_or(|a| a.iter().all(per_token))
+                && self.per_stage_moe.get().is_none_or(|a| a.iter().all(per_token)),
                 "multi-sequence dense verify runs with the single-sequence features off");
         let mut off = 0;
         let rows: Vec<VerRow> = seqs.iter().map(|&(st, p0, t)| {

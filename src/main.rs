@@ -28,7 +28,7 @@ commands:
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
   bench             greedy prefill + decode benchmark (supports --fast / --spec / --dspark)
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
-  bench-multiseq    sequences through one dense verify block (--prompts FILE: stream i gets line i; -b 1,2,3; --no-spec; --check)
+  bench-multiseq    sequences through one dense verify block (--prompts FILE: stream i gets line i; -b 1,2,3; --no-spec; --check; --n-pass N --ws5p)
   check-verify      verify Dense & Sparse small-T (T <= 8) speculative verification parity
   bench-verify      measure Dense & Sparse 128K verification cost curve across T = 1..8
   check-spec        verify 100% lossless bit-exact DSpark speculative decoding on Dense & Sparse
@@ -71,6 +71,7 @@ options:
   --dn-q4-wht       enable QuaRot block-32 Walsh-Hadamard rotation on moe_down Q4_0 + online act WHT32
   --ws-patch FILE   opt-in LoopCD-calibrated weight-space .ipatch sidecar (default off = lossless)
   --n-pass N        override recurrent loop passes 1..3 (default 3; use 2 with ws_2pass_loopcd.ipatch)
+  --ws5p            bench/bench-multiseq: production per-pass expert pruning (policy `ws5p`; with --n-pass 4: `4L+ws5p`)
   --loop-cd MODE    opt-in LoopCD (Loop-wise Contrastive Decoding): off | hidden | logits | adaptive (default off)
   --loop-cd-omega F LoopCD contrast strength omega / omega_max (default 0.5)
   --loop-cd-alpha F LoopCD Adaptive Plausibility Constraint threshold alpha in [0,1) (default 0.0; 0.1 = APC)
@@ -118,7 +119,7 @@ struct Opts {
     turbo: String, spec_relax: Option<f32>, spec_ears: Option<f32>, spec_typical: Option<(f32, f32)>, spec_min_p: Option<f32>,
     draft_temp: Option<f32>, moe_topk: Option<u8>, moe_budget: Option<u8>, moe_pin_k: Option<u8>,
     moe_mass: Option<u8>, moe_renorm_k2: Option<u8>, moe_renorm_damp: Option<u8>, moe_sticky: Option<f32>, dn_q4: bool, dn_q4_wht: bool,
-    ws_patch: String, n_pass: usize,
+    ws_patch: String, n_pass: usize, ws5p: bool,
     loop_cd: String, loop_cd_omega: f32, loop_cd_alpha: f32, loop_cd_pass: usize, loop_cd_no_coda: bool,
 }
 
@@ -142,7 +143,7 @@ fn parse() -> (String, Opts) {
                        turbo: String::new(), spec_relax: None, spec_ears: None, spec_typical: None, spec_min_p: None,
                        draft_temp: None, moe_topk: None, moe_budget: None, moe_pin_k: None,
                        moe_mass: None, moe_renorm_k2: None, moe_renorm_damp: None, moe_sticky: None, dn_q4: false, dn_q4_wht: false,
-                       ws_patch: String::new(), n_pass: engine::N_PASS,
+                       ws_patch: String::new(), n_pass: engine::N_PASS, ws5p: false,
                        loop_cd: "off".into(), loop_cd_omega: 0.5, loop_cd_alpha: 0.0, loop_cd_pass: 0, loop_cd_no_coda: false };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
@@ -188,6 +189,7 @@ fn parse() -> (String, Opts) {
             "--dn-q4-wht" => { o.dn_q4 = true; o.dn_q4_wht = true; }
             "--ws-patch" => { o.ws_patch = v(); o.spec_explicit = true; }
             "--n-pass" => { o.n_pass = v().parse().expect("n-pass"); o.spec_explicit = true; }
+            "--ws5p" => o.ws5p = true,
             "--loop-cd" | "--loopcd" => o.loop_cd = v(),
             "--loop-cd-omega" | "--loopcd-omega" => o.loop_cd_omega = v().parse().expect("loop-cd-omega"),
             "--loop-cd-alpha" | "--loopcd-alpha" => o.loop_cd_alpha = v().parse().expect("loop-cd-alpha"),
@@ -723,6 +725,15 @@ fn chat(o: &Opts) {
     }
 }
 
+/// `--n-pass N` and `--ws5p` (bench, bench-multiseq): the loop count, and the production per-pass expert pruning
+/// (`api::preset_ws5p`; below 3 loops its safe preset, as the policy's `apply_loops` does). Returns the tag (`4L+ws5p`).
+fn apply_depth_opts(o: &Opts, eng: &Engine) -> String {
+    if std::env::args().any(|a| a == "--n-pass") { eng.set_loops(o.n_pass); }
+    let loops = eng.n_pass_override.get();
+    if o.ws5p { eng.per_pass_moe.set(Some(inkling::api::preset_ws5p(loops >= 3))); }
+    format!("{loops}L{}", if o.ws5p { "+ws5p" } else { "" })
+}
+
 fn bench(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     let lcd_tag = apply_loopcd_opts(o, &eng);
@@ -735,6 +746,8 @@ fn bench(o: &Opts) {
     if o.dspark_on {
         let mut ds = dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16).expect("load dspark");
         let (eff_k, mut tag) = apply_turbo_opts(o, &eng, &mut ds, None);
+        let depth = apply_depth_opts(o, &eng);
+        if o.ws5p || std::env::args().any(|a| a == "--n-pass") { tag = format!("{tag}+{depth}"); }
         let use_dn_q4 = eng.dn_q4.borrow().as_ref().is_some_and(|d| d.active);
         if let Some(ref tc) = tc_tag { tag = format!("{tag}+{tc}"); }
         if !lcd_tag.is_empty() { tag = format!("{tag}+{lcd_tag}"); }
@@ -771,6 +784,7 @@ fn bench(o: &Opts) {
         );
         return;
     }
+    let depth = apply_depth_opts(o, &eng);
     let mut sampler = Sampler::new(0.0, 1, 1.0, eng.softcap, 0);
     // warm-up pass (pipelines, page mappings)
     { let mut s = Session::new(&eng, &tk); let f = s.prefill(&toks[..toks.len().min(64)]); s.generate(f, 8, &mut sampler, |_| true); }
@@ -780,7 +794,7 @@ fn bench(o: &Opts) {
     sess.generate(first, n, &mut sampler, |_| true);
     let s = sess.stats;
     let lcd_suffix = if lcd_tag.is_empty() { String::new() } else { format!(" [{lcd_tag}]") };
-    println!("prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode{lcd_suffix} {:4} tok: {:8.1} ms  {:6.2} tok/s",
+    println!("prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode [{depth}]{lcd_suffix} {:4} tok: {:8.1} ms  {:6.2} tok/s",
              s.prompt_tokens, s.prompt_time.as_secs_f64() * 1e3, s.prompt_tokens as f64 / s.prompt_time.as_secs_f64(),
              s.gen_tokens, s.gen_time.as_secs_f64() * 1e3, s.gen_tokens as f64 / s.gen_time.as_secs_f64());
     println!("memory besides the weights: {} at {} tokens | prefill scratch {:.0} MiB while prefilling, {:.1} MiB while generating",
@@ -1747,6 +1761,7 @@ fn bench_multiseq(o: &Opts) {
     let spec = o.dspark_on;
     if !spec && !o.no_spec { eprintln!("error: no DSpark drafter found (--dspark PATH, or --no-spec)"); std::process::exit(1) }
     let mut eng = Engine::load(&o.model, o.ctx);
+    let depth = apply_depth_opts(o, &eng);
     let tk = Tokenizer::load(&eng.g);
     let n = if o.n_set { o.n } else { 256 };
     let k = if !spec { 0 } else if o.spec_k > 0 { o.spec_k } else { 3 };
@@ -1770,7 +1785,7 @@ fn bench_multiseq(o: &Opts) {
         Some(dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16)
             .unwrap_or_else(|e| { eprintln!("error loading DSpark: {e}"); std::process::exit(1) }))
     } else { None };
-    println!("bench-multiseq ({}): prompts {:?} tok, gen {n} tok/stream, sampling={}{}",
+    println!("bench-multiseq ({depth}, {}): prompts {:?} tok, gen {n} tok/stream, sampling={}{}",
              if spec { format!("DSpark K={k}") } else { "no spec, 1 tok/stream/step".into() },
              prompts.iter().map(|p| p.len()).collect::<Vec<_>>(),
              if temp > 0.0 { format!("temp={temp}") } else { "greedy".into() }, if o.check { ", check" } else { "" });
