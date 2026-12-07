@@ -785,6 +785,7 @@ fn bench(o: &Opts) {
         return;
     }
     let depth = apply_depth_opts(o, &eng);
+    let depth = if o.ws5p || std::env::args().any(|a| a == "--n-pass") { format!(" [{depth}]") } else { String::new() };
     let mut sampler = Sampler::new(0.0, 1, 1.0, eng.softcap, 0);
     // warm-up pass (pipelines, page mappings)
     { let mut s = Session::new(&eng, &tk); let f = s.prefill(&toks[..toks.len().min(64)]); s.generate(f, 8, &mut sampler, |_| true); }
@@ -794,7 +795,7 @@ fn bench(o: &Opts) {
     sess.generate(first, n, &mut sampler, |_| true);
     let s = sess.stats;
     let lcd_suffix = if lcd_tag.is_empty() { String::new() } else { format!(" [{lcd_tag}]") };
-    println!("prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode [{depth}]{lcd_suffix} {:4} tok: {:8.1} ms  {:6.2} tok/s",
+    println!("prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode{depth}{lcd_suffix} {:4} tok: {:8.1} ms  {:6.2} tok/s",
              s.prompt_tokens, s.prompt_time.as_secs_f64() * 1e3, s.prompt_tokens as f64 / s.prompt_time.as_secs_f64(),
              s.gen_tokens, s.gen_time.as_secs_f64() * 1e3, s.gen_tokens as f64 / s.gen_time.as_secs_f64());
     println!("memory besides the weights: {} at {} tokens | prefill scratch {:.0} MiB while prefilling, {:.1} MiB while generating",
