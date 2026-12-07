@@ -684,7 +684,19 @@ impl PersonaHook {
         cb.waitUntilCompleted();
     }
 
+    /// Whether the blend merges a router LoRA into `pb_live` (its router weights then differ from the base's).
+    pub fn merges_router(&self) -> bool {
+        let (s0, s1) = self.mlp_lin_scales();
+        (s0 != 0.0 && self.ad0.layers.iter().any(|l| l.router.present()))
+            || (s1 != 0.0 && self.ad1.layers.iter().any(|l| l.router.present()))
+    }
+
     pub(crate) fn encode_lin(&self, eng: &Engine, e: &Enc, t: usize, tmp_base: u32, specs: &[LinSpec]) {
+        self.encode_lin_at(eng, e, 0, t, tmp_base, specs);
+    }
+
+    /// `encode_lin` on rows `[r0, r0 + t)` of the specs' inputs and outputs (row 0 at their offsets).
+    pub(crate) fn encode_lin_at(&self, eng: &Engine, e: &Enc, r0: usize, t: usize, tmp_base: u32, specs: &[LinSpec]) {
         let (s0, s1) = self.attn_scales();
         if (s0 == 0.0 && s1 == 0.0) || specs.is_empty() || t == 0 {
             return;
@@ -704,13 +716,16 @@ impl PersonaHook {
             } else {
                 (sp.p1.in_dim, sp.p1.out_dim)
             };
+            // a row is in_dim (out_dim) values, half or f32; offsets count f32
+            let x_row = if sp.in_half { in_dim / 2 } else { in_dim };
+            let y_row = if sp.out_half { out_dim / 2 } else { out_dim };
             a.seg[nseg] = PLoraSeg {
                 a0_off: sp.p0.a_off,
                 b0_off: sp.p0.b_off,
                 a1_off: sp.p1.a_off,
                 b1_off: sp.p1.b_off,
-                x_off: sp.x_off,
-                y_off: sp.y_off,
+                x_off: sp.x_off + r0 as u32 * x_row,
+                y_off: sp.y_off + r0 as u32 * y_row,
                 in_dim,
                 out_dim,
                 r0: sp.p0.rank,

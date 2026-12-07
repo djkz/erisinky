@@ -2,6 +2,7 @@
 
 use crate::gguf::*;
 use crate::metal::*;
+use crate::persona::PersonaHook;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
@@ -616,8 +617,24 @@ impl SeqState {
     pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
 }
 
-/// One sequence's rows in a dense verify block: its state and verify buffers, first position, token count, first block row.
-struct VerRow<'a> { st: &'a SeqState, vb: std::cell::Ref<'a, DenseVerifyBuf>, p0: usize, t: usize, off: usize }
+/// One sequence's rows in a dense verify block: its state and verify buffers, first position, token count, first block
+/// row, the adapter hook it computes under.
+struct VerRow<'a> { st: &'a SeqState, vb: std::cell::Ref<'a, DenseVerifyBuf>, p0: usize, t: usize, off: usize, hook: Option<&'a PersonaHook> }
+
+/// Rows of a verify block under one adapter hook (or none): the hook, first block row, row count.
+type PGroup<'a> = (Option<&'a PersonaHook>, usize, usize);
+
+/// The block's rows in runs of consecutive rows under the same hook (the same object, or none).
+fn persona_groups<'a>(rows: &[VerRow<'a>]) -> Vec<PGroup<'a>> {
+    let mut g: Vec<PGroup<'a>> = Vec::new();
+    for r in rows {
+        match g.last_mut() {
+            Some(l) if l.0.map(|h| h as *const PersonaHook) == r.hook.map(|h| h as *const PersonaHook) => l.2 += r.t,
+            _ => g.push((r.hook, r.off, r.t)),
+        }
+    }
+    g
+}
 
 impl std::ops::Deref for Engine {
     type Target = SeqState;
@@ -2942,16 +2959,26 @@ impl Engine {
     }
 
     fn bind(&self, e: &Enc) {
+        self.bind_with(e, self.persona.borrow().as_ref());
+    }
+
+    /// `bind` under `hook` (or none) instead of the engine's own.
+    fn bind_with(&self, e: &Enc, hook: Option<&PersonaHook>) {
         e.buf(&self.w, 0, 0);
-        if let Some(p) = self.persona.borrow().as_ref() {
+        self.bind_pb(e, hook);
+        e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs, 0, 4); e.buf(&self.toks, 0, 6);
+        e.buf(&self.ctr, 0, 7);
+    }
+
+    /// The parameter buffer at 1: `hook`'s (its blend patched in), its adapters' tensors at 10 and 11; or the base's.
+    fn bind_pb(&self, e: &Enc, hook: Option<&PersonaHook>) {
+        if let Some(p) = hook {
             e.buf(&p.pb_live, 0, 1);
             e.buf(&p.ad0.ad_buf, 0, 10);
             e.buf(&p.ad1.ad_buf, 0, 11);
         } else {
             e.buf(&self.pb, 0, 1);
         }
-        e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs, 0, 4); e.buf(&self.toks, 0, 6);
-        e.buf(&self.ctr, 0, 7);
     }
 
     pub(crate) fn seg(w: &QW, in_off: u32, out_off: u32) -> Seg {
@@ -3015,6 +3042,38 @@ impl Engine {
         e.pso(&self.gpu.pso("k_mix"));
         e.bytes_slice(jobs, 5);
         e.dispatch((jobs.len(), t, 1), 768);
+        e.barrier();
+    }
+    /// `mix_t` of a verify block (`t` rows, fp16 jobs) whose row groups compute under their own adapter hooks: the
+    /// queries are in each hook's parameter buffer, so each group's rows are mixed under its own (the base's bound after).
+    fn mix_groups(&self, e: &Enc, cls: u32, jobs: &[MixJob], t: usize, groups: &[PGroup]) {
+        if groups.len() == 1 {
+            return self.mix_t(e, cls, jobs, t);
+        }
+        if self.skip.get() & (1 << cls) != 0 { return; }
+        e.pso(&self.gpu.pso("k_mix_verify"));
+        for &(h, r0, n) in groups {
+            self.bind_pb(e, h);
+            for j in jobs {
+                assert!(j.tstride == E as u32 && (j.nof32 != 0 || j.hout.iter().any(|&h| h >= 0) || j.hcopy.iter().flatten().any(|&h| h >= 0)),
+                        "mix_groups: verify block jobs (fp16, row stride E)");
+                // the job on rows [r0, r0 + n): every row-addressed offset moves r0 rows (f32 rows E, half rows hstride or E)
+                let (f, hc, ho) = ((r0 * E) as u32, (r0 * j.hstride as usize / 2) as i32, (r0 * E / 2) as i32);
+                let mut g = MixJob { ntok: n as u32, ..*j };
+                for s in &mut g.s_off[..j.n_s as usize] { *s += f; }
+                for q in 0..4 {
+                    g.out_off[q] += f;
+                    if g.hout[q] >= 0 { g.hout[q] += ho; }
+                    for c in 0..3 {
+                        if g.ncopy[q][c] >= 0 { g.ncopy[q][c] += f as i32; }
+                        if g.hcopy[q][c] >= 0 { g.hcopy[q][c] += hc; }
+                    }
+                }
+                e.bytes(&g, 5);
+                e.dispatch((n, 1, 1), 192);
+            }
+        }
+        self.bind_pb(e, None);
         e.barrier();
     }
     fn mix_job(&self, states: &[usize], q_off: i32, n_q: u32, outs: &[u32], norms: &[i32]) -> MixJob {
@@ -3543,12 +3602,21 @@ impl Engine {
     /// fp16 path: the mix kernels already wrote [u^ | m^] as half into cath; `hout[i]` receives job i's output as half
     /// (`nof32[i]`: only as half)
     fn ctrl_b(&self, e: &Enc, lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], t: usize, hout: &[(u32, bool)]) {
+        self.ctrl_b_rows(e, lw, jobs, 0, t, hout);
+    }
+
+    /// `ctrl_b` on rows `[r0, r0 + t)` of a block (fp16 path; the jobs' offsets and `hout` address row 0): the loop
+    /// controllers of a verify block's row group under its own adapter hook (its parameter buffer bound).
+    fn ctrl_b_rows(&self, e: &Enc, lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], r0: usize, t: usize, hout: &[(u32, bool)]) {
+        assert!(r0 == 0 || self.hgemm, "ctrl_b_rows: rows past 0 on the fp16 path only");
         let b = self.ba.get();
+        // row shifts in f32 units: f32 rows and the half [u^ | m^] rows (2E halves) E, the half down outputs (64) 32
+        let (f, gh) = ((r0 * E) as u32, (r0 * 32) as u32);
         let pb = |off: u32, rows: u32, k: u32, in_off: u32, in2: u32, out: u32| GSeg {
             w_lo: off, w_hi: 0, row_bytes: k * 2, wtype: T_BF16, nrows: rows, k, in_off, out_off: out, ldo: rows, wsrc: 1, in2, ..Default::default() };
         if self.hgemm {
             let down: Vec<HSeg> = jobs.iter().map(|&(c, _, _, _, _)| {
-                let mut s = Self::hseg_pb(lw.down[c], 64, (2 * E) as u32, b.cath[c], b.gh[c]);
+                let mut s = Self::hseg_pb(lw.down[c], 64, (2 * E) as u32, b.cath[c] + f, b.gh[c] + gh);
                 s.hout = 1;
                 s
             }).collect();
@@ -3556,7 +3624,7 @@ impl Engine {
             // gain/forget GEMM with the apply fused into its epilogue: raw (un-normalized) outputs land in gain_o
             let mut ga = CtrlGfArgs { t: t as u32, njobs: jobs.len() as u32, ..Default::default() };
             for (i, &(c, u, m, _, _)) in jobs.iter().enumerate() {
-                ga.job[i] = CtrlGfJob { gain_w: lw.gain[c], forget_w: lw.forget[c], gh_off: b.gh[c], u_off: u, m_off: m, raw_off: b.gain_o[c], pad: [0; 2] };
+                ga.job[i] = CtrlGfJob { gain_w: lw.gain[c], forget_w: lw.forget[c], gh_off: b.gh[c] + gh, u_off: u + f, m_off: m + f, raw_off: b.gain_o[c] + f, pad: [0; 2] };
             }
             if t <= 8 { self.go(e, C_CTRLA, "k_ctrl_gf_verify", &ga, (E / 32, jobs.len(), 1), 256); }
             else if t > 64 { self.go(e, C_CTRLA, "k_ctrl_gf", &ga, (t.div_ceil(128), jobs.len() * (E / 32), 1), 256); }
@@ -3573,8 +3641,8 @@ impl Engine {
         }
         let mut a = CtrlBArgs { n: jobs.len() as u32, ..Default::default() };
         for (i, &(c, u, m, out, nw)) in jobs.iter().enumerate() {
-            let (h, nof) = hout.get(i).map(|&(h, n)| (h as i32, n as u32)).unwrap_or((-1, 0));
-            a.job[i] = if self.hgemm { CtrlBJob { u_off: b.gain_o[c], m_off: u32::MAX, g_off: 0, f_off: 0, out_off: out, norm_w: nw, h_off: h, nof32: nof } }
+            let (h, nof) = hout.get(i).map(|&(h, n)| ((h + f / 2) as i32, n as u32)).unwrap_or((-1, 0));
+            a.job[i] = if self.hgemm { CtrlBJob { u_off: b.gain_o[c] + f, m_off: u32::MAX, g_off: 0, f_off: 0, out_off: out + f, norm_w: nw, h_off: h, nof32: nof } }
                        else { CtrlBJob { u_off: u, m_off: m, g_off: b.gain_o[c], f_off: b.forget_o[c], out_off: out, norm_w: nw, h_off: h, nof32: nof } };
         }
         self.go(e, C_CTRLN, "k_ctrl_apply_b", &a, (t, jobs.len(), 1), 256);
@@ -4094,8 +4162,8 @@ impl Engine {
         }
     }
 
-    fn ver_row<'a>(&self, st: &'a SeqState, p0: usize, t: usize, off: usize) -> VerRow<'a> {
-        VerRow { st, vb: std::cell::Ref::map(st.verify_buf.borrow(), |v| v.as_ref().expect("ensure_verify_buf before the dense verify")), p0, t, off }
+    fn ver_row<'a>(&self, st: &'a SeqState, p0: usize, t: usize, off: usize, hook: Option<&'a PersonaHook>) -> VerRow<'a> {
+        VerRow { st, vb: std::cell::Ref::map(st.verify_buf.borrow(), |v| v.as_ref().expect("ensure_verify_buf before the dense verify")), p0, t, off, hook }
     }
 
     /// `go` for a stage that runs once per sequence of a verify block: the sequences' dispatches touch disjoint rows and
@@ -4129,18 +4197,19 @@ impl Engine {
     /// Caller must ensure `reserve(p0 + t + 1, true)`, `ensure_batch(64)`, and `ensure_verify_buf()` beforehand.
     pub fn encode_verify_tokens_dense(&self, e: &Enc, p0: usize, t: usize, capture_taps: bool) {
         assert!((1..=8).contains(&t), "encode_verify_tokens_dense requires 1 <= T <= 8, got {t}");
-        self.encode_verify_rows(e, &[self.ver_row(&self.seq, p0, t, 0)], capture_taps);
+        let hook = self.persona.borrow();
+        self.encode_verify_rows(e, &[self.ver_row(&self.seq, p0, t, 0, hook.as_ref())], capture_taps);
     }
 
     /// The first single-sequence feature that is on and that `encode_verify_tokens_dense_multi` does not run, or `None`
     /// when it can run. MoE options act per token (top-k cap, mass threshold, renorm) except the block-shared expert
     /// budget (and its root pin) and sticky routing, which couple a block's rows. LoopCD-Hidden acts per row (each
     /// row's final loop output against its own reference pass); think steering (coda, dyn_think) takes each block row's
-    /// scale from `think_steer_scales` and masks it by that row's sequence.
+    /// scale from `think_steer_scales` and masks it by that row's sequence. An adapter hook acts per row group
+    /// (`encode_verify_tokens_dense_multi_hooks`).
     pub fn multi_verify_blocker(&self) -> Option<&'static str> {
         let per_token = |m: &VerifyMoeOpt| m.budget == 0;
-        if self.persona.borrow().is_some() { Some("persona (adapter)") }
-        else if self.ws_harvest.borrow().is_some() { Some("ws harvest") }
+        if self.ws_harvest.borrow().is_some() { Some("ws harvest") }
         else if self.loopcd.get().is_logits() { Some("LoopCD-Logits") }
         else if self.ws_bridge_active() || self.ws_p0_bridge_active() { Some("ws bridge") }
         else if self.skip_pass0.get() { Some("skip pass 0") }
@@ -4155,17 +4224,30 @@ impl Engine {
     /// stages that read or write a sequence's own state once per sequence. The taps land in the first sequence's taps
     /// buffer (stride 8) and the top-64 rows in `read_verify_topk(rows)`, both in block-row order; commit each sequence with
     /// `encode_commit_verify_dense_seq`. Each cache must hold `p0 + t + 1` positions, and the single-sequence features
-    /// (persona, LoopCD-Logits, bridges, harvest, MoE expert budget, sticky routing) must be off. Think steering takes
-    /// each block row's scale from `think_steer_scales`.
+    /// (LoopCD-Logits, bridges, harvest, MoE expert budget, sticky routing) must be off. Think steering takes each block
+    /// row's scale from `think_steer_scales`. Every row computes under the engine's adapter hook (`persona`), if any.
     pub fn encode_verify_tokens_dense_multi(&self, e: &Enc, seqs: &[(&SeqState, usize, usize)], capture_taps: bool) {
+        let hook = self.persona.borrow();
+        self.encode_verify_tokens_dense_multi_hooks(e, seqs, &vec![hook.as_ref(); seqs.len()], capture_taps);
+    }
+
+    /// `encode_verify_tokens_dense_multi` with sequence `i` under adapter hook `hooks[i]` (or none), whatever the engine's
+    /// own (`persona`) is. Each sequence computes as its single verify under its hook would: the LoRA deltas, loop
+    /// controllers, depth-mix queries and conv weights of its rows are its hook's. Consecutive sequences under the same
+    /// hook share each dispatch. A block under several hooks (none counted) takes no hook that merges a router LoRA:
+    /// routing groups the whole block's rows in one dispatch.
+    pub fn encode_verify_tokens_dense_multi_hooks(
+        &self, e: &Enc, seqs: &[(&SeqState, usize, usize)], hooks: &[Option<&PersonaHook>], capture_taps: bool,
+    ) {
         let rows_n: usize = seqs.iter().map(|s| s.2).sum();
         assert!(!seqs.is_empty() && seqs.iter().all(|s| s.2 >= 1) && rows_n <= 8, "multi-sequence dense verify takes 1..=8 rows, got {rows_n}");
+        assert_eq!(seqs.len(), hooks.len(), "multi-sequence dense verify: a hook (or none) per sequence");
         if let Some(f) = self.multi_verify_blocker() { panic!("multi-sequence dense verify runs with the single-sequence features off ({f} is on)"); }
         let mut off = 0;
-        let rows: Vec<VerRow> = seqs.iter().map(|&(st, p0, t)| {
+        let rows: Vec<VerRow> = seqs.iter().zip(hooks).map(|(&(st, p0, t), &hook)| {
             let cap = if st.swa_cap.get() >= EXT { st.full_cap.get() } else { st.swa_cap.get().min(st.full_cap.get()) };
             assert!(p0 + t < cap, "sequence cache holds {cap} positions, verify needs {}", p0 + t + 1);
-            let r = self.ver_row(st, p0, t, off);
+            let r = self.ver_row(st, p0, t, off, hook);
             off += t;
             r
         }).collect();
@@ -4181,8 +4263,14 @@ impl Engine {
         let p0 = rows[0].p0;
         let vb = &*rows[0].vb;
         let b = self.ba.get();
+        // adapters: one hook (or none) over the block binds it for every stage, as the single verify binds the engine's;
+        // under several, the base is bound and each stage that reads a hook's tensors runs per row group under its own
+        let groups = persona_groups(rows);
+        let base = if groups.len() == 1 { groups[0].0 } else { None };
+        assert!(groups.len() == 1 || groups.iter().all(|g| g.0.is_none_or(|h| !h.merges_router())),
+                "dense verify: a block under several adapter hooks takes none that merges a router LoRA");
 
-        self.bind(e);
+        self.bind_with(e, base);
         if capture_taps {
             e.buf(&vb.taps, 0, 9);
         }
@@ -4358,7 +4446,7 @@ impl Engine {
         let mut jo = self.mix_job_off(&st, self.output_res_query as i32, 1, &[b.ver_fout], &[self.output_norm as i32], E as u32);
         jo.hout[0] = b.ver_fout_h as i32;
         jo.nof32 = 0;
-        self.mix_t(e, C_OMIX, &[jo], t);
+        self.mix_groups(e, C_OMIX, &[jo], t, &groups);
         if use_bridge {
             self.encode_replaceme_out_bridge(e, t, b.ver_fout, b.ver_fout_h, true);
         }
@@ -4583,6 +4671,30 @@ impl Engine {
         let cs_slot = (slot * NCH * 3) as u32;
         let tt = t as u32;
         let es = E as u32;
+        // adapter hooks (`encode_verify_rows`): one over the block is bound; under several, the base is bound and the
+        // stages reading a hook's tensors (depth-mix queries, loop controllers, conv weights, LoRA deltas) run per group
+        let groups = persona_groups(rows);
+        let mixed = groups.len() > 1;
+        let ctrl = |lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], ho: &[(u32, bool)]| {
+            if !mixed { return self.ctrl_b(e, lw, jobs, t, ho); }
+            for &(h, r0, n) in &groups {
+                self.bind_pb(e, h);
+                self.ctrl_b_rows(e, lw, jobs, r0, n, ho);
+            }
+            self.bind_pb(e, None);
+        };
+        let lora = |specs: &dyn Fn(&PersonaHook) -> Vec<crate::persona::LinSpec>| {
+            if !mixed {
+                if let Some(p) = groups[0].0.filter(|p| p.has_attn_lora()) { p.encode_lin(self, e, t, b.plora_tmp, &specs(p)); }
+                return;
+            }
+            for &(h, r0, n) in &groups {
+                let Some(p) = h.filter(|p| p.has_attn_lora()) else { continue };
+                self.bind_pb(e, Some(p));
+                p.encode_lin_at(self, e, r0, n, b.plora_tmp, &specs(p));
+            }
+            self.bind_pb(e, None);
+        };
 
         // 1. Attention input mix (+ optional loop controller)
         let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
@@ -4596,16 +4708,16 @@ impl Engine {
             if l.swa { ja.hcopy[0] = [b.cath[0] as i32, b.cath[1] as i32, b.cath[2] as i32]; }
             else { for j in 0..3 { ja.hcopy[j][0] = b.cath[j] as i32; } }
             for j in 0..4 { jm.hcopy[j][0] = (b.cath[j] + (E / 2) as u32) as i32; }
-            self.mix_t(e, C_MIXA, &[ja, jm], t);
+            self.mix_groups(e, C_MIXA, &[ja, jm], t, &groups);
             let jobs: Vec<(usize, u32, u32, u32, u32)> = (0..3).map(|j| (j, if l.swa { b.inp[0] } else { b.inp[j] }, b.msg[j], b.cin[j], norms[j] as u32)).collect();
             let ho: Vec<(u32, bool)> = (0..3).map(|j| (b.xh[j], true)).collect();
-            self.ctrl_b(e, lw, &jobs, t, &ho);
+            ctrl(lw, &jobs, &ho);
         } else {
             let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
             let mut ja = self.mix_job_off(&st, l.attn_res_query, nq, &b.inp[..nq as usize], &nn, es);
             for q in 0..nq as usize { ja.hout[q] = b.xh[q] as i32; }
             ja.nof32 = 0xF;
-            self.mix_t(e, C_MIXA, &[ja], t);
+            self.mix_groups(e, C_MIXA, &[ja], t, &groups);
         }
 
         // 2. QKV projections via k_mv_t (through self.gemm_h)
@@ -4625,21 +4737,18 @@ impl Engine {
             hs.push(Self::hseg(vp, b.xh[xi[2]], b.vdyn));
         }
         self.gemm_h(e, C_QKV, &hs, t);
-        if let Some(p) = self.persona.borrow().as_ref() {
-            if p.has_attn_lora() {
-                let (l0, l1) = (&p.ad0.layers[ip], &p.ad1.layers[ip]);
-                use crate::persona::LinSpec;
-                let specs = [
-                    LinSpec { p0: l0.wq, p1: l1.wq, x_off: b.xh[xi[0]], y_off: b.q, in_half: true, out_half: true },
-                    LinSpec { p0: l0.wgate, p1: l1.wgate, x_off: b.xh[xi[0]], y_off: b.gate, in_half: true, out_half: true },
-                    LinSpec { p0: l0.wrel, p1: l1.wrel, x_off: b.xh[xi[0]], y_off: b.rel, in_half: true, out_half: false },
-                    LinSpec { p0: l0.wsink, p1: l1.wsink, x_off: b.xh[xi[0]], y_off: b.sink, in_half: true, out_half: false },
-                    LinSpec { p0: l0.wk, p1: l1.wk, x_off: b.xh[xi[1]], y_off: b.k, in_half: true, out_half: false },
-                    LinSpec { p0: l0.wv, p1: l1.wv, x_off: b.xh[xi[2]], y_off: b.v, in_half: true, out_half: false },
-                ];
-                p.encode_lin(self, e, t, b.plora_tmp, &specs);
-            }
-        }
+        lora(&|p| {
+            let (l0, l1) = (&p.ad0.layers[ip], &p.ad1.layers[ip]);
+            use crate::persona::LinSpec;
+            vec![
+                LinSpec { p0: l0.wq, p1: l1.wq, x_off: b.xh[xi[0]], y_off: b.q, in_half: true, out_half: true },
+                LinSpec { p0: l0.wgate, p1: l1.wgate, x_off: b.xh[xi[0]], y_off: b.gate, in_half: true, out_half: true },
+                LinSpec { p0: l0.wrel, p1: l1.wrel, x_off: b.xh[xi[0]], y_off: b.rel, in_half: true, out_half: false },
+                LinSpec { p0: l0.wsink, p1: l1.wsink, x_off: b.xh[xi[0]], y_off: b.sink, in_half: true, out_half: false },
+                LinSpec { p0: l0.wk, p1: l1.wk, x_off: b.xh[xi[1]], y_off: b.k, in_half: true, out_half: false },
+                LinSpec { p0: l0.wv, p1: l1.wv, x_off: b.xh[xi[2]], y_off: b.v, in_half: true, out_half: false },
+            ]
+        });
 
         // 3. Fused K/V conv + CS stash + direct SWA_VER / KV_FULL write (zero k_kvcopy, zero k_swa_stash_dense!)
         //    Per sequence: its conv state, cache and verify ring; its rows of the block (`o` = its first row).
@@ -4647,6 +4756,7 @@ impl Engine {
         let hrow = (NH * HD / 2) as u32; // one row of q / gate / qp / agh (half), in f32 units
         self.go_rows(e, C_KVPREP, "k_kvprep_verify_dense", rows, 128, |r| {
             let (kb, vb_kv, kcap) = self.kv_slot_of(r.st, slot);
+            if mixed { self.bind_pb(e, r.hook); } // its hook's K/V conv weights
             self.bind_kv_of(e, r.st, is_swa);
             e.buf(&r.st.cs, 0, 4);
             e.buf(&r.vb.cs_ring, 0, 8);
@@ -4665,6 +4775,7 @@ impl Engine {
             };
             Some((kva, (r.t, NKV, 1)))
         });
+        if mixed { self.bind_pb(e, None); }
 
         // 4. Query-tiled Split-K causal attention reading SWA history directly from kv_swa + verify keys from SWA_VER!
         //    Fixed kps=256 (SWA, max 5 splits) / kps=128 (Full, up to 32 splits) guarantees bit-exact T=1..8 invariance!
@@ -4701,18 +4812,16 @@ impl Engine {
         // 5. Output projection (Split-K=4) + fused post-conv & CS stash (1 dispatch, 1 barrier!)
         let wo_sk = 4u32;
         self.gemm_h_sk(e, C_WO, &[Self::hseg(&l.wo, b.agh, b.wo_y)], t, wo_sk);
-        if let Some(p) = self.persona.borrow().as_ref() {
-            if p.has_attn_lora() {
-                let (l0, l1) = (&p.ad0.layers[ip], &p.ad1.layers[ip]);
-                let sp = [crate::persona::LinSpec { p0: l0.wo, p1: l1.wo, x_off: b.agh, y_off: b.wo_y, in_half: true, out_half: false }];
-                p.encode_lin(self, e, t, b.plora_tmp, &sp);
-            }
-        }
+        lora(&|p| {
+            let (l0, l1) = (&p.ad0.layers[ip], &p.ad1.layers[ip]);
+            vec![crate::persona::LinSpec { p0: l0.wo, p1: l1.wo, x_off: b.agh, y_off: b.wo_y, in_half: true, out_half: false }]
+        });
         let block_start = ip % BLOCK == 0;
         let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
         let mid = va.alloc(&live);
         // per sequence (conv state and ring); pad1: the split-K partials' row stride when the sequence is part of a block
         self.go_rows(e, C_WOPOST, "k_postconv_stash_verify_f32", rows, 64, |r| {
+            if mixed { self.bind_pb(e, r.hook); } // its hook's post-conv weights
             e.buf(&r.st.cs, 0, 4);
             e.buf(&r.vb.cs_ring, 0, 8);
             let o = (r.off * E) as u32;
@@ -4724,6 +4833,7 @@ impl Engine {
             };
             Some((wop, (E / 64, 1, 1)))
         });
+        if mixed { self.bind_pb(e, None); }
         if block_start { blocks.push(cur); }
 
         if (self.skip_moe_mask.get() & (1u64 << slot)) != 0 {
@@ -4736,13 +4846,13 @@ impl Engine {
         if let Some(lw) = ctl {
             let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[], es);
             jf.hcopy[0][0] = b.cath[3] as i32;
-            self.mix_t(e, C_MIXF, &[jf], t);
-            self.ctrl_b(e, lw, &[(3, b.fin, b.msg[3], b.finc, l.ffn_norm)], t, &[(b.fh, true)]);
+            self.mix_groups(e, C_MIXF, &[jf], t, &groups);
+            ctrl(lw, &[(3, b.fin, b.msg[3], b.finc, l.ffn_norm)], &[(b.fh, true)]);
         } else {
             let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[l.ffn_norm as i32], es);
             jf.hout[0] = b.fh as i32;
             jf.nof32 = 1;
-            self.mix_t(e, C_MIXF, &[jf], t);
+            self.mix_groups(e, C_MIXF, &[jf], t, &groups);
         }
         #[repr(C)] #[derive(Clone, Copy)]
         struct RouterTopkRouteArgs {
@@ -4819,6 +4929,7 @@ impl Engine {
         let out = va.alloc(&live);
         // per sequence (conv state and ring); `inv` rows locate each token's expert outputs anywhere in `yd`
         self.go_rows(e, C_FFNPOST, "k_moe_comb_post_verify_f32", rows, 64, |r| {
+            if mixed { self.bind_pb(e, r.hook); } // its hook's post-conv weights
             e.buf(&r.st.cs, 0, 4);
             e.buf(&r.vb.cs_ring, 0, 8);
             let o = (r.off * E) as u32;
@@ -4830,6 +4941,7 @@ impl Engine {
             };
             Some((fp, (E / 64, 1, 1)))
         });
+        if mixed { self.bind_pb(e, None); }
         if let Some(ref h) = *self.ws_harvest.borrow() {
             #[repr(C)] #[derive(Clone, Copy)]
             struct HarvestMoeSqArgs { acth_off: u32, yd_off: u32, sel_off: u32, inv_off: u32, t: u32, ip: u32, pad0: u32, pad1: u32 }
