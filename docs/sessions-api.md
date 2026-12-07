@@ -12,6 +12,16 @@ every existing call acts on it. With one session the API behaves exactly as befo
 - `switch(id)`: trades `Inkling::cur` (the session state), `Engine::seq` and the drafter rings by pointer. DSpark's
   `f_rnn` row (4.5 KiB) is copied. Then the session's depth is set on the engine. Nothing is copied in proportion to
   the context.
+- `fork_session(from, ctx) -> SessionId` (branch `fork-session`): a new session made as `new_session(ctx)` makes one
+  (`ctx` at least `from`'s position), holding a copy of `from`'s state at its position. The GPU copies it with one
+  blit encoder; nothing goes through the host. `from` may be current or parked; the current session stays current, and
+  the two are independent from then on. What it copies is in the per-field table's last column. `fork_session_timed`
+  also returns `Forked` (position, bytes copied, allocation and copy ms).
+  - It refuses with the K/V disk tier on, with a query capture armed, for an unknown `from`, and for a `ctx` above the
+    engine's or below `from`'s position.
+  - Cost: full-attention K/V `[0, pos)` (about 48 KiB per position at 5 passes), plus a fixed part: the sliding-window
+    rings (about 240 MiB), the drafter rings (about 142 MiB), the verify buffers (about 12 MiB), conv state and
+    tokens. The fixed part is copied whole, as `snapshot` and `save_ctx` copy it.
 - `drop_session(id)`: refused for the current session. Ids are never reused.
 - `current()`, `sessions()`, `Snapshot::session()`.
 - `step_many(&[(SessionId, anchor)], max, sampling, on_token(SessionId, tok) -> bool)`.
@@ -37,30 +47,30 @@ every existing call acts on it. With one session the API behaves exactly as befo
 
 ## Per-field table (`Inkling` before -> now)
 
-| Field | Now | How |
-|---|---|---|
-| `eng.seq` (tokens, conv state, full and sliding-window K/V, verify buffers) | per session | swapped by pointer; parked ones get verify buffers in `step_many` (`ensure_verify_buf_of`) |
-| DSpark context rings, `f_rnn`, `ingested_pos`, `first_ingested_pos` | per session (`DsSeq`) | rings swapped by pointer, `f_rnn` copied |
-| `loops` | per session | `apply_loops` on switch |
-| `synced` | per session | |
-| `think` (L17 state, dyn_think ring, `in_think`, L17 counters) | per session | |
-| `hist` | per session | |
-| `sam`, `sam_upto`, `static_len` | per session | |
-| `rng` | per session | new sessions start at 42 |
-| `waves`, `hb_started`, `whiteboard_swaps`, `graceful_finishes` | per session | |
-| `splices` | per session | a snapshot's `gen` indexes its own session's list |
-| `ctx` (new) | per session | every context check reads it; session 0's is `eng.max_ctx`, as before |
-| snapshots / marks | tagged with their session | `restore`, `splice(base)` and `check_snapshot` refuse another session's |
-| weights, tokenizer, special ids | shared | |
-| policy (`use_dspark`, `base_lc`, `base_moe`, `base_loops`, `l17`) and `spec_k` | shared | engine flags follow the session's depth through `apply_loops` |
-| `zrk` paste cache | shared | content-addressed and position-free, so a block packed by one session pastes into another; its key has no adapter (see below) |
-| `seam_cap`, `splice_debug` | shared | settings |
-| `capture_tail` (engine `qcap`) | not per session | `switch` and `step_many` refuse while armed |
-| engine K/V disk tier | not per session | `new_session` and `switch` refuse while it is on |
-| engine persona hook (adapter) | engine-global | not swapped by the API; the harness swaps it (`set_adapter`) |
-| `think_steer_scales` | nothing to carry | `generate` sets them from `think` at its start and zeroes them at its end; `step_many` sets one per block row from each session's `think` and zeroes them at its end |
-| AdaptiveK, K0 tap ring, draft scratch | nothing to carry | local to one `generate` call |
-| DSpark shortlist | shared | the API never sets it |
+| Field | Now | How | `fork_session` |
+|---|---|---|---|
+| `eng.seq` (tokens, conv state, full and sliding-window K/V, verify buffers) | per session | swapped by pointer; parked ones get verify buffers in `step_many` (`ensure_verify_buf_of`) | GPU blit: full-attention K/V rows `[0, pos)` of every slot (block by block, since the two capacities differ), the rest whole (verify buffers when the source has them) |
+| DSpark context rings, `f_rnn`, `ingested_pos`, `first_ingested_pos` | per session (`DsSeq`) | rings swapped by pointer, `f_rnn` copied | rings by GPU blit, whole; `f_rnn` and positions on the host. A current source's are the drafter's live ones, a parked source's are in its `DsSeq` |
+| `loops` | per session | `apply_loops` on switch | copied |
+| `synced` | per session | | copied (the K/V copy covers every slot, so passes above the depth keep what they had) |
+| `think` (L17 state, dyn_think ring, `in_think`, L17 counters) | per session | | copied |
+| `hist` | per session | | copied |
+| `sam`, `sam_upto`, `static_len` | per session | | copied (`sam` cloned, cursors included) |
+| `rng` | per session | new sessions start at 42 | copied: a sampled fork draws what its source would |
+| `waves`, `hb_started`, `whiteboard_swaps`, `graceful_finishes` | per session | | copied |
+| `splices` | per session | a snapshot's `gen` indexes its own session's list | empty: the fork has no snapshot yet |
+| `ctx` (new) | per session | every context check reads it; session 0's is `eng.max_ctx`, as before | the `ctx` argument |
+| snapshots / marks | tagged with their session | `restore`, `splice(base)` and `check_snapshot` refuse another session's | not copied: they stay the source's |
+| weights, tokenizer, special ids | shared | | |
+| policy (`use_dspark`, `base_lc`, `base_moe`, `base_loops`, `l17`) and `spec_k` | shared | engine flags follow the session's depth through `apply_loops` | |
+| `zrk` paste cache | shared | content-addressed and position-free, so a block packed by one session pastes into another; its key has no adapter (see below) | |
+| `seam_cap`, `splice_debug` | shared | settings | |
+| `capture_tail` (engine `qcap`) | not per session | `switch` and `step_many` refuse while armed | refused while armed |
+| engine K/V disk tier | not per session | `new_session` and `switch` refuse while it is on | refused while on |
+| engine persona hook (adapter) | engine-global | not swapped by the API; the harness swaps it (`set_adapter`) | |
+| `think_steer_scales` | nothing to carry | `generate` sets them from `think` at its start and zeroes them at its end; `step_many` sets one per block row from each session's `think` and zeroes them at its end | |
+| AdaptiveK, K0 tap ring, draft scratch | nothing to carry | local to one `generate` call | |
+| DSpark shortlist | shared | the API never sets it | |
 
 ## Known limits
 
@@ -115,6 +125,28 @@ On the GPU (`S` this tree, `S0` the `sessions` worktree at 001d20b):
 Parity under dyn_think means something only where the prompts' line shows steered T=1 steps above 0; those runs are
 also the only ones that re-encode a step (a scale change).
 
+### Branch `fork-session`: `fork_session`
+
+Without the GPU: the release build, its examples and `inkarus-engine-inkling` (a scratch copy pointed at this tree)
+compile with no warnings; clippy has no warning in the new code; the `api` unit tests pass. No kernel and no
+`generate` path changed: `new_session` now makes its sequence through the same helper as the fork (same calls).
+
+On the GPU (`S0` is `~/erisinky-wt/multi-policy`, at f4ec91a). `bench-fork` (main.rs) prints, per run:
+- `(f1) fork 0 -> 1 (0 current)` and `(f1) fork 0 -> 2 (0 parked)`: position, MiB copied, allocation and copy ms,
+  process footprint before and after;
+- `N1 on session 0 vs the reference's`, then per fork `X<i> vs X0` with the drafter context hashes against session 0's
+  right after the forks, then `X<i> vs no-fork reference` with verify steps against the reference's;
+- `(f2)`: A (the source) and B (the fork) after `step_many`, each against its own T=1 chain;
+- `fork at <p> tok`: the same cost line at 1K, 4K, 16K, 32K positions (those that fit `-c`).
+
+| Command | Expect |
+|---|---|
+| `bench-fork -m $M --dspark $D --spec-k 3 --prompts $P -c 34816` | (f1) every line `identical`, both drafter contexts `identical`, verify steps equal (no `DIFFER`): the fork copied the drafter rings, `f_rnn` and SAM, not only K/V; (f2) A and B `identical` to their T=1 chains; cost lines: copy ms grows with pos at about 48 KiB per position plus about 400 MiB fixed, footprint delta about the bytes copied (reserved, untouched K/V pages are not counted) |
+| same with `--policy 4L+ws5p+dspark+loopcd:0.25+dyn_think` | (f1) the same (the forks and the reference make the same `generate` calls, so dyn_think retunes at the same steps); (f2) identical to the T=1 chains |
+| `bench-fork -m $M --no-spec --prompts $P` | (f1) identical, `no drafter`, steps equal (plain decode); (f2) identical to the T=1 chains |
+| `check-spec -m $M --dspark $D` | bit-exact (no kernel or verify change) |
+| `api_ab` from `S0` twice, then from this tree; stdout, `(ms N)` stripped, diffed | the two base runs agree; this tree's run agrees with them |
+
 ## Inkarus side (design only)
 
 - **`Model` trait.** Add `new_session(ctx) -> Res<Sid>`, `switch(Sid)`, `drop_session(Sid)`, and
@@ -154,10 +186,11 @@ also the only ones that re-encode a step (a scale change).
   only what was fed into it. Two ways to give a role its context:
   1. The role keeps its own transcript: a role system prompt plus what the kernel forwards. `append_cached` pastes
      blocks main already packed: the cache is shared and position-free.
-  2. A new engine primitive, `fork_session(from)`: a new session with the source's K/V `[0, pos)`, ring, conv state
-     and drafter context copied on the GPU (EST: about 48 KiB per position, so 1.5 GiB at 32K, a few ms at the GPU's
-     bandwidth). That is an aside's semantics without the rewind, with main free to go on. **Not built; the next
-     engine step if roles need main's context.**
+  2. An engine primitive, `fork_session(from, ctx)`: a new session with the source's K/V `[0, pos)`, ring, conv state
+     and drafter context copied on the GPU (EST: about 48 KiB per position, so 1.5 GiB at 32K, plus about 400 MiB
+     fixed; `bench-fork` measures the time). That is an aside's semantics without the rewind, with main free to go on.
+     **Built on branch `fork-session` (API above); GPU checks pending.** A role forks main, appends its prompt, and
+     decodes with main through `step_many`; dropping it frees the copy.
 
   A scheduler on the core thread, per tick:
   - collect the sessions ready to decode (not waiting on a tool, not being fed);

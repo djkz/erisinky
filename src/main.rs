@@ -30,6 +30,7 @@ commands:
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
   bench-multiseq    sequences through one dense verify block (--prompts FILE: stream i gets line i; -b 1,2,3; --no-spec; --check; --n-pass N --ws5p)
   bench-sessions    sessions of inkling::api on one engine: round-robin switch+generate vs step_many, parity vs each alone (-b 3; --prompts FILE; --policy; --no-spec)
+  bench-fork        fork_session of inkling::api: a fork and its source vs no fork, a fork batched with its source, fork cost (--prompts FILE; --policy; --no-spec; -n)
   check-verify      verify Dense & Sparse small-T (T <= 8) speculative verification parity
   bench-verify      measure Dense & Sparse 128K verification cost curve across T = 1..8
   check-spec        verify 100% lossless bit-exact DSpark speculative decoding on Dense & Sparse
@@ -1322,6 +1323,11 @@ fn main() {
             ensure_dspark_if_enabled(&mut o);
             bench_sessions(&o);
         }
+        "bench-fork" => {
+            o.dspark_on = !o.no_spec;
+            ensure_dspark_if_enabled(&mut o);
+            bench_fork(&o);
+        }
         "check-batch" => check_batch(&o),
         "prof-batch" => prof_batch(&o),
         "bench-offload" => {
@@ -2107,6 +2113,203 @@ fn bench_sessions(o: &Opts) {
     // Session 0, parked through all of it.
     let g = ink.generate(main_anchor, n, &s, &mut |t| t != eos).expect("generate");
     println!("  session 0 after both arms vs generate alone: {} ({} sessions live)", first_div(&g.toks, &ref_gen[0]), ink.sessions().len());
+}
+
+/// `bench-fork`: `Inkling::fork_session` on one engine, greedy, `--policy` (default `4L+ws5p+dspark`, `4L+ws5p` without a
+/// drafter), spec K fixed (`--spec-k`, default 3). Prompt line 0 of `--prompts` (default `bench_prompts.txt`) is the
+/// conversation; lines 1 and 2 are the user turns (f2) appends. `-n` tokens after the fork (default 128), N1 = 64 before.
+/// - (f1) Session 0: prompt, generate N1, then `fork_session(0)` -> 1 while session 0 is current (the drafter's live
+///   context) and, with 1 current, `fork_session(0)` -> 2 while session 0 is parked (its `DsSeq`). Right after the
+///   forks, the drafter's context K/V hashes over the last positions of 1 and 2 must equal session 0's. Then each
+///   generates N2 from where N1 stopped, in the order 0, 1, 2. The three must equal one another and the reference (a
+///   fresh session: prompt, N1, N2 in the same calls, no fork), in tokens and verify steps (the steps see a wrong
+///   drafter context or SAM, which DSpark's lossless tokens do not).
+/// - (f2) A fresh session A: prompt, N1; fork A -> B; A is fed its continuation and user turn 1, B the same and user turn
+///   2; `step_many([A, B], N2)`. Each must equal its own T = 1 dense verify chain in a fresh session fed the same with no
+///   fork (bench-sessions (b)'s rule). A refusal (a policy the multi verify does not run) is printed and (f2) skipped.
+/// - Fork cost: position, bytes copied, buffer allocation and GPU copy (ms), the process footprint before and after;
+///   then forks at the end of 1K, 4K, 16K and 32K-token contexts (those that fit `--ctx`).
+fn bench_fork(o: &Opts) {
+    use inkling::api::{Forked, GenOut, Inkling, LoadCfg, Sampling, SessionId};
+    const N1: usize = 64;
+    let spec = o.dspark_on;
+    let policy = if o.policy != "sweep" {
+        o.policy.clone()
+    } else if spec {
+        "4L+ws5p+dspark".into()
+    } else {
+        "4L+ws5p".into()
+    };
+    let cfg = LoadCfg { model: o.model.clone(), dspark: spec.then(|| o.dspark.clone()), ctx: o.ctx, policy: policy.clone() };
+    let (mut ink, info) = Inkling::load(&cfg).unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
+    let k = if o.spec_k > 0 { o.spec_k } else { 3 };
+    ink.set_spec_k(k);
+    let n2 = if o.n_set { o.n } else { 128 };
+    let path = if o.prompts_file.is_empty() { format!("{}/bench_prompts.txt", env!("CARGO_MANIFEST_DIR")) } else { o.prompts_file.clone() };
+    let lines: Vec<String> = std::fs::read_to_string(&path).unwrap_or_else(|e| { eprintln!("error: {path}: {e}"); std::process::exit(1) })
+        .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    assert!(!lines.is_empty(), "no prompts in {path}");
+    let prompt = ink.encode(&if o.raw { lines[0].clone() } else { first_turn(o, &lines[0]) }, true);
+    let turns: Vec<Vec<u32>> = (1..3)
+        .map(|i| ink.encode(&format!("<|end_message|><|message_user|><|content_text|>{}<|end_message|>", lines[i % lines.len()]), true))
+        .collect();
+    let role_ctx = prompt.len() + N1 + turns.iter().map(Vec::len).max().unwrap() + n2 + 256;
+    let s = Sampling { temp: 0.0, top_p: o.top_p, top_k: o.top_k };
+    let eos = ink.eos();
+    println!("bench-fork: policy {policy} (loops {}, dspark {}, ignored {:?}), K={k}, prompt {} tok, N1 {N1}, N2 {n2}, greedy, ctx main {} forks {role_ctx}",
+             info.loops, info.dspark, info.ignored, prompt.len(), ink.max_ctx());
+    let first_div = |got: &[u32], exp: &[u32]| -> String {
+        let m = got.len().min(exp.len());
+        match (0..m).find(|&i| got[i] != exp[i]) {
+            None if got.len() == exp.len() => format!("identical ({m} tok)"),
+            None => format!("identical over {m} tok (lengths {} vs {})", got.len(), exp.len()),
+            Some(i) => format!("FIRST DIVERGENCE at token {i} of {m}"),
+        }
+    };
+    let foot = || unsafe {
+        let mut ri: libc::rusage_info_v4 = std::mem::zeroed();
+        libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, &mut ri as *mut _ as *mut libc::rusage_info_t);
+        ri.ri_phys_footprint as f64 / 1048576.0
+    };
+    let fork_line = |f: &Forked, f0: f64, f1: f64| {
+        format!("pos {}, {:.1} MiB copied, alloc {:.2} ms + copy {:.2} ms, footprint {f0:.0} -> {f1:.0} MiB ({:+.0})",
+                f.pos, f.bytes as f64 / 1048576.0, f.alloc_ms, f.copy_ms, f1 - f0)
+    };
+    // Where a session continues after a GenOut: (anchor, whether it was emitted already).
+    let cont = |g: &GenOut| -> (u32, bool) {
+        match (g.pending, g.next) { (Some(p), _) => (p, true), (None, Some(x)) => (x, false), _ => unreachable!("a GenOut has pending or next") }
+    };
+    // Up to `n` new tokens on the current session from `c`: (the new tokens, verify steps).
+    let more = |ink: &mut Inkling, (a, seen): (u32, bool), n: usize| -> (Vec<u32>, usize) {
+        let g = ink.generate(a, n + seen as usize, &s, &mut |t| t != eos).expect("generate");
+        (g.toks[seen as usize..].to_vec(), g.steps)
+    };
+    // The current session: prompt, N1 tokens.
+    let start = |ink: &mut Inkling| -> GenOut {
+        let fed = ink.prefill(&prompt).expect("prefill");
+        let a = ink.first_token(&fed, &s);
+        ink.generate(a, N1, &s, &mut |t| t != eos).expect("generate")
+    };
+    // A fresh session, current from now on.
+    let fresh = |ink: &mut Inkling| -> SessionId {
+        let id = ink.new_session(role_ctx).expect("new_session");
+        ink.switch(id).expect("switch");
+        id
+    };
+    let main_id = ink.current();
+
+    // (f1) The reference: N1 then N2, no fork.
+    let r = fresh(&mut ink);
+    let r1 = start(&mut ink);
+    let (r2, r2_steps) = more(&mut ink, cont(&r1), n2);
+    ink.switch(main_id).unwrap();
+    ink.drop_session(r).unwrap();
+
+    let g1 = start(&mut ink);
+    let f_before = foot();
+    let (id1, fk1) = ink.fork_session_timed(main_id, role_ctx).expect("fork_session from the current session");
+    let f_mid = foot();
+    ink.switch(id1).unwrap();
+    let (id2, fk2) = ink.fork_session_timed(main_id, role_ctx).expect("fork_session from a parked session");
+    let f_after = foot();
+    println!("  (f1) fork 0 -> {} (0 current): {}", id1.0, fork_line(&fk1, f_before, f_mid));
+    println!("  (f1) fork 0 -> {} (0 parked):  {}", id2.0, fork_line(&fk2, f_mid, f_after));
+    let ids = [main_id, id1, id2];
+    let pos = ink.fed();
+    let hashes: Vec<Vec<u64>> = ids.iter().map(|&id| { ink.switch(id).unwrap(); ink.dspark_ctx_hashes(pos.saturating_sub(256)..pos) }).collect();
+    let mut xs = Vec::new();
+    for &id in &ids {
+        ink.switch(id).unwrap();
+        assert_eq!(ink.fed(), pos, "a fork starts at its source's position");
+        xs.push(more(&mut ink, cont(&g1), n2));
+    }
+    ink.switch(main_id).unwrap();
+    println!("    N1 on session 0 vs the reference's: {} | at pos {pos}", first_div(&g1.toks, &r1.toks));
+    for (i, &id) in ids.iter().enumerate().skip(1) {
+        let hs = if hashes[0].is_empty() { "no drafter".to_string() }
+                 else if hashes[i] == hashes[0] { format!("drafter context identical ({} positions)", hashes[0].len()) }
+                 else { "drafter context DIFFERS".to_string() };
+        println!("    session {}: X{} vs X0 {} | {hs}", id.0, id.0, first_div(&xs[i].0, &xs[0].0));
+    }
+    for (i, &id) in ids.iter().enumerate() {
+        println!("    X{} vs no-fork reference: {} | verify steps {} vs {r2_steps}{}", id.0, first_div(&xs[i].0, &r2), xs[i].1,
+                 if xs[i].1 == r2_steps { "" } else { " DIFFER" });
+    }
+    ink.drop_session(id1).unwrap();
+    ink.drop_session(id2).unwrap();
+
+    // (f2) A fork and its source batched on different text.
+    let ts_cfg = ink.eng.think_steer_cfg.get();
+    let steer = dspark::think_steer_on(&ts_cfg);
+    // The T=1 dense verify chain on the current session from `a`: `n` tokens counting `a`, steered as `generate` steers.
+    let t1_chain = |ink: &mut Inkling, a: u32, n: usize| -> Vec<u32> {
+        let (mut toks, mut cur, mut pos) = (vec![a], a, ink.fed());
+        let mut dt = dspark::DynThink::start(Some(ink.l17_state()), &ts_cfg, a);
+        while toks.len() < n && cur != eos {
+            if steer { ink.eng.think_steer_scales.set([dt.steer(&ts_cfg, true); 8]); }
+            let (t64, _) = ink.eng.verify_tokens_dense(pos, &[cur], false);
+            ink.eng.commit_verify_dense(pos, 1);
+            cur = t64[0].ids[0];
+            toks.push(cur);
+            dt.observe(&ts_cfg, true, cur, dspark::low_margin(&t64[0]));
+            dt.retune(&ts_cfg);
+            pos += 1;
+        }
+        if steer { ink.eng.think_steer_scales.set([0.0; 8]); }
+        toks
+    };
+    // What a session that ran `start` is fed: its emitted, unfed token (if any), then user turn `b`.
+    let feed = |g: &GenOut, b: usize| -> Vec<u32> { g.pending.into_iter().chain(turns[b].iter().copied()).collect() };
+    let mut refs = Vec::new();
+    for b in 0..2 {
+        let id = fresh(&mut ink);
+        let g = start(&mut ink);
+        let f = ink.prefill(&feed(&g, b)).expect("prefill");
+        let a = ink.first_token(&f, &s);
+        refs.push(t1_chain(&mut ink, a, n2));
+        ink.switch(main_id).unwrap();
+        ink.drop_session(id).unwrap();
+    }
+    let a_id = fresh(&mut ink);
+    let ga = start(&mut ink);
+    let b_id = ink.fork_session(a_id, role_ctx).expect("fork_session");
+    let mut jobs = Vec::new();
+    for (b, &id) in [a_id, b_id].iter().enumerate() {
+        ink.switch(id).unwrap();
+        let f = ink.prefill(&feed(&ga, b)).expect("prefill");
+        jobs.push((id, ink.first_token(&f, &s)));
+    }
+    ink.switch(a_id).unwrap();
+    let t = std::time::Instant::now();
+    match ink.step_many(&jobs, n2, &s, &mut |_, _| true) {
+        Err(e) => println!("  (f2) step_many refused: {e}"),
+        Ok(res) => {
+            println!("  (f2) step_many([A, B], {n2}) after fork A -> B, different user turns: {} tok in {:.0} ms",
+                     res.iter().map(|g| g.toks.len()).sum::<usize>(), t.elapsed().as_secs_f64() * 1e3);
+            for (b, g) in res.iter().enumerate() {
+                println!("    {} vs its T=1 chain alone: {}", ["A (source)", "B (fork)"][b], first_div(&g.toks, &refs[b]));
+            }
+        }
+    }
+    ink.switch(main_id).unwrap();
+    ink.drop_session(a_id).unwrap();
+    ink.drop_session(b_id).unwrap();
+
+    // Fork cost at longer contexts: a fresh session fed the prompt's tokens over and over up to `p` positions.
+    for p in [1024usize, 4096, 16384, 32768] {
+        if p + 128 > ink.eng.max_ctx { continue; }
+        let id = ink.new_session(p + 128).expect("new_session");
+        ink.switch(id).unwrap();
+        let toks: Vec<u32> = prompt.iter().copied().cycle().take(p).collect();
+        ink.prefill(&toks).expect("prefill");
+        let f0 = foot();
+        let (fid, fk) = ink.fork_session_timed(id, p + 64).expect("fork_session");
+        let f1 = foot();
+        println!("  fork at {p} tok: {}", fork_line(&fk, f0, f1));
+        ink.switch(main_id).unwrap();
+        ink.drop_session(fid).unwrap();
+        ink.drop_session(id).unwrap();
+    }
 }
 
 fn check_batch(o: &Opts) {
