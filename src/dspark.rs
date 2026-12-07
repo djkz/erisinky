@@ -101,21 +101,21 @@ const DSPARK_KERNELS: &[&str] = &[
 
 // ----------------------------------------------------------------------------- Minimal Zero-Dep SafeTensors Reader
 #[derive(Clone, Debug)]
-struct StTensorInfo {
-    dtype: String,
-    shape: Vec<usize>,
+pub(crate) struct StTensorInfo {
+    pub(crate) dtype: String,
+    pub(crate) shape: Vec<usize>,
     start: usize,
     end: usize,
 }
 
-struct SafeTensorsFile {
+pub(crate) struct SafeTensorsFile {
     file: File,
     data_start: u64,
     tensors: HashMap<String, StTensorInfo>,
 }
 
 impl SafeTensorsFile {
-    fn open(path: &str) -> Result<Self, String> {
+    pub(crate) fn open(path: &str) -> Result<Self, String> {
         let mut file = File::open(path).map_err(|e| format!("open safetensors {path}: {e}"))?;
         let mut len_buf = [0u8; 8];
         file.read_exact(&mut len_buf).map_err(|e| format!("read header len: {e}"))?;
@@ -130,7 +130,7 @@ impl SafeTensorsFile {
         Ok(Self { file, data_start: 8 + header_len as u64, tensors })
     }
 
-    fn read_bytes(&mut self, name: &str) -> Result<(StTensorInfo, Vec<u8>), String> {
+    pub(crate) fn read_bytes(&mut self, name: &str) -> Result<(StTensorInfo, Vec<u8>), String> {
         let info = self.tensors.get(name).ok_or_else(|| format!("missing safetensors key `{name}`"))?.clone();
         let len = info.end.checked_sub(info.start).ok_or_else(|| format!("bad offsets for `{name}`"))?;
         let mut buf = vec![0u8; len];
@@ -509,6 +509,8 @@ pub struct DSpark {
     pub ingested_pos: usize,
     /// `[4][ctx_chunk_cap][E]` f16 staging for `ingest_context_kv_host`, made on first use.
     paste_stage: Option<Buf>,
+    /// `Some` while harvesting training shards (`crate::harvest`): every ingest and committed verify row is logged.
+    pub harvest: Option<Box<crate::harvest::Harvest>>,
 }
 
 impl DSpark {
@@ -823,6 +825,7 @@ impl DSpark {
             first_ingested_pos: usize::MAX,
             ingested_pos: 0,
             paste_stage: None,
+            harvest: None,
         })
     }
 
@@ -1190,6 +1193,9 @@ impl DSpark {
     ) {
         if n_toks == 0 { return; }
         assert!(n_toks <= self.ctx_chunk_cap, "encode_ingest_context_kv_chunk exceeds ctx_chunk_cap");
+        if let Some(h) = self.harvest.as_deref_mut() {
+            h.taps(taps, tap_stride, row_off..row_off + n_toks, p0);
+        }
         if self.first_ingested_pos == usize::MAX || p0 > self.ingested_pos || p0 < self.first_ingested_pos {
             self.first_ingested_pos = p0;
         }
@@ -1262,6 +1268,9 @@ impl DSpark {
         let n_toks = path.len();
         if n_toks == 0 { return; }
         assert!(n_toks <= 8 && n_toks <= self.ctx_chunk_cap, "tree path exceeds 8 nodes");
+        if let Some(h) = self.harvest.as_deref_mut() {
+            h.taps(taps, tap_stride, path.iter().copied(), p0);
+        }
         if self.first_ingested_pos == usize::MAX || p0 > self.ingested_pos || p0 < self.first_ingested_pos {
             self.first_ingested_pos = p0;
         }
@@ -1357,6 +1366,11 @@ impl DSpark {
 
     /// `ingest_context_kv_host` of rows `rows` of a block's `[4][n_toks][E]` taps, at positions `p0..`.
     pub fn ingest_context_kv_host_rows(&mut self, eng: &Engine, taps: &[u16], n_toks: usize, rows: std::ops::Range<usize>, p0: usize) {
+        self.ingest_host_rows(eng, taps, n_toks, rows, p0, false);
+    }
+
+    /// `ingest_context_kv_host_rows`, `f_rnn` from the last row when `frnn`.
+    fn ingest_host_rows(&mut self, eng: &Engine, taps: &[u16], n_toks: usize, rows: std::ops::Range<usize>, p0: usize, frnn: bool) {
         assert_eq!(taps.len(), 4 * n_toks * E, "ingest_context_kv_host: taps are [4][n_toks][E]");
         assert!(rows.end <= n_toks, "ingest_context_kv_host_rows: rows past the block");
         let (a, n_rows) = (rows.start, rows.len());
@@ -1372,12 +1386,50 @@ impl DSpark {
             }
             let cb = eng.gpu.cmd();
             let e = Enc::new(&cb);
-            self.encode_ingest_context_kv_chunk(&e, &stage, t, 0, t, p0 + done, false);
+            self.encode_ingest_context_kv_chunk(&e, &stage, t, 0, t, p0 + done, frnn && done + t == n_rows);
             e.end();
             cb.commit();
             cb.waitUntilCompleted();
             done += t;
         }
+    }
+
+    /// `--dump-draft` of `harvest-dspark`: what this drafter drafts at each of `anchors` (ascending, in `1..=l`) from a
+    /// shard's own inputs, as the trainer's model sees them: context K/V from `taps[0..p0)` (`[4][l][E]` f16), `f_rnn`
+    /// from `p0 - 1`, anchor `toks[p0]`, `k` steps, each fed the drafter's own previous draft. Rows are ingested in
+    /// order and a draft never writes the context rings, so one pass serves every anchor. The drafter's sequence state
+    /// is overwritten (`reset` first). Per anchor and step: the drafted id, then its top 64 (ids, post-softcap logits)
+    /// from the stochastic path's merge of the top 8 per group (compare by id; the greedy path keeps no logits). With
+    /// `top_p` at 1e-6 the sampler keeps only the top entry, so the draft is the argmax, as the greedy path drafts.
+    pub fn replay_drafts(&mut self, eng: &Engine, taps: &[u16], l: usize, toks: &[u32], anchors: &[usize], k: usize) -> Vec<(Vec<u32>, Vec<u32>, Vec<f32>)> {
+        assert!((1..=DS_MAX_SPEC).contains(&k), "replay_drafts: k in 1..={DS_MAX_SPEC}");
+        assert!(anchors.windows(2).all(|w| w[0] < w[1]) && anchors.first().map_or(true, |&a| a >= 1) && anchors.last().map_or(true, |&a| a <= l));
+        let harvest = self.harvest.take();
+        let top_p = std::mem::replace(&mut self.draft_top_p, 0.0);
+        self.reset();
+        let mut rng = 1u64;
+        let mut out = Vec::with_capacity(anchors.len());
+        let mut at = 0usize;
+        for &p0 in anchors {
+            self.ingest_host_rows(eng, taps, l, at..p0, at, true);
+            at = p0;
+            let cb = eng.gpu.cmd();
+            let e = Enc::new(&cb);
+            self.encode_draft(eng, &e, p0, toks[p0], k, 1.0, 1e-6, 64, &mut rng);
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            let (mut ids, mut tids, mut tvals) = (vec![0u32; k], vec![0u32; k * 64], vec![0f32; k * 64]);
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.draft_out_buf.contents().as_ptr() as *const u32, ids.as_mut_ptr(), k);
+                std::ptr::copy_nonoverlapping(self.topk_i.contents().as_ptr() as *const u32, tids.as_mut_ptr(), k * 64);
+                std::ptr::copy_nonoverlapping(self.topk_v.contents().as_ptr() as *const f32, tvals.as_mut_ptr(), k * 64);
+            }
+            out.push((ids, tids, tvals));
+        }
+        self.draft_top_p = top_p;
+        self.harvest = harvest;
+        out
     }
 
     /// Per position of `pos` (the last `ctx_cap` of them, all a ring keeps): an FNV-1a hash of its context K/V rows,
@@ -2508,6 +2560,9 @@ pub fn prefill_dense_append_with_dspark_taps(
     let chunk_cap = eng.chunk.min(256);
     eng.ensure_batch(chunk_cap);
     eng.set_tokens(p0, ptoks);
+    if let Some(h) = dspark.harvest.as_deref_mut() {
+        h.depth(p0..end, eng.n_pass_override.get().clamp(1, eng.max_passes));
+    }
     let taps_buf = eng.gpu.buffer(4 * chunk_cap * E * 2);
     if let Some(ref mut out) = taps_out {
         out.clear();
@@ -2745,6 +2800,9 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                         break;
                     }
                 }
+                if let Some(h) = dspark.harvest.as_deref_mut() {
+                    h.rows(p0, &cur_top64[..emit_pre], eng.effective_decode_softcap(), min_l);
+                }
                 let cb_pre = eng.gpu.cmd();
                 let e_pre = Enc::new(&cb_pre);
                 eng.encode_commit_verify_dense(&e_pre, p0, emit_pre);
@@ -2770,6 +2828,9 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
             eng.set_loops(max_l);
             let (top64_hi, v_hi_ms) = eng.verify_tokens_dense(p0, &[anchor_tok], true);
             stats.verify_ms += v_hi_ms;
+            if let Some(h) = dspark.harvest.as_deref_mut() {
+                h.rows(p0, &top64_hi[..1], eng.effective_decode_softcap(), max_l);
+            }
             let tok_hi = if temp <= 0.0 {
                 top64_hi[0].ids[0]
             } else {
@@ -3082,6 +3143,9 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
             batch.extend_from_slice(&prop.tokens);
             eng.set_tokens(next_p0, &batch);
         }
+        if let Some(h) = dspark.harvest.as_deref_mut() {
+            h.rows(p0, &cur_top64[..emit_count], eng.effective_decode_softcap(), eng.n_pass_override.get().clamp(1, eng.max_passes));
+        }
         let cb = eng.gpu.cmd();
         let e = Enc::new(&cb);
         eng.encode_commit_verify_dense(&e, p0, emit_count);
@@ -3190,6 +3254,9 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                     cb0.waitUntilCompleted();
                     stats.verify_ms += (cb0.GPUEndTime() - cb0.GPUStartTime()) * 1e3;
                     let mut tk = eng.read_ver_topk0();
+                    if let Some(h) = dspark.harvest.as_deref_mut() {
+                        h.rows(p0, std::slice::from_ref(&tk), eng.effective_decode_softcap(), eng.n_pass_override.get().clamp(1, eng.max_passes));
+                    }
                     tk.k = eff_k;
                     let dist = filtered_target_dist(&tk, temp, top_p, eff_k, eng.effective_decode_softcap());
                     let next_tok = sample_dist(&dist, rng);
@@ -3224,6 +3291,11 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                 let cbi = eng.gpu.cmd();
                 let ei = Enc::new(&cbi);
                 if k0_len > 0 {
+                    if let Some(h) = dspark.harvest.as_deref_mut() {
+                        if temp <= 0.0 {
+                            h.depth(k0_p0..k0_p0 + k0_len, eng.n_pass_override.get().clamp(1, eng.max_passes));
+                        }
+                    }
                     dspark.encode_ingest_context_kv_chunk(&ei, &k0_buf, 64, 0, k0_len, k0_p0, true);
                 }
                 if let Some(ref prop) = sam_hit {
