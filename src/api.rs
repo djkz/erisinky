@@ -842,6 +842,33 @@ impl Inkling {
         Ok(Pasted { fed, pasted, packed, stored, prefilled: live.len() })
     }
 
+    /// Feed `toks` at `fed()` as `prefill_cached` packs a block on a miss, and store nothing: at `pack_loops`
+    /// (clamped to `1..=loops()`), mirrored up to `loops()`, DSpark's context K/V ingested (`kv_share::prefill_packed`).
+    /// Returns the depth they were fed at.
+    ///
+    /// No logits and no DSpark `f_rnn`: feed at least one token with `prefill` after it before generating. Without
+    /// DSpark nothing packs (as in `prefill_cached`): the tokens are fed at `loops()`. Bookkeeping is `prefill`'s.
+    pub fn prefill_packed(&mut self, toks: &[u32], pack_loops: usize) -> Result<usize, String> {
+        let t0 = Instant::now();
+        let mut laps = kv_share::Laps::new("prefill_packed");
+        let p0 = self.begin_feed(toks.len())?;
+        let pack = if self.use_dspark { pack_loops.clamp(1, self.loops) } else { self.loops };
+        laps.note(|| format!("pos={p0} n={} loops={pack}", toks.len()));
+        if self.use_dspark {
+            let ds = self.ds.as_mut().expect("use_dspark implies a loaded DSpark");
+            let mut rng = 0u64;
+            kv_share::prefill_packed(&self.eng, ds, p0, toks, self.loops, pack, false, 0.0, 1.0, 1, &mut rng, None);
+            self.apply_loops(self.loops);
+        } else {
+            self.run_prefill(p0, toks, t0);
+        }
+        laps.lap("pack");
+        self.commit_feed(p0, toks);
+        laps.lap("commit");
+        laps.print();
+        Ok(pack)
+    }
+
     /// Replace the paste cache (default: in memory, `ZRK_CACHE_BYTES`), e.g. with one backed by a `.zrk` directory.
     pub fn set_kv_cache(&mut self, cache: ZeroRopeKvCache) {
         self.zrk = cache;

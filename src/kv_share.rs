@@ -4119,24 +4119,9 @@ pub fn pack_zero_rope_block(
 ) -> (Option<u32>, CachedZeroRopeKv) {
     let len = toks.len();
     let mut taps_f16: Vec<u16> = Vec::new();
-    let saved_lc = eng.loopcd_cfg();
-    let saved_moe = eng.per_pass_moe.get();
-    if pack_loops < n_loops {
-        eng.set_loops(pack_loops);
-        if pack_loops < 3 {
-            eng.set_loopcd(crate::loopcd::LoopCdCfg::off());
-            eng.per_pass_moe.set(None);
-        }
-    }
-    let nt = crate::dspark::prefill_dense_append_with_dspark_taps(
-        eng, ds, cur_pos, toks, logits_end, temp, top_p, top_k, rng, Some(&mut taps_f16),
+    let nt = prefill_packed(
+        eng, ds, cur_pos, toks, n_loops, pack_loops, logits_end, temp, top_p, top_k, rng, Some(&mut taps_f16),
     );
-    if pack_loops < n_loops {
-        eng.mirror_pass_kv_cs_range(cur_pos, len, pack_loops - 1, n_loops, true);
-        eng.set_loops(n_loops);
-        eng.set_loopcd(saved_lc);
-        eng.per_pass_moe.set(saved_moe);
-    }
     let full_kv = extract_full_kv_range(eng, cur_pos, len);
     let swa_tail_len = len.min(EXT);
     let swa_tail_kv = extract_swa_kv_range(eng, cur_pos + len - swa_tail_len, swa_tail_len);
@@ -4156,6 +4141,46 @@ pub fn pack_zero_rope_block(
         bytes_used,
     };
     (nt, blk)
+}
+
+/// The feed of a pack (`pack_zero_rope_block`) without its capture: prefill `toks` at `cur_pos` in the live context
+/// at `pack_loops`, with LoopCD and per-pass MoE off below 3 loops, DSpark's context K/V ingested (its taps copied
+/// to `taps_out` when given), then mirror pass `pack_loops - 1` up to `n_loops`. Leaves the engine at `n_loops` with
+/// the LoopCD / MoE settings it had. Returns the next token when `logits_end` (from logits at `pack_loops`).
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_packed(
+    eng: &Engine,
+    ds: &mut crate::dspark::DSpark,
+    cur_pos: usize,
+    toks: &[u32],
+    n_loops: usize,
+    pack_loops: usize,
+    logits_end: bool,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    rng: &mut u64,
+    taps_out: Option<&mut Vec<u16>>,
+) -> Option<u32> {
+    let saved_lc = eng.loopcd_cfg();
+    let saved_moe = eng.per_pass_moe.get();
+    if pack_loops < n_loops {
+        eng.set_loops(pack_loops);
+        if pack_loops < 3 {
+            eng.set_loopcd(crate::loopcd::LoopCdCfg::off());
+            eng.per_pass_moe.set(None);
+        }
+    }
+    let nt = crate::dspark::prefill_dense_append_with_dspark_taps(
+        eng, ds, cur_pos, toks, logits_end, temp, top_p, top_k, rng, taps_out,
+    );
+    if pack_loops < n_loops {
+        eng.mirror_pass_kv_cs_range(cur_pos, toks.len(), pack_loops - 1, n_loops, true);
+        eng.set_loops(n_loops);
+        eng.set_loopcd(saved_lc);
+        eng.per_pass_moe.set(saved_moe);
+    }
+    nt
 }
 
 #[cfg(test)]
