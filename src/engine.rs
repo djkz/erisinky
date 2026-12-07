@@ -611,6 +611,9 @@ impl SeqState {
     pub fn taps(&self) -> Buf { self.verify_buf.borrow().as_ref().expect("verify buffers").taps.clone() }
 }
 
+/// One sequence's rows in a dense verify block: its state and verify buffers, first position, token count, first block row.
+struct VerRow<'a> { st: &'a SeqState, vb: std::cell::Ref<'a, DenseVerifyBuf>, p0: usize, t: usize, off: usize }
+
 impl std::ops::Deref for Engine {
     type Target = SeqState;
     fn deref(&self) -> &SeqState { &self.seq }
@@ -1693,13 +1696,16 @@ impl Engine {
     }
 
     /// (k_base, v_base, cap) of a slot's K/V inside its buffer (offsets in cache elements: fp16, or bytes with --kv8)
-    pub fn kv_slot(&self, slot: usize) -> (u32, u32, u32) {
+    pub fn kv_slot(&self, slot: usize) -> (u32, u32, u32) { self.kv_slot_of(&self.seq, slot) }
+    /// `kv_slot` in the cache of sequence `st`
+    pub fn kv_slot_of(&self, st: &SeqState, slot: usize) -> (u32, u32, u32) {
         let (swa, i) = self.slot_kind[slot];
-        let cap = if swa { self.swa_cap.get() } else { self.full_cap.get() };
+        let cap = if swa { st.swa_cap.get() } else { st.full_cap.get() };
         ((i * 2 * NKV * cap * HD) as u32, ((i * 2 + 1) * NKV * cap * HD) as u32, cap as u32)
     }
     /// bind the K/V buffer a layer's kernels address through buffer 3
-    fn bind_kv(&self, e: &Enc, swa: bool) { if swa { e.buf(&self.kv_swa.borrow(), 0, 3); } else { e.buf(&self.kv_full.borrow(), 0, 3); } }
+    fn bind_kv(&self, e: &Enc, swa: bool) { self.bind_kv_of(e, &self.seq, swa) }
+    fn bind_kv_of(&self, e: &Enc, st: &SeqState, swa: bool) { if swa { e.buf(&st.kv_swa.borrow(), 0, 3); } else { e.buf(&st.kv_full.borrow(), 0, 3); } }
     /// positions the K/V cache can hold right now
     pub fn kv_capacity(&self) -> usize { if self.swa_cap.get() >= EXT { self.full_cap.get() } else { self.swa_cap.get().min(self.full_cap.get()) } }
     /// first position a generation loop must call `gen_reserve` for (with an idle GPU) before it may run that step
@@ -4047,13 +4053,50 @@ impl Engine {
     pub fn ensure_verify_buf(&self) {
         let mut vb = self.verify_buf.borrow_mut();
         if vb.is_none() {
-            let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-            *vb = Some(DenseVerifyBuf {
-                cs_ring: self.gpu.buffer(self.n_slot * NCH * 8 * 4),
-                swa_ver: self.gpu.buffer(n_swa * 2 * NKV * 8 * HD * 2),
-                taps: self.gpu.buffer(4 * 8 * E * 2),
-            });
+            *vb = Some(self.new_verify_buf());
         }
+    }
+    fn new_verify_buf(&self) -> DenseVerifyBuf {
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        DenseVerifyBuf {
+            cs_ring: self.gpu.buffer(self.n_slot * NCH * 8 * 4),
+            swa_ver: self.gpu.buffer(n_swa * 2 * NKV * 8 * HD * 2),
+            taps: self.gpu.buffer(4 * 8 * E * 2),
+        }
+    }
+
+    /// A fresh sequence: empty context, the minimal K/V cache, its own dense verify buffers. Swap it into `seq` to prefill
+    /// it (any single-sequence path runs on whatever `seq` holds; `reserve` there sizes this sequence's cache).
+    pub fn new_seq(&self) -> SeqState {
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let cap0 = KV_CAP0.min(self.max_ctx);
+        SeqState {
+            cs: self.gpu.buffer(self.n_slot * NCH * 3 * 4), toks: self.gpu.buffer((self.max_ctx + 64) * 4),
+            kv_swa: RefCell::new(self.gpu.buffer(n_swa * 2 * NKV * cap0 * HD * self.kvb)),
+            kv_full: RefCell::new(self.gpu.buffer((self.n_slot - n_swa) * 2 * NKV * cap0 * HD * self.kvb)),
+            swa_cap: Cell::new(cap0), full_cap: Cell::new(cap0), verify_buf: RefCell::new(Some(self.new_verify_buf())),
+        }
+    }
+
+    fn ver_row<'a>(&self, st: &'a SeqState, p0: usize, t: usize, off: usize) -> VerRow<'a> {
+        VerRow { st, vb: std::cell::Ref::map(st.verify_buf.borrow(), |v| v.as_ref().expect("ensure_verify_buf before the dense verify")), p0, t, off }
+    }
+
+    /// `go` for a stage that runs once per sequence of a verify block: the sequences' dispatches touch disjoint rows and
+    /// buffers, so they run concurrently and one barrier follows the last (one sequence: exactly `go`). `each` binds the
+    /// sequence's buffers and returns its arguments and grid, or `None` to skip it.
+    fn go_rows<A>(&self, e: &Enc, cls: u32, pso: &str, rows: &[VerRow], tg: usize, mut each: impl FnMut(&VerRow) -> Option<(A, (usize, usize, usize))>) {
+        if self.skip.get() & (1 << cls) != 0 { return; }
+        e.pso(&self.gpu.pso(pso));
+        let mut any = false;
+        for r in rows {
+            if let Some((a, grid)) = each(r) {
+                e.bytes(&a, 5);
+                e.dispatch(grid, tg);
+                any = true;
+            }
+        }
+        if any { e.barrier(); }
     }
 
     pub fn verify_taps_buf(&self) -> Buf {
@@ -4070,9 +4113,43 @@ impl Engine {
     /// Caller must ensure `reserve(p0 + t + 1, true)`, `ensure_batch(64)`, and `ensure_verify_buf()` beforehand.
     pub fn encode_verify_tokens_dense(&self, e: &Enc, p0: usize, t: usize, capture_taps: bool) {
         assert!((1..=8).contains(&t), "encode_verify_tokens_dense requires 1 <= T <= 8, got {t}");
+        self.encode_verify_rows(e, &[self.ver_row(&self.seq, p0, t, 0)], capture_taps);
+    }
+
+    /// Dense verify of several sequences in one block: sequence `i` verifies the `t` tokens in its `toks[p0..p0+t]` on block
+    /// rows following the earlier sequences' (at most 8 rows in all). Token-parallel stages run once over all rows, the
+    /// stages that read or write a sequence's own state once per sequence. The taps land in the first sequence's taps
+    /// buffer (stride 8) and the top-64 rows in `read_verify_topk(rows)`, both in block-row order; commit each sequence with
+    /// `encode_commit_verify_dense_seq`. Each cache must hold `p0 + t + 1` positions, and the single-sequence features
+    /// (persona, think-steer, LoopCD, bridges, harvest, MoE routing options that couple tokens) must be off.
+    pub fn encode_verify_tokens_dense_multi(&self, e: &Enc, seqs: &[(&SeqState, usize, usize)], capture_taps: bool) {
+        let rows_n: usize = seqs.iter().map(|s| s.2).sum();
+        assert!(!seqs.is_empty() && seqs.iter().all(|s| s.2 >= 1) && rows_n <= 8, "multi-sequence dense verify takes 1..=8 rows, got {rows_n}");
+        let exact = VerifyMoeOpt::exact();
+        assert!(self.persona.borrow().is_none() && self.ws_harvest.borrow().is_none() && !self.loopcd.get().is_enabled()
+                && !self.ws_bridge_active() && !self.ws_p0_bridge_active() && !self.skip_pass0.get()
+                && self.think_steer_cfg.get().scale.abs() <= 1e-6 && self.think_steer_scales.get().iter().all(|s| s.abs() <= 1e-6)
+                && self.moe_sticky_eps_u8.get() == 0 && self.per_pass_moe.get().is_none() && self.per_stage_moe.get().is_none()
+                && self.verify_moe.get().pack() == exact.pack() && self.verify_moe.get().pack_renorm() == exact.pack_renorm(),
+                "multi-sequence dense verify runs with the single-sequence features off");
+        let mut off = 0;
+        let rows: Vec<VerRow> = seqs.iter().map(|&(st, p0, t)| {
+            let cap = if st.swa_cap.get() >= EXT { st.full_cap.get() } else { st.swa_cap.get().min(st.full_cap.get()) };
+            assert!(p0 + t < cap, "sequence cache holds {cap} positions, verify needs {}", p0 + t + 1);
+            let r = self.ver_row(st, p0, t, off);
+            off += t;
+            r
+        }).collect();
+        self.encode_verify_rows(e, &rows, capture_taps);
+    }
+
+    /// The dense verify of a block of rows (one sequence or several); `t` below is the block's row count.
+    fn encode_verify_rows(&self, e: &Enc, rows: &[VerRow], capture_taps: bool) {
         assert!(!self.kv8 && !self.tier_on() && self.hgemm, "encode_verify_tokens_dense requires FP16 in-memory hgemm engine");
-        let vb_ref = self.verify_buf.borrow();
-        let vb = vb_ref.as_ref().expect("ensure_verify_buf before encode_verify_tokens_dense");
+        let t: usize = rows.iter().map(|r| r.t).sum();
+        // single-sequence features (think-steer) address the first sequence's positions; they are off with several
+        let p0 = rows[0].p0;
+        let vb = &*rows[0].vb;
         let b = self.ba.get();
 
         self.bind(e);
@@ -4080,17 +4157,20 @@ impl Engine {
             e.buf(&vb.taps, 0, 9);
         }
 
-        let ea = EmbedArgs {
-            emb_lo: self.tok_embd.off as u32,
-            emb_hi: (self.tok_embd.off >> 32) as u32,
-            row_bytes: self.tok_embd.row_bytes,
-            norm_off: self.tok_norm,
-            out0: b.vec(0),
-            out1: b.vec(0),
-            tok_index: p0 as u32,
-            eps: self.eps,
-        };
-        self.go(e, C_EMBED, "k_embed", &ea, (t, 1, 1), 256);
+        self.go_rows(e, C_EMBED, "k_embed", rows, 256, |r| {
+            e.buf(&r.st.toks, 0, 6);
+            let ea = EmbedArgs {
+                emb_lo: self.tok_embd.off as u32,
+                emb_hi: (self.tok_embd.off >> 32) as u32,
+                row_bytes: self.tok_embd.row_bytes,
+                norm_off: self.tok_norm,
+                out0: b.vec(0) + (r.off * E) as u32,
+                out1: b.vec(0) + (r.off * E) as u32,
+                tok_index: r.p0 as u32,
+                eps: self.eps,
+            };
+            Some((ea, (r.t, 1, 1)))
+        });
 
         let cap_tap = |e: &Enc, src_off: u32, tap_idx: u32| {
             if capture_taps {
@@ -4107,7 +4187,7 @@ impl Engine {
 
         for ip in 0..LOOP_START {
             if ip == 5 { cap_tap(e, b.vec(cur), 0); } // visit 5
-            cur = self.layer_verify_dense(e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], vb);
+            cur = self.layer_verify_dense(e, rows, ip, ip, cur, &mut blocks, None, &mut va, &[]);
         }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
@@ -4162,7 +4242,7 @@ impl Engine {
                 if pass == tap1_pass && ip == 11 { cap_tap(e, b.vec(cur), 1); } // visit 23
                 if !use_bridge && pass == n_pass - 1 && ip == 17 { cap_tap(e, b.vec(cur), 2); } // visit 41
                 let slot_pass = if n_pass == 2 && pass == 1 && self.use_pass2_slot_for_2p.get() { 2 } else { pass };
-                cur = self.layer_verify_dense(e, p0, t, slot_of(slot_pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, vb);
+                cur = self.layer_verify_dense(e, rows, slot_of(slot_pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             if self.think_steer_cfg.get().scale.abs() > 1e-6 {
                 e.buf(&self.toks, 0, 6);
@@ -4214,7 +4294,7 @@ impl Engine {
                 if loopcd.use_coda {
                     let ref_pin = [prelude, final_b0, final_b1];
                     for ip in LOOP_END..N_PHYS {
-                        ref_cur = self.layer_verify_dense(e, p0, t, ip, ip, ref_cur, &mut ref_blocks, None, &mut va, &ref_pin, vb);
+                        ref_cur = self.layer_verify_dense(e, rows, ip, ip, ref_cur, &mut ref_blocks, None, &mut va, &ref_pin);
                     }
                 }
                 let mut ref_st: Vec<u32> = ref_blocks.iter().map(|&v| b.vec(v)).collect();
@@ -4235,7 +4315,7 @@ impl Engine {
             }
         }
         for ip in LOOP_END..N_PHYS {
-            cur = self.layer_verify_dense(e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], vb);
+            cur = self.layer_verify_dense(e, rows, ip, ip, cur, &mut blocks, None, &mut va, &[]);
         }
 
         // Final AttnRes output mix -> both f32 (ver_fout, for DSpark tap 48!) and half (ver_fout_h, for k_mv_t lm_head!)
@@ -4405,18 +4485,23 @@ impl Engine {
 
     /// Encode `commit_verify_dense` dispatches onto an existing command encoder (for zero-sync fusion with DSpark!).
     pub fn encode_commit_verify_dense(&self, e: &Enc, p0: usize, n_acc: usize) {
+        self.encode_commit_verify_dense_seq(e, &self.seq, p0, n_acc);
+    }
+
+    /// `encode_commit_verify_dense` for one sequence of a multi-sequence verify (its rows start at 0 in its own buffers).
+    pub fn encode_commit_verify_dense_seq(&self, e: &Enc, st: &SeqState, p0: usize, n_acc: usize) {
         if n_acc == 0 { return; }
-        let vb_ref = self.verify_buf.borrow();
+        let vb_ref = st.verify_buf.borrow();
         let vb = vb_ref.as_ref().expect("encode_commit_verify_dense called before verify_tokens_dense");
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        e.buf(&self.cs, 0, 4);
+        e.buf(&st.cs, 0, 4);
         e.buf(&vb.cs_ring, 0, 8);
         let ca = CsCommitArgs { n_acc: n_acc as u32, p0: p0 as u32, seq_cs: 0, max_batch: 1, path_lo: 0x0302_0100, path_hi: 0x0706_0504, pad0: 0, pad1: 0 };
         self.go(e, C_KVPREP, "k_cs_commit_f32", &ca, (NCH.div_ceil(256), self.n_slot, 1), 256);
 
-        e.buf(&self.kv_swa.borrow(), 0, 3);
+        e.buf(&st.kv_swa.borrow(), 0, 3);
         e.buf(&vb.swa_ver, 0, 8);
-        let sa = SwaCommitDenseArgs { p0: p0 as u32, n_acc: n_acc as u32, swa_cap: self.swa_cap.get() as u32, pad0: 0 };
+        let sa = SwaCommitDenseArgs { p0: p0 as u32, n_acc: n_acc as u32, swa_cap: st.swa_cap.get() as u32, pad0: 0 };
         self.go(e, C_KVPREP, "k_swa_commit_dense", &sa, (n_acc, NKV, n_swa), 128);
     }
 
@@ -4434,15 +4519,17 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments)]
     fn layer_verify_dense(
-        &self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize,
+        &self, e: &Enc, rows: &[VerRow], slot: usize, ip: usize, cur: usize,
         blocks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc,
-        pinned: &[usize], vb: &DenseVerifyBuf,
+        pinned: &[usize],
     ) -> usize {
         let l = &self.layers[ip];
         if slot < 64 && (self.skip_visit_mask.get() & (1u64 << slot)) != 0 {
             if ip % BLOCK == 0 { blocks.push(cur); }
             return cur;
         }
+        // rows of the whole block; the per-sequence stages below shift their row offsets by the sequence's first row
+        let t: usize = rows.iter().map(|r| r.t).sum();
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
         let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
@@ -4508,42 +4595,61 @@ impl Engine {
         }
 
         // 3. Fused K/V conv + CS stash + direct SWA_VER / KV_FULL write (zero k_kvcopy, zero k_swa_stash_dense!)
-        let (kb, vb_kv, kcap) = self.kv_slot(slot);
+        //    Per sequence: its conv state, cache and verify ring; its rows of the block (`o` = its first row).
         let (is_swa, swa_idx) = self.slot_kind[slot];
-        self.bind_kv(e, is_swa);
-        e.buf(&vb.cs_ring, 0, 8);
-        e.buf(&vb.swa_ver, 0, 9);
-        let kva = KvPrepVerifyDenseArgs {
-            t: tt, p0: p0 as u32, cap: kcap, k_base: kb,
-            v_base: vb_kv, cs_off: cs_slot, q_off: b.q, k_off: b.k,
-            v_off: b.v, r_off: b.rel,
-            kdyn_off: if is_swa { -1 } else { b.kdyn as i32 },
-            vdyn_off: if is_swa { -1 } else { b.vdyn as i32 },
-            qp_off: b.qp, rp_off: b.rp, kconv_w: l.k_conv, vconv_w: l.v_conv,
-            qclip_w: l.q_clip, relclip_w: l.rel_clip,
-            log_alpha: self.log_alpha, log_floor: self.log_floor,
-            is_full: (!is_swa) as u32, slot: slot as u32, swa_idx: swa_idx as u32, pad0: 0,
-        };
-        self.go(e, C_KVPREP, "k_kvprep_verify_dense", &kva, (t, NKV, 1), 128);
+        let hrow = (NH * HD / 2) as u32; // one row of q / gate / qp / agh (half), in f32 units
+        self.go_rows(e, C_KVPREP, "k_kvprep_verify_dense", rows, 128, |r| {
+            let (kb, vb_kv, kcap) = self.kv_slot_of(r.st, slot);
+            self.bind_kv_of(e, r.st, is_swa);
+            e.buf(&r.st.cs, 0, 4);
+            e.buf(&r.vb.cs_ring, 0, 8);
+            e.buf(&r.vb.swa_ver, 0, 9);
+            let o = r.off as u32;
+            let kva = KvPrepVerifyDenseArgs {
+                t: r.t as u32, p0: r.p0 as u32, cap: kcap, k_base: kb,
+                v_base: vb_kv, cs_off: cs_slot, q_off: b.q + o * hrow, k_off: b.k + o * (NKV * HD) as u32,
+                v_off: b.v + o * (NKV * HD) as u32, r_off: b.rel + o * (NH * NREL) as u32,
+                kdyn_off: if is_swa { -1 } else { (b.kdyn + o * 32) as i32 },
+                vdyn_off: if is_swa { -1 } else { (b.vdyn + o * 32) as i32 },
+                qp_off: b.qp + o * hrow, rp_off: b.rp + o * (NH * NREL) as u32, kconv_w: l.k_conv, vconv_w: l.v_conv,
+                qclip_w: l.q_clip, relclip_w: l.rel_clip,
+                log_alpha: self.log_alpha, log_floor: self.log_floor,
+                is_full: (!is_swa) as u32, slot: slot as u32, swa_idx: swa_idx as u32, pad0: 0,
+            };
+            Some((kva, (r.t, NKV, 1)))
+        });
 
         // 4. Query-tiled Split-K causal attention reading SWA history directly from kv_swa + verify keys from SWA_VER!
         //    Fixed kps=256 (SWA, max 5 splits) / kps=128 (Full, up to 32 splits) guarantees bit-exact T=1..8 invariance!
-        let first_pos = if is_swa { (p0 + 1).saturating_sub(EXT) } else { 0 };
-        let nkeys = (p0 + t) - first_pos;
-        let (max_sp, base_kps) = if is_swa { (6usize, 256usize) } else { (32usize, 128usize) };
-        let nsplit = nkeys.div_ceil(base_kps).clamp(1, max_sp);
-        let kps = if nsplit < max_sp { base_kps } else { nkeys.div_ceil(nsplit).div_ceil(32) * 32 };
-        let da = DenseVerifyAttnArgs {
-            t: tt, p0: p0 as u32, cap: kcap, k_base: kb, v_base: vb_kv,
-            window: if is_swa { EXT as u32 } else { 0 },
-            qp_off: b.qp, rp_off: b.rp, sink_off: b.sink, gate_off: b.gate,
-            part_off: b.ver_part, out_off: b.agh, relbias_w: l.rel_bias,
-            nsplit: nsplit as u32, kps: kps as u32, kpos0: swa_idx as i32,
+        //    Per sequence; its split-K partials start at its first row's place for the most splits (32).
+        let attn_args = |r: &VerRow| {
+            let (kb, vb_kv, kcap) = self.kv_slot_of(r.st, slot);
+            let (p0, t) = (r.p0, r.t);
+            let first_pos = if is_swa { (p0 + 1).saturating_sub(EXT) } else { 0 };
+            let nkeys = (p0 + t) - first_pos;
+            let (max_sp, base_kps) = if is_swa { (6usize, 256usize) } else { (32usize, 128usize) };
+            let nsplit = nkeys.div_ceil(base_kps).clamp(1, max_sp);
+            let kps = if nsplit < max_sp { base_kps } else { nkeys.div_ceil(nsplit).div_ceil(32) * 32 };
+            let o = r.off as u32;
+            let da = DenseVerifyAttnArgs {
+                t: t as u32, p0: p0 as u32, cap: kcap, k_base: kb, v_base: vb_kv,
+                window: if is_swa { EXT as u32 } else { 0 },
+                qp_off: b.qp + o * hrow, rp_off: b.rp + o * (NH * NREL) as u32, sink_off: b.sink + o * NH as u32, gate_off: b.gate + o * hrow,
+                part_off: b.ver_part + o * (NH * 32 * (HD + 2)) as u32, out_off: b.agh + o * hrow, relbias_w: l.rel_bias,
+                nsplit: nsplit as u32, kps: kps as u32, kpos0: swa_idx as i32,
+            };
+            (da, nsplit)
         };
-        self.go(e, C_ATTN, "k_attn_verify_dense_4", &da, (nsplit, NH, t.div_ceil(4)), 128);
-        if nsplit > 1 {
-            self.go(e, C_COMB, "k_attn_combine_verify", &da, (t, NH, 1), 128);
-        }
+        self.go_rows(e, C_ATTN, "k_attn_verify_dense_4", rows, 128, |r| {
+            self.bind_kv_of(e, r.st, is_swa);
+            e.buf(&r.vb.swa_ver, 0, 9);
+            let (da, nsplit) = attn_args(r);
+            Some((da, (nsplit, NH, r.t.div_ceil(4))))
+        });
+        self.go_rows(e, C_COMB, "k_attn_combine_verify", rows, 128, |r| {
+            let (da, nsplit) = attn_args(r);
+            if nsplit > 1 { Some((da, (r.t, NH, 1))) } else { None }
+        });
 
         // 5. Output projection (Split-K=4) + fused post-conv & CS stash (1 dispatch, 1 barrier!)
         let wo_sk = 4u32;
@@ -4558,14 +4664,19 @@ impl Engine {
         let block_start = ip % BLOCK == 0;
         let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
         let mid = va.alloc(&live);
-        e.buf(&vb.cs_ring, 0, 8);
-        let wop = PostConvStashF32Args {
-            y_off: b.wo_y, res_off: vo(cur), out_off: vo(mid),
-            cs_off: cs_slot + (2 * NKV * HD * 3) as u32, convw_off: l.attn_post_conv,
-            has_res: (!block_start) as u32, slot: slot as u32, ch_base: (2 * NKV * HD) as u32,
-            t: tt, pad0: wo_sk, pad1: 0, pad2: 0,
-        };
-        self.go(e, C_WOPOST, "k_postconv_stash_verify_f32", &wop, (E / 64, 1, 1), 64);
+        // per sequence (conv state and ring); pad1: the split-K partials' row stride when the sequence is part of a block
+        self.go_rows(e, C_WOPOST, "k_postconv_stash_verify_f32", rows, 64, |r| {
+            e.buf(&r.st.cs, 0, 4);
+            e.buf(&r.vb.cs_ring, 0, 8);
+            let o = (r.off * E) as u32;
+            let wop = PostConvStashF32Args {
+                y_off: b.wo_y + o, res_off: vo(cur) + o, out_off: vo(mid) + o,
+                cs_off: cs_slot + (2 * NKV * HD * 3) as u32, convw_off: l.attn_post_conv,
+                has_res: (!block_start) as u32, slot: slot as u32, ch_base: (2 * NKV * HD) as u32,
+                t: r.t as u32, pad0: wo_sk, pad1: if r.t == t { 0 } else { tt }, pad2: 0,
+            };
+            Some((wop, (E / 64, 1, 1)))
+        });
         if block_start { blocks.push(cur); }
 
         if (self.skip_moe_mask.get() & (1u64 << slot)) != 0 {
@@ -4659,14 +4770,19 @@ impl Engine {
 
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
-        e.buf(&vb.cs_ring, 0, 8);
-        let fp = MoeCombPostVerifyF32Args {
-            yd_off: b.yd, inv_off: b.inv, res_off: vo(mid), out_off: vo(out),
-            cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, convw_off: l.ffn_post_conv,
-            slot: slot as u32, ch_base: (2 * NKV * HD + E) as u32,
-            t: tt, pad0: 0, pad1: 0, pad2: 0,
-        };
-        self.go(e, C_FFNPOST, "k_moe_comb_post_verify_f32", &fp, (E / 64, 1, 1), 64);
+        // per sequence (conv state and ring); `inv` rows locate each token's expert outputs anywhere in `yd`
+        self.go_rows(e, C_FFNPOST, "k_moe_comb_post_verify_f32", rows, 64, |r| {
+            e.buf(&r.st.cs, 0, 4);
+            e.buf(&r.vb.cs_ring, 0, 8);
+            let o = (r.off * E) as u32;
+            let fp = MoeCombPostVerifyF32Args {
+                yd_off: b.yd, inv_off: b.inv + (r.off * TOPK) as u32, res_off: vo(mid) + o, out_off: vo(out) + o,
+                cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, convw_off: l.ffn_post_conv,
+                slot: slot as u32, ch_base: (2 * NKV * HD + E) as u32,
+                t: r.t as u32, pad0: 0, pad1: 0, pad2: 0,
+            };
+            Some((fp, (E / 64, 1, 1)))
+        });
         if let Some(ref h) = *self.ws_harvest.borrow() {
             #[repr(C)] #[derive(Clone, Copy)]
             struct HarvestMoeSqArgs { acth_off: u32, yd_off: u32, sel_off: u32, inv_off: u32, t: u32, ip: u32, pad0: u32, pad1: u32 }

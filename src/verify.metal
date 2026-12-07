@@ -3449,9 +3449,10 @@ kernel void k_postconv_stash_verify_f32(device const uchar * PB [[buffer(1)]], d
     float x0 = h[0], x1 = h[1], x2 = h[2];
     device float * rdst = RING + ((ulong) a.slot * CS_NCH + (ulong) (a.ch_base + c)) * VER_MAX_T;
     const uint nsplit = max(a.pad0, 1u);
+    const uint sstride = a.pad1 != 0u ? a.pad1 : a.T; // split-K partials' row stride: the whole block's rows (pad1) or T
     for (uint t = 0u; t < a.T; t++) {
         float y = A[a.y_off + t * E + c];
-        for (uint sp = 1u; sp < nsplit; sp++) y += A[a.y_off + (sp * a.T + t) * E + c];
+        for (uint sp = 1u; sp < nsplit; sp++) y += A[a.y_off + (sp * sstride + t) * E + c];
         rdst[t] = y;
         const float o = (y + w0 * x0 + w1 * x1 + w2 * x2 + w3 * y) * 0.4472135954999579f;
         A[a.out_off + t * E + c] = (a.has_res ? A[a.res_off + t * E + c] : 0.0f) + o;
