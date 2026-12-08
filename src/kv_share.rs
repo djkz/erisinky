@@ -1416,6 +1416,10 @@ fn write_swa_kv_slots(kv: &KvHost, pos0: usize, len: usize, data: &[u16], keep: 
 /// sliding-window tail, and its end conv state, for the slots `keep` accepts.
 fn paste_block_host(kv: &KvHost, blk: ZeroRopeKvRef<'_>, cur_pos: usize, keep: &dyn Fn(usize) -> bool) {
     let len = blk.toks.len();
+    if !blk.full_q8.is_empty() {
+        paste_rows_host(kv, blk, 0, len, cur_pos, keep, true);
+        return;
+    }
     write_full_kv_slots(kv, cur_pos, len, blk.full_kv, keep);
     let tail_pos = cur_pos + len.saturating_sub(blk.swa_tail_len);
     if blk.swa_tail_len > 0 {
@@ -1425,7 +1429,7 @@ fn paste_block_host(kv: &KvHost, blk: ZeroRopeKvRef<'_>, cur_pos: usize, keep: &
 }
 
 /// The host part of pasting rows `[a, b)` of a block at `pos` (`Inkling::paste_ranges`), for the slots `keep` accepts:
-/// - full-attention K/V of every row;
+/// - full-attention K/V of every row (supports both `ZRK1` fp16 and `ZRK2` symmetric Q8 + scales);
 /// - sliding-window rows of the ring's last `swa_cap` positions: the block's own row where its stored tail has it
 ///   (the tail is the block's last `swa_tail_len` rows), zero elsewhere (a stale row is worse than none);
 /// - the block's end conv state when `end_cs` (the caller sets it only when `b` is the block's end).
@@ -1443,19 +1447,57 @@ pub(crate) fn paste_rows_host(
     let n = blk.toks.len();
     assert!(a <= b && b <= n, "paste_rows_host: rows [{a}, {b}) of a {n}-row block");
     let rows = b - a;
+    let is_q8 = !blk.full_q8.is_empty();
     for (fi, &slot) in kv.slots(false).iter().enumerate().filter(|(_, &s)| keep(s)) {
-        let (kb, vb, cap) = kv.bases(slot);
-        for (is_v, base) in [(0usize, kb), (1usize, vb)] {
-            for g in 0..NKV {
-                let s_off = (((fi * 2 + is_v) * NKV + g) * n + a) * HD;
-                let d_off = base + (g * cap + pos) * HD;
-                unsafe { std::ptr::copy_nonoverlapping(blk.full_kv.as_ptr().add(s_off), kv.full.add(d_off), rows * HD) };
+        if is_q8 {
+            if fi >= blk.n_full_slots {
+                continue;
+            }
+            let (kb, vb, cap) = kv.bases(slot);
+            for (is_v, base) in [(0usize, kb), (1usize, vb)] {
+                for g in 0..NKV {
+                    let row0 = ((fi * 2 + is_v) * NKV + g) * n + a;
+                    assert!(
+                        row0 + rows <= blk.full_scales.len() && (row0 + rows) * HD <= blk.full_q8.len(),
+                        "paste_rows_host(ZRK2): row range [{row0}..{}) exceeds mapped Q8 slab",
+                        row0 + rows
+                    );
+                    let d_off = base + (g * cap + pos) * HD;
+                    for r in 0..rows {
+                        let ri = row0 + r;
+                        let sc = crate::bank::h2f(blk.full_scales[ri]);
+                        let q_off = ri * HD;
+                        let dst_r = d_off + r * HD;
+                        for c in 0..HD {
+                            let v = f32_to_f16(blk.full_q8[q_off + c] as f32 * sc);
+                            unsafe { *kv.full.add(dst_r + c) = v };
+                        }
+                    }
+                }
+            }
+        } else {
+            let (kb, vb, cap) = kv.bases(slot);
+            for (is_v, base) in [(0usize, kb), (1usize, vb)] {
+                for g in 0..NKV {
+                    let s_off = (((fi * 2 + is_v) * NKV + g) * n + a) * HD;
+                    assert!(
+                        s_off + rows * HD <= blk.full_kv.len(),
+                        "paste_rows_host(ZRK1): slice [{s_off}..{}) exceeds full_kv len {}",
+                        s_off + rows * HD,
+                        blk.full_kv.len()
+                    );
+                    let d_off = base + (g * cap + pos) * HD;
+                    unsafe { std::ptr::copy_nonoverlapping(blk.full_kv.as_ptr().add(s_off), kv.full.add(d_off), rows * HD) };
+                }
             }
         }
     }
     let tl = blk.swa_tail_len;
     let tail0 = n - tl;
     for (si, &slot) in kv.slots(true).iter().enumerate().filter(|(_, &s)| keep(s)) {
+        if blk.n_swa_slots > 0 && si >= blk.n_swa_slots {
+            continue;
+        }
         let (kb, vb, cap) = kv.bases(slot);
         // Only the last `cap` positions stay in the ring.
         let r0 = a.max(b.saturating_sub(cap));
@@ -1465,7 +1507,7 @@ pub(crate) fn paste_rows_host(
                 for r in r0..b {
                     let d_off = base + (g * cap + (pos + r - a) % cap) * HD;
                     unsafe {
-                        if r >= tail0 {
+                        if r >= tail0 && tl > 0 {
                             let s = blk.swa_tail_kv.as_ptr().add(t_base + (r - tail0) * HD);
                             std::ptr::copy_nonoverlapping(s, kv.swa.add(d_off), HD);
                         } else {
@@ -3670,6 +3712,10 @@ pub struct CachedZeroRopeKv {
 pub struct ZeroRopeKvRef<'a> {
     pub toks: &'a [u32],
     pub full_kv: &'a [u16],
+    pub full_q8: &'a [i8],
+    pub full_scales: &'a [u16],
+    pub n_full_slots: usize,
+    pub n_swa_slots: usize,
     pub swa_tail_kv: &'a [u16],
     pub swa_tail_len: usize,
     pub end_cs: &'a [u8],
@@ -3679,9 +3725,16 @@ pub struct ZeroRopeKvRef<'a> {
 
 impl CachedZeroRopeKv {
     pub fn as_ref(&self) -> ZeroRopeKvRef<'_> {
+        let n = self.toks.len();
+        let n_full_slots = if n > 0 { self.full_kv.len() / (2 * NKV * n * HD) } else { 0 };
+        let n_swa_slots = if self.swa_tail_len > 0 { self.swa_tail_kv.len() / (2 * NKV * self.swa_tail_len * HD) } else { 0 };
         ZeroRopeKvRef {
             toks: &self.toks,
             full_kv: &self.full_kv,
+            full_q8: &[],
+            full_scales: &[],
+            n_full_slots,
+            n_swa_slots,
             swa_tail_kv: &self.swa_tail_kv,
             swa_tail_len: self.swa_tail_len,
             end_cs: &self.end_cs,
@@ -3816,10 +3869,20 @@ impl MappedZrk {
         let o = &self.off;
         let sec = |i: usize| unsafe { std::slice::from_raw_parts(self.ptr.add(o[i]), o[i + 1] - o[i]) };
         let u16s = |i: usize| unsafe { std::slice::from_raw_parts(self.ptr.add(o[i]) as *const u16, (o[i + 1] - o[i]) / 2) };
-        let full_kv = if self.full_scales_off.is_some() { &[][..] } else { u16s(1) };
+        let (full_kv, full_q8, full_scales) = if let Some(sc_off) = self.full_scales_off {
+            let q8 = unsafe { std::slice::from_raw_parts(self.ptr.add(o[1]) as *const i8, sc_off - o[1]) };
+            let sc = unsafe { std::slice::from_raw_parts(self.ptr.add(sc_off) as *const u16, (o[2] - sc_off) / 2) };
+            (&[][..], q8, sc)
+        } else {
+            (u16s(1), &[][..], &[][..])
+        };
         ZeroRopeKvRef {
             toks: unsafe { std::slice::from_raw_parts(self.ptr.add(o[0]) as *const u32, (o[1] - o[0]) / 4) },
             full_kv,
+            full_q8,
+            full_scales,
+            n_full_slots: self.n_full_slots,
+            n_swa_slots: self.n_swa_slots,
             swa_tail_kv: u16s(2),
             swa_tail_len: self.swa_tail_len,
             end_cs: sec(3),
@@ -4281,11 +4344,20 @@ pub fn paste_zero_rope_block(
     // Ask for every section the paste reads up front, so a mapped block's file is read ahead of the copies.
     let (full_run, swa_run) = (2 * NKV * len * HD, 2 * NKV * blk.swa_tail_len * HD);
     let kinds = |swa: bool| (0..eng.n_slot).filter(move |&s| eng.slot_kind[s].0 == swa);
-    for (fi, _) in kinds(false).enumerate().filter(|&(_, s)| keep(s)) {
-        willneed(&blk.full_kv[fi * full_run..(fi + 1) * full_run]);
+    if !blk.full_q8.is_empty() {
+        willneed(blk.full_q8);
+        willneed(blk.full_scales);
+    } else {
+        for (fi, _) in kinds(false).enumerate().filter(|&(_, s)| keep(s)) {
+            if (fi + 1) * full_run <= blk.full_kv.len() {
+                willneed(&blk.full_kv[fi * full_run..(fi + 1) * full_run]);
+            }
+        }
     }
     for (si, _) in kinds(true).enumerate().filter(|&(_, s)| keep(s)) {
-        willneed(&blk.swa_tail_kv[si * swa_run..(si + 1) * swa_run]);
+        if swa_run > 0 && (si + 1) * swa_run <= blk.swa_tail_kv.len() {
+            willneed(&blk.swa_tail_kv[si * swa_run..(si + 1) * swa_run]);
+        }
     }
     willneed(blk.end_cs);
     willneed(blk.dspark_taps);
@@ -4298,7 +4370,9 @@ pub fn paste_zero_rope_block(
         eng.mirror_pass_kv_cs_range(cur_pos, len, pack_loops - 1, n_loops, true);
     }
     laps.lap("mirror");
-    ds.ingest_context_kv_host(eng, blk.dspark_taps, len, cur_pos);
+    if !blk.dspark_taps.is_empty() {
+        ds.ingest_context_kv_host(eng, blk.dspark_taps, len, cur_pos);
+    }
     laps.lap("ingest");
     laps.print();
 }
@@ -4838,6 +4912,27 @@ mod zrk_tests {
             }
         }
         assert!(max_err < 0.02, "max Q8 dequant error too high: {max_err}");
+
+        // Regression for Astra Audit Rank-1 (Critical): verify host range paste & whole-block paste on mapped ZRK2!
+        let mut h1 = Host::with(kinds.clone(), n + 4, 8, 77);
+        let mut h2 = Host::with(kinds.clone(), n + 4, 8, 77);
+        let keep_pass0 = |s: usize| s < 24;
+        paste_rows_host(&h1.kv(), m1.as_ref(), 1, n - 1, 2, &keep_pass0, false);
+        paste_rows_host(&h2.kv(), m2.as_ref(), 1, n - 1, 2, &keep_pass0, false);
+        let mut host_err = 0f32;
+        for (a, b) in h1.full.iter().zip(h2.full.iter()) {
+            host_err = host_err.max((crate::bank::h2f(*a) - crate::bank::h2f(*b)).abs());
+        }
+        assert!(host_err < 0.02, "ZRK2 host range paste error too high: {host_err}");
+        let mut hb1 = Host::with(kinds.clone(), n + 4, 8, 99);
+        let mut hb2 = Host::with(kinds.clone(), n + 4, 8, 99);
+        paste_block_host(&hb1.kv(), m1.as_ref(), 0, &keep_pass0);
+        paste_block_host(&hb2.kv(), m2.as_ref(), 0, &keep_pass0);
+        let mut blk_err = 0f32;
+        for (a, b) in hb1.full.iter().zip(hb2.full.iter()) {
+            blk_err = blk_err.max((crate::bank::h2f(*a) - crate::bank::h2f(*b)).abs());
+        }
+        assert!(blk_err < 0.02, "ZRK2 host block paste error too high: {blk_err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
