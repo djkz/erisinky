@@ -25,6 +25,8 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from debrief_ledger import append_debrief, extract_section
+
 PROBE_ROOT = Path("/Users/tima/erisinky/experiments/erisinky-turbo-varloop/runs/probe2026")
 BENCH_ROOT = Path("/Users/tima/erisinky-wt/exp-lab/lab/oracle_bench")
 BIN_DIR = BENCH_ROOT / "bin"
@@ -241,57 +243,53 @@ TASK INSTRUCTION:
 
 WORKFLOW & OUTPUT REQUIREMENTS:
 1. Explore `/app`, read all relevant files, identify concurrency/ordering/cross-file invariants, plan your edits across all affected files, implement them, and run thorough tests inside the container.
-2. In your final response, include a concise `REASONING_SUMMARY:` section describing:
-   - The key files/symbols you touched and the root cause / core design invariants.
-   - How you planned, checked cross-file blast radius, and verified concurrency/edge cases.
-   - The exact test commands you ran and their results.
+2. In your final response, ALWAYS include BOTH structured debrief sections:
+   - `TASK_DIFFICULTY_DEBRIEF:` What was genuinely hard, subtle, or error-prone on this specific task? List the exact cross-file invariants, concurrency/type/protocol traps, or boundary cases that nearly tripped you up, and what tests caught them.
+   - `ORACLE_FEEDBACK:` Imagine you had a native Rust semantic-ontology graph + LSP/compiler graph + deterministic mechanical checker (coverage, boundary mutation, RED->GREEN proof, P2P test retention, import-diff guard). What exact oracle queries, graph edges, or mechanical checks would have cut your exploration/context in half or prevented subtle misses on THIS specific language/domain?
 """
     else:
-        return f"""You are solving a hard multi-file software engineering benchmark task (`{tid}`) using our native Rust Semantic-Ontology Oracle v0.5 (`/usr/local/bin/onto-oracle`, state file `/tmp/onto.state` inside container `{cid}`).
+        return f"""You are solving a hard multi-file software engineering benchmark task (`{tid}`) using our native Rust Semantic-Ontology Oracle v0.6 (`/usr/local/bin/onto-oracle`, state file `/tmp/onto.state` inside container `{cid}`).
 
 {env_block}
-SEMANTIC-ONTOLOGY ORACLE v0.5 (`/usr/local/bin/onto-oracle --state /tmp/onto.state`):
-Goal: Test an Obsidian-style verifiable knowledge vault + multi-turn "inspect file -> record grounded fact/constraint/invariant/edit -> query blast/links/check -> edit -> shared prove" workflow that compresses cross-file reasoning into a tiny verified graph (<300 tokens).
+SEMANTIC-ONTOLOGY ORACLE v0.6 (`/usr/local/bin/onto-oracle --state /tmp/onto.state`):
+Goal: Test an Obsidian-style verifiable knowledge vault + multi-turn "inspect file -> record grounded fact/constraint/invariant/edit -> query blast/focus/check -> edit -> RED->GREEN & mutate prove" workflow that compresses cross-file reasoning into a tiny verified graph (<300 tokens).
 
 Key commands (run inside the container via `./ctr`, always with `--state /tmp/onto.state`):
-  - `onto-oracle --state /tmp/onto.state ingest-code /app`
-      Cleanly re-indexes C/C++/Go/TS/JS/Py/Rust files, symbols, imports/aliases, qualified calls, and concurrency/sync/ordering sites.
-      Auto-relocates shifted working anchors and flags modified lines `STALE` / `STALE_PROOF` via content hashes!
-  - `onto-oracle --state /tmp/onto.state query files [filter]`
-  - `onto-oracle --state /tmp/onto.state query symbols [filter]`
-  - `onto-oracle --state /tmp/onto.state query locks [filter]`   # mutex/lock/cond/event/wait/set/notify/atomic/chan/asyncio/fsync
-  - `onto-oracle --state /tmp/onto.state query blast <sym_or_file> [--out|--rev|--both] [--depth 2]`  # flags ambiguous calls
-  - `onto-oracle --state /tmp/onto.state query links <node_id>`  # Obsidian backlink card (status, hash, incoming & outgoing links)
-  - `onto-oracle --state /tmp/onto.state find "<q1|q2>" [--file <sub_path>]`
-  - `onto-oracle --state /tmp/onto.state show <rel_path> --lines 1:80`
-  - `onto-oracle --state /tmp/onto.state node <id> <kind> "<value>" --anchor <rel_path:L#>`
-      Kinds: `constraint`, `fact`, `invariant`, `bug`, `plan`, `edit`, `lemma`, `claim`.
-      Line anchor `<rel_path:L#>` auto-verifies the line, prints its snippet, and stores a content hash for drift detection!
+  - `onto-oracle --state /tmp/onto.state ingest-graph <tsv_or_->`  # ingest compiler/LSP graph if LSP/tsgo/gopls/clangd/pyright is available
+  - `onto-oracle --state /tmp/onto.state ingest-code /app`         # fallback index + baseline P2P-test & import snapshot + 3-line context anchor refresh
+  - `onto-oracle --state /tmp/onto.state query files|symbols|locks [filter]`
+  - `onto-oracle --state /tmp/onto.state query blast <sym_or_file> [--out|--rev|--both] [--depth 2]`
+  - `onto-oracle --state /tmp/onto.state query focus <seed_or_open> [--budget 300]`  # strict <300-tok working card
+  - `onto-oracle --state /tmp/onto.state query links <node_id>`    # Obsidian backlink card
+  - `onto-oracle --state /tmp/onto.state find "<q1|q2>" [--file <sub_path>]` / `show <rel_path> --lines 1:80`
+  - `onto-oracle --state /tmp/onto.state node <id> <kind> "<value>" --anchor <rel_path:L#> [--match <sub|>]`
+      Kinds: `constraint`, `fact`, `invariant`, `bug`, `plan`, `edit`, `lemma`, `claim`. Rejects blank lines; hashes 3-line window for drift & `AMBIGUOUS_RELOC`!
   - `onto-oracle --state /tmp/onto.state edge <src> <rel> <dst> [--anchor <id>] [--note "<txt>"]`
-      Relations: `implies`, `contradicts`, `fixes`, `touches`, `blocks`, `depends_on`, `guards`, `proves`, `supersedes`.
   - `onto-oracle --state /tmp/onto.state batch`  (pipe multiple node/edge/query lines via stdin in ONE call!)
-  - `onto-oracle --state /tmp/onto.state prove <proof_id> --nodes <n1,n2,...> --cmd "<shell test cmd>" [--timeout 120]`
-      Runs the build/test/constraint check ONCE, stores ONE compact proof record, and marks all listed nodes `PROVED`/`DISPROVED`!
-  - `onto-oracle --state /tmp/onto.state query check`      # audits STALE/STALE_PROOF anchors, CONFLICT, DISPROVED & open constraints/edits
-  - `onto-oracle --state /tmp/onto.state query checklist`  # open vs PROVED constraints, invariants, bugs, plans, edits
-  - `onto-oracle --state /tmp/onto.state query render`     # compact working-memory ontology graph
+  - `onto-oracle --state /tmp/onto.state prove <proof_id> --nodes <n1,n2,...> [--expect-red] --cmd "<shell cmd>" [--timeout 120]`
+      Use `--expect-red` on bug reproducers before editing (`RED_CONFIRMED` -> `PROVED [RED->GREEN]`)!
+  - `onto-oracle --state /tmp/onto.state mutate <rel_file> --cmd "<test cmd>" [--lines a,b] [--max 8]`
+      Pure-Rust diff-line boundary mutator (`<=|<`, `==|!=`, `&&|||`, `+1|-1`); surviving mutants become open `mutant` nodes!
+  - `onto-oracle --state /tmp/onto.state query check`      # audits STALE/AMBIGUOUS_RELOC/DISPROVED/mutants/open obligations/dropped P2P tests/new imports
+  - `onto-oracle --state /tmp/onto.state query render`     # compact working-memory graph (proof:* edges collapsed)
 
 REQUIRED MULTI-TURN ORACLE WORKFLOW:
-1. Start by running `ingest-code /app`, `query files`, and (if relevant) `query locks` / `query symbols`.
-2. Record ALL hard spec requirements/constraints (e.g. forbidden imports, public API signatures, branch/commit rules, edge cases) as `constraint` / `invariant` nodes early so nothing gets violated at the end.
-3. As you inspect files across turns, add grounded `fact`, `bug`, and per-file `edit` nodes with `--anchor <relpath:L#>` + semantic edges (use `batch`). Before editing shared symbols/types, run `query blast <symbol_or_file>`.
-4. After edits, re-run `ingest-code /app` + `query check` (re-verify any `STALE`/`STALE_PROOF` anchors!) and run shared `prove <proof_id> --nodes ... --cmd "..."` on your test suite & constraint checks until `query check` reports `ALL_CLEAR`.
-5. Do NOT put `/tmp/onto.state` inside `/app` (keep `/app` git working tree clean!).
+1. Start with `ingest-code /app` (or LSP `ingest-graph`), `query files`, and `query locks` / `query symbols`.
+2. Record ALL hard spec requirements/constraints as `constraint` / `invariant` nodes early.
+3. As you inspect files, add grounded `fact`, `bug`, and per-file `edit` nodes with `--anchor <relpath:L#>` + edges (`batch`). Run `query blast` before refactoring shared symbols/types.
+4. Where feasible, run `prove <bug_id> --expect-red --cmd "..."` before fixing, run `mutate <key_edited_file> --cmd "..."` on tricky boundary logic, re-run `ingest-code /app` + `query check` (pay attention to `[DROPPED_P2P_TESTS]` and `[INFO|NEW_IMPORTS]`!), and prove via shared `prove <proof_id> --nodes ... --cmd "..."` until `ALL_CLEAR`.
+5. Keep `/tmp/onto.state` outside `/app`.
 
 TASK INSTRUCTION:
 {instruction}
 
-FINAL RESPONSE FORMAT (include both sections at the end):
-1. `GRAPH_PROOF:` — paste the exact output of `onto-oracle --state /tmp/onto.state query render` and `query check`.
-2. `ORACLE_FEEDBACK:` — candid engineering critique of `onto-oracle` v0.5 as an Obsidian-style verifiable knowledge store on this multi-file SWE task:
-   - What actually saved turns/tokens or caught cross-file/concurrency/constraint bugs?
-   - What was still friction, noisy, or missing in the multi-turn "look at file -> add verifiable fact -> link -> prove" knowledge-store flow?
-   - Top 3 concrete upgrades for `onto-oracle` v0.6 (and how to structure a persistent verifiable knowledge store so a smaller <100K-context local model can reason cleanly over linked verified facts).
+FINAL RESPONSE FORMAT (ALWAYS include ALL THREE sections at the end):
+1. `GRAPH_PROOF:` — paste the output of `onto-oracle --state /tmp/onto.state query render` and `query check`.
+2. `TASK_DIFFICULTY_DEBRIEF:` — candid domain-specific debrief of what was genuinely hardest on THIS task: subtle invariants, cross-file traps, concurrency/type/protocol edge cases, near-misses, and which tests caught real defects.
+3. `ORACLE_FEEDBACK:` — candid engineering critique of `onto-oracle` v0.6 on THIS task & language:
+   - What saved turns/tokens or caught bugs (blast, locks, `focus`, `mutate`, P2P-test/import check, RED->GREEN)?
+   - What was still noisy, weak, or missing for this specific language/domain (e.g. LSP/compiler edges, knowledge-store persistence, proof granularity)?
+   - Top 3 concrete upgrades for v0.7 to help a smaller <100K-context local model crush tasks like this.
 """
 
 
@@ -452,8 +450,21 @@ def run_one(spec: dict[str, str], arm: str, out_dir: Path, timeout_s: int, model
             "verify_tail": ver.get("verify_tail", "")[-800:],
             "oracle_render_chars": len(oracle_render),
             "final_chars": len(final_txt),
+            "task_difficulty_debrief": extract_section(final_txt, "TASK_DIFFICULTY_DEBRIEF"),
+            "oracle_feedback": extract_section(final_txt, "ORACLE_FEEDBACK"),
         }
         (out_dir / f"result_{tid}.json").write_text(json.dumps(rec, indent=2))
+        append_debrief(
+            suite=spec["suite"],
+            task=tid,
+            domain=f"swe/{spec['lang']}",
+            arm=arm,
+            oracle_version="v0.6" if arm == "oracle" else "none",
+            passed=rec["passed"],
+            reward=float(rec["reward"]),
+            final_text=final_txt,
+            meta={"solve_s": solve_s, "cmd_calls": stats["cmd_calls"], "oracle_calls": stats["oracle_calls"]},
+        )
         u = stats["usage"]
         print(
             f"[{arm}] DONE  {tid}: reward={rec['reward']} (PASS={rec['passed']}) | "

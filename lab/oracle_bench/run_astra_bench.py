@@ -16,6 +16,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from debrief_ledger import append_debrief, extract_section
+
 ROOT = Path("/Users/tima/erisinky-wt/exp-lab/lab/oracle_bench")
 CODEX_BIN = "/Users/tima/.local/bin/codex"
 ORACLE_BIN = "/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/target/release/onto-oracle"
@@ -131,31 +133,34 @@ def build_prompt(task: dict, arm: str) -> str:
             "\n\n---\n"
             "Instructions:\n"
             "1. Solve the task accurately using whatever reasoning or local shell/python checks you normally prefer.\n"
-            "2. Keep your final response structured with:\n"
+            "2. ALWAYS structure your final response with ALL THREE sections:\n"
             "   - `FINAL_ANSWER:` (for math/science also include `\\boxed{...}`; for coding write `./solution.py`)\n"
-            "   - `PROCESS_LOG:` a crisp 5–8 line breakdown of HOW you solved it: (a) how you planned, "
-            "(b) what facts/invariants you anchored, (c) what you checked/verified, (d) any traps you avoided, "
-            "and (e) the shortest checkable proof/invariant that would let a smaller local model 1-shot this."
+            "   - `TASK_DIFFICULTY_DEBRIEF:` What was genuinely hard, deceptive, or error-prone on THIS task? "
+            "Include (a) key facts/invariants anchored, (b) subtle traps or edge cases you avoided, and "
+            "(c) the shortest checkable proof that would let a smaller local model 1-shot this.\n"
+            "   - `ORACLE_FEEDBACK:` What deterministic oracle primitive, knowledge-graph query, or verifier check "
+            "would best compress reasoning or prevent errors on THIS specific domain/category?"
         )
         return task["prompt"] + extra
 
-    # Arm B: with native Rust `onto-oracle`
+    # Arm B: with native Rust `onto-oracle` v0.6
     extra = (
         "\n\n---\n"
-        f"ORACLE TOOL AVAILABLE (`{ORACLE_BIN}` — native Rust semantic-ontology graph & deterministic checker):\n"
+        f"ORACLE TOOL AVAILABLE (`{ORACLE_BIN}` — native Rust semantic-ontology graph & deterministic checker v0.6):\n"
         "Use `onto-oracle` to ground facts into a tiny checkable ontology graph (`--state graph.onto`) and compress "
         "long chains of reasoning into short deterministic proofs.\n"
-        "Run `" + ORACLE_BIN + " --help` to see all verbs (`ingest-bank`, `ingest-code`, `find \"a|b|c\" --user-only`, "
-        "`show <anchor> --user-only`, `verify`, `node`, `edge`, `date delta|resolve`, `prove <id> --py <code>`, "
-        "`batch` from stdin to run many commands in ONE call, `query timeline|latest|count|absent|blast|render`).\n"
+        "Run `" + ORACLE_BIN + " --help` to see all verbs (`ingest-bank`, `ingest-file`, `ingest-graph`, `ingest-code`, "
+        "`find \"a|b|c\" --user-only`, `show <anchor> --user-only`, `verify`, `node ... [--match <sub|>]`, `edge`, "
+        "`date delta|resolve`, `prove <id> [--nodes a,b] [--expect-red] --py|--py-file|--cmd`, `mutate`, `batch`, "
+        "`query timeline|order|latest|count|absent|blast|focus|links|check|render`).\n"
         "Instructions:\n"
         "1. Use `onto-oracle --state graph.onto ...` (prefer `batch` to pack multiple graph/query/prove steps into 1–2 calls!) "
-        "to anchor facts, verify quotes/invariants/brute-force fuzz checks, and inspect `query render` before finalizing.\n"
-        "2. Keep your final response structured with:\n"
+        "to anchor facts, verify quotes/invariants/brute-force fuzz checks, and inspect `query check` + `query render` before finalizing.\n"
+        "2. ALWAYS structure your final response with ALL FOUR sections:\n"
         "   - `FINAL_ANSWER:` (for math/science also include `\\boxed{...}`; for coding write `./solution.py`)\n"
         "   - `GRAPH_PROOF:` paste the compact rendered ontology proof from `onto-oracle`.\n"
-        "   - `ORACLE_FEEDBACK:` 3–5 concrete, blunt engineering suggestions on what helped, where `onto-oracle` had "
-        "friction or missing verbs, and what exact primitives would compress long reasoning into short proofs (<100K ctx, ideally <3K out tok) for a smaller 24-layer local model."
+        "   - `TASK_DIFFICULTY_DEBRIEF:` What was genuinely hardest or most deceptive on THIS task/domain (traps, edge cases, subtle invariants)?\n"
+        "   - `ORACLE_FEEDBACK:` 3–5 concrete, blunt engineering suggestions on what helped vs had friction in `onto-oracle` v0.6 on THIS specific domain, and what exact primitives would compress long reasoning into short verified proofs (<100K ctx, ideally <3K out tok) for a smaller 24-layer local model."
     )
     return task["prompt"] + extra
 
@@ -244,7 +249,20 @@ def run_one(task: dict, arm: str, out_dir: Path, model: str, effort: str, timeou
         "reasoning_chars": reasoning_chars,
         "local_baseline": task["local_baseline"],
         "last_msg_path": str(last_msg_path),
+        "task_difficulty_debrief": extract_section(final_text, "TASK_DIFFICULTY_DEBRIEF"),
+        "oracle_feedback": extract_section(final_text, "ORACLE_FEEDBACK"),
     }
+    append_debrief(
+        suite="suite12",
+        task=tid,
+        domain=f"{task['category']}/{task['difficulty']}",
+        arm=arm,
+        oracle_version="v0.6" if arm == "oracle" else "none",
+        passed=bool(ok),
+        reward=1.0 if ok else 0.0,
+        final_text=final_text,
+        meta={"wall_s": round(wall_s, 1), "out_tok": out_tok, "oracle_calls": oracle_calls},
+    )
     print(
         f"[{arm:8}] {tid:18} ({task['category']:7}/{task['difficulty']:6}) | "
         f"{'PASS' if ok else 'FAIL'} | out={out_tok:5d}t in={in_tok:6d}t tools={tool_calls:2d} "
