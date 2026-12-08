@@ -18,7 +18,7 @@ use store::{Anchor, Edge, Node, OntologyGraph, SearchLog, VaultLock};
 
 fn usage() {
     eprintln!(
-        "onto-oracle v0.8 — Semantic-Ontology Graph, LSP Graph Ingestion, Vault CRUD & Inline DSL\n\n\
+        "onto-oracle v0.9.1 — Semantic-Ontology Graph, LSP Ingestion, KV-Mount Plan, Verification Receipts & Inline DSL\n\n\
 USAGE:\n\
   onto-oracle [--state|-s <file>] <command> [args...]   (or set ONTO_STATE=<file>)\n\n\
 COMMANDS:\n\
@@ -48,10 +48,14 @@ COMMANDS:\n\
                                    Re-run the saved command for <proof_id> and refresh all its target nodes\n\
   mutate <rel_file> --cmd <shell> [--lines <a,b>] [--max <N>] | mutate waive <mutant_id> --reason <txt>\n\
                                    Pure-Rust boundary mutator; auto-closes killed mutants; waive equivalent mutants\n\
+  kv-attach <anchor_or_sym> <slab> [--tokens <N>] [--mode zrk2]\n\
+                                   Attach a pre-computed ZRK2 KV cache slab to a symbol/file with automatic hash staleness check\n\
   batch                            Execute newline-separated CLI commands from stdin in ONE invocation\n\
-  dsl [file]                       Execute native inline Graph-as-Thought DSL (`@id = kind(\"v\", anc)`, `@a -rel-> @b`, `?check`)\n\
+  dsl [file]                       Execute native inline Graph-as-Thought DSL (`@id = kind(\"v\", anc)`, `@a -rel-> @b`, `?check`, `?receipt`)\n\
   reset [--working-only]           Clear working nodes/edges (keeping code index with --working-only) or wipe vault\n\
   export-vault <dir>               Export working ontology nodes + [[wikilinks]] as Obsidian Markdown notes with YAML frontmatter\n\
+  query receipt [--repo <dir>]     Bounded Review-Surface Receipt: SPEC_SURFACE, TRUST_AUDIT_SURFACE, TAINT & touched-path accounting\n\
+  query mount-plan <id> [--depth N] Plan which ZRK2 KV slabs are FRESH_KV / STALE_KV / NO_KV for a symbol or edit target\n\
   query focus <seed_or_open> [--budget <toks>]\n\
                                    Strict token-budgeted (default 300 tok) working card: open/stale/assumptions/mutants + 1-hop + proof\n\
   query files|symbols|locks [pat]  Inspect indexed files, symbols, and concurrency/sync/ordering sites\n\
@@ -1466,9 +1470,146 @@ fn cmd_kv_attach(g: &mut OntologyGraph, target: &str, slab_path: &str, tokens: u
     Ok(())
 }
 
+struct ReceiptReport {
+    receipt_hash: String,
+    verdict: &'static str,
+    spec_lines: Vec<String>,
+    trust_items: Vec<String>,
+    unaccounted: Vec<String>,
+    taints: Vec<String>,
+}
+
+fn infer_repo_dir(g: &OntologyGraph, explicit: Option<&str>) -> Option<PathBuf> {
+    if let Some(d) = explicit {
+        return Some(PathBuf::from(d));
+    }
+    for a in g.anchors.values() {
+        let p = Path::new(&a.path);
+        if p.exists() {
+            let mut cur = p.parent();
+            while let Some(dir) = cur {
+                if dir.join(".git").exists() {
+                    return Some(dir.to_path_buf());
+                }
+                cur = dir.parent();
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn compute_receipt(g: &OntologyGraph, explicit_repo: Option<&str>) -> ReceiptReport {
+    let mut spec_nodes: Vec<&Node> = g
+        .nodes
+        .values()
+        .filter(|n| matches!(n.kind.as_str(), "constraint" | "invariant"))
+        .collect();
+    spec_nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    let spec_lines: Vec<String> = spec_nodes
+        .iter()
+        .map(|n| {
+            let p = if n.proof.is_empty() { String::new() } else { format!(" | {}", n.proof) };
+            format!("{} ({}) [{}|{}] = {}{}", n.id, n.kind, n.status, n.anchor, n.value, p)
+        })
+        .collect();
+
+    let mut trust_items: Vec<String> = Vec::new();
+    let mut taints: Vec<String> = Vec::new();
+    for n in g.nodes.values().filter(|n| !is_raw_code_node(n) && n.kind != "proof") {
+        if n.kind == "assumption" {
+            trust_items.push(format!("ASSUMPTION [{}|{}] {} = {}", n.status, n.anchor, n.id, n.value));
+            if !matches!(n.status.as_str(), "VERIFIED" | "PROVED" | "DISPROVED" | "WAIVED") {
+                taints.push(format!("ungrounded_assumption:{}", n.id));
+            }
+        } else if n.status == "WAIVED" {
+            trust_items.push(format!("WAIVED_MUTANT [{}] {} ({})", n.anchor, n.id, n.proof));
+        } else if matches!(n.status.as_str(), "STALE" | "STALE_PROOF" | "AMBIGUOUS_RELOC" | "DISPROVED" | "CONFLICT" | "UNVERIFIED") {
+            taints.push(format!("{}:{}", n.status.to_lowercase(), n.id));
+        } else if matches!(n.kind.as_str(), "constraint" | "invariant" | "bug" | "edit" | "mutant") && n.status != "PROVED" {
+            taints.push(format!("open_{}:{}", n.kind, n.id));
+        }
+    }
+
+    let mut digest_in = String::new();
+    for n in g.nodes.values().filter(|n| !is_raw_code_node(n)) {
+        digest_in.push_str(&format!("{}|{}|{}|{}|{}\n", n.id, n.kind, n.status, n.anchor, n.hash));
+    }
+    let receipt_hash = fnv1a_12(&digest_in);
+
+    let mut accounted_paths: BTreeSet<String> = BTreeSet::new();
+    for n in g.nodes.values().filter(|n| matches!(n.kind.as_str(), "edit" | "bug" | "constraint" | "invariant" | "fact")) {
+        let (base, _) = parse_line_anchor(&n.anchor);
+        if !base.is_empty() { accounted_paths.insert(base); }
+    }
+    let mut unaccounted: Vec<String> = Vec::new();
+    if let Some(repo_dir) = infer_repo_dir(g, explicit_repo) {
+        if let Ok(out) = Command::new("git")
+            .args(["-C", &repo_dir.to_string_lossy(), "status", "--porcelain=v1"])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                for line in s.lines() {
+                    if line.len() > 3 {
+                        let path = line[3..].trim().trim_matches('"');
+                        if path.is_empty()
+                            || path.ends_with(".onto")
+                            || path.ends_with(".onto.lock")
+                            || path.contains("/target/")
+                            || path.starts_with("target/")
+                            || path.contains("__pycache__")
+                            || path.contains("node_modules/")
+                        {
+                            continue;
+                        }
+                        let covered = accounted_paths.iter().any(|ap| path.ends_with(ap) || ap.ends_with(path));
+                        if !covered {
+                            unaccounted.push(path.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let verdict = if taints.is_empty() && unaccounted.is_empty() { "UNTAINTED" } else { "TAINTED" };
+    ReceiptReport { receipt_hash, verdict, spec_lines, trust_items, unaccounted, taints }
+}
+
 fn cmd_query(g: &mut OntologyGraph, sub: &str, rest: &[String]) -> bool {
     let arg = rest.first().map(String::as_str);
     match sub {
+        "receipt" => {
+            // Anneal-inspired bounded Review-Surface Receipt (100% language-agnostic):
+            // Separates (1) SPEC_SURFACE, (2) TRUST_AUDIT_SURFACE, and (3) TOUCHED_PATH_ACCOUNTING.
+            let (relocated, staled) = refresh_working_anchors(g);
+            let explicit_repo = rest.windows(2).find(|w| w[0] == "--repo").map(|w| w[1].as_str());
+            let r = compute_receipt(g, explicit_repo);
+            println!("=== VERIFICATION RECEIPT (id={} | verdict={} | relocated={relocated} stale={staled}) ===", r.receipt_hash, r.verdict);
+            println!("SPEC_SURFACE ({}):", r.spec_lines.len());
+            for line in &r.spec_lines {
+                println!("  - {line}");
+            }
+            println!("TRUST_AUDIT_SURFACE ({} assumptions/waivers):", r.trust_items.len());
+            if r.trust_items.is_empty() {
+                println!("  (none)");
+            } else {
+                for item in &r.trust_items {
+                    println!("  - {item}");
+                }
+            }
+            if !r.unaccounted.is_empty() {
+                println!("UNACCOUNTED_TOUCHED_PATHS ({}): {:?}", r.unaccounted.len(), &r.unaccounted[..r.unaccounted.len().min(12)]);
+            }
+            if r.taints.is_empty() {
+                println!("TAINT: NONE");
+            } else {
+                println!("TAINT ({}): {}", r.taints.len(), r.taints.join(", "));
+            }
+            // Read-only audit: never mutate the vault file on disk when rendering a receipt.
+            false
+        }
         "mount-plan" => {
             let start = arg.unwrap_or("");
             let max_depth: usize = rest
@@ -2056,6 +2197,8 @@ fn cmd_dsl(g: &mut OntologyGraph, input: &str) -> Result<bool, String> {
             let q = q.trim();
             if q == "check" {
                 if dispatch(g, &["query".into(), "check".into()])? { dirty = true; }
+            } else if q == "receipt" {
+                if dispatch(g, &["query".into(), "receipt".into()])? { dirty = true; }
             } else if q == "status" {
                 let _ = dispatch(g, &["status".into()])?;
             } else if q == "render" {
@@ -2728,5 +2871,27 @@ mod tests {
         assert_ne!(compute_target_hash(&g, "calc.py").unwrap().1, saved_h);
 
         let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn v091_verification_receipt_taint_and_surface() {
+        let mut g = OntologyGraph::default();
+        dispatch(&mut g, &["node".into(), "c1".into(), "constraint".into(), "no data loss".into()]).unwrap();
+        dispatch(&mut g, &["node".into(), "a1".into(), "assumption".into(), "single writer".into()]).unwrap();
+        let r1 = compute_receipt(&g, None);
+        assert_eq!(r1.verdict, "TAINTED");
+        assert_eq!(r1.spec_lines.len(), 1);
+        assert_eq!(r1.trust_items.len(), 1);
+        assert!(r1.taints.iter().any(|t| t == "ungrounded_assumption:a1"));
+        assert!(r1.taints.iter().any(|t| t == "open_constraint:c1"));
+
+        // Prove constraint and waive/verify assumption -> UNTAINTED while still surfacing trust audit item
+        cmd_prove(&mut g, "p1", &["c1".into()], false, None, None, Some("echo ok"), 10).unwrap();
+        g.nodes.get_mut("a1").unwrap().status = "VERIFIED".into();
+        let r2 = compute_receipt(&g, None);
+        assert_eq!(r2.verdict, "UNTAINTED");
+        assert!(r2.taints.is_empty());
+        assert_eq!(r2.trust_items.len(), 1);
+        assert_ne!(r1.receipt_hash, r2.receipt_hash);
     }
 }

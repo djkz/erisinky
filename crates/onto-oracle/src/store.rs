@@ -26,6 +26,7 @@ impl VaultLock {
         loop {
             match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
                 Ok(_) => break,
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => break,
                 Err(_) => {
                     // Break stale lock older than 10s (e.g. crashed process)
                     if let Ok(meta) = fs::metadata(&lock_path) {
