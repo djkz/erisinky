@@ -146,6 +146,17 @@
 4. **Keep-vs-Drop Gate**: Re-measure Batch-1; keep only changes that catch real defects or cut tokens/turns; prune everything else.
 5. **Self-Reflexive Closure Gate**: Run `build_all.sh --self-check` (`onto-oracle` runs on itself + `cargo test` + `mutate`) — must return `UNTAINTED` before shipping.
 
+### EXP-10 — Local `Inkling 2 Mini` Mounted `ZRK2` (`archivist_v2_r16`) vs 4-Verb `onto-oracle` on Real 120K LongMemEval-S Banks (`2026-12-08`, `$0` M5 Max)
+- **Setup:** Real 120K-token / 47-episode LongMemEval-S `v1/slabs/` banks on M5 Max (`TML-d24-varloop-research-Q8_HYBRID.gguf` + `varloop-mtp-scale300-best-acc.safetensors`).
+- **Batch-1 Mounted `ZRK2` (`00ca467f`, multi-session counting, gold=`2`, `ERISINKY_ZRK2=1`, `archivist_v2_r16.ilora`, `--no-stamp`, 2 seeds):**
+  - `single_pass`: mounted `2/3` gold (`5.0s–7.4s`), **`0/2` clean** (`s=42` hallucinated April EMG as March; `s=100` missed Dr. Thompson → answered `1`).
+  - `wb_archivist`: mounted **`3/3` gold** (`20.7s–21.3s`, 3 rounds), **`1/2` PASS** (`s=42` exact `2` + `17d` delta; `s=100` double-counted Dr. Smith's primary-care visit as 2 appointments using session timestamp `2023/03/27`).
+- **Batch-3 Local `Inkling 2 Mini` + 4-Verb `onto-oracle` (`eval_inkley_oracle_mem.py`, `--effort low --max-tokens 1536`, `$0`):**
+  - **`00ca467f` (`multi-session` counting, gold=`2`):** **PASS** (`27.0s`, `4` calls) — *"2 doctor's appointments in March: Dr. Smith on March 3 and Dr. Thompson on March 20."* (Zero double-counting, zero future/hypothetical pollution.)
+  - **`0bb5a684` (`temporal-reasoning` day delta, gold=`7 days`):** **PASS** (`16.2s`, `4` calls) — Local Inkley called `date delta 2023-01-10 2023-01-17` on its own → *"7 days before (workshop Jan 10; team meeting Jan 17)."*
+  - **`0ddfec37_abs` (`knowledge-update` + ABSTENTION, gold=`not enough; baseball not football`):** **PASS** (`16.9s`, `4` calls) — Exhaustive OR-pipe synonym search + `ZERO_HITS` abstention → *"The history does not contain information about autographed footballs... It only mentions autographed baseballs."*
+  - **Total: `3/3 (100% PASS)`** across all 3 hardest LongMemEval-S failure classes at **`16–27s`/bank** and **`$0`** — zero ZRK packing overhead!
+
 ---
 
 ## 1B. MiniMax Sparse Attention 2 (`MSA2`, `arXiv:2612.07395`) & Memory Recall Status
