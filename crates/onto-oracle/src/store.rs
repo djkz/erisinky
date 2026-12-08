@@ -2,8 +2,58 @@
 //! Saved atomically as clean escaped line records (`.onto` / `.json`-extension friendly, human-inspectable).
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Process-safe advisory lock guard so two models (e.g. Astra + Inkling) can share the exact same
+/// `.onto` vault concurrently without losing writes or colliding on temp files.
+pub struct VaultLock {
+    lock_path: PathBuf,
+}
+
+impl VaultLock {
+    pub fn acquire(state_path: &Path) -> Self {
+        let mut lp = state_path.as_os_str().to_os_string();
+        lp.push(".lock");
+        let lock_path = PathBuf::from(lp);
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+                Ok(_) => break,
+                Err(_) => {
+                    // Break stale lock older than 10s (e.g. crashed process)
+                    if let Ok(meta) = fs::metadata(&lock_path) {
+                        if let Ok(mtime) = meta.modified() {
+                            if SystemTime::now().duration_since(mtime).unwrap_or_default() > Duration::from_secs(10) {
+                                let _ = fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = fs::remove_file(&lock_path);
+                        let _ = OpenOptions::new().write(true).create_new(true).open(&lock_path);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        Self { lock_path }
+    }
+}
+
+impl Drop for VaultLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Anchor {
@@ -174,7 +224,9 @@ impl OntologyGraph {
         for (k, v) in &self.meta {
             out.push_str(&format!("M\t{}\t{}\n", esc(k), esc(v)));
         }
-        let tmp = path.with_extension("tmp");
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(format!(".{}.tmp", std::process::id()));
+        let tmp = PathBuf::from(tmp_os);
         fs::write(&tmp, out).map_err(|e| format!("write tmp: {e}"))?;
         fs::rename(&tmp, path).map_err(|e| format!("rename state: {e}"))
     }

@@ -167,6 +167,28 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "onto_kv",
+        "description": (
+            "Attach pre-computed ZRK2/ZRK1 KV slab captures to anchored files/symbols (`op='attach'`) or "
+            "compute a fresh/stale/missing KV mount plan for a node's 1-hop neighborhood (`op='mount_plan'`) "
+            "so local Inkling can zero-copy mount only relevant functions per 1-file edit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["attach", "mount_plan"]},
+                "target": {"type": "string", "description": "Anchor/symbol (for attach) or edit/node ID (for mount_plan)"},
+                "slab_path": {"type": "string", "default": "", "description": "Path to .zrk2/.zrk1 KV slab (for attach)"},
+                "tokens": {"type": "integer", "default": 0},
+                "mode": {"type": "string", "default": "zrk2"},
+                "depth": {"type": "integer", "default": 1},
+                "vault": {"type": "string", "default": "default"},
+                "state_path": {"type": "string"},
+            },
+            "required": ["op", "target"],
+        },
+    },
+    {
         "name": "onto_manage",
         "description": (
             "Vault CRUD & Obsidian management: `list_vaults`, `rm` (args=[node_id]), `unlink` (args=[src,rel,dst]), "
@@ -267,6 +289,17 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> tuple[bool, str]:
         if lines:
             argv += ["--lines", ",".join(str(int(x)) for x in lines)]
         return run_oracle(state, argv, timeout=max(120, max_m * t_sec + 15))
+
+    if name == "onto_kv":
+        op = str(args["op"])
+        target = str(args["target"])
+        if op == "attach":
+            slab = str(args.get("slab_path") or "")
+            if not slab:
+                return False, "onto_kv op='attach' requires slab_path"
+            argv = ["kv-attach", target, slab, "--tokens", str(int(args.get("tokens", 0))), "--mode", str(args.get("mode", "zrk2"))]
+            return run_oracle(state, argv)
+        return run_oracle(state, ["query", "mount-plan", target, "--depth", str(int(args.get("depth", 1)))])
 
     if name == "onto_manage":
         op = str(args["op"])

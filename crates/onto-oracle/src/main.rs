@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use store::{Anchor, Edge, Node, OntologyGraph, SearchLog};
+use store::{Anchor, Edge, Node, OntologyGraph, SearchLog, VaultLock};
 
 fn usage() {
     eprintln!(
@@ -1434,9 +1434,109 @@ fn is_raw_code_edge(e: &Edge) -> bool {
     e.rel == "calls" || e.rel == "imports"
 }
 
+fn compute_target_hash(g: &OntologyGraph, target: &str) -> Option<(String, String)> {
+    // Returns (canonical_target_id, content_hash) for either an anchor file or a code symbol node
+    let (base_aid, line_range_opt) = if let Some(n) = g.nodes.get(target) {
+        let (b, l) = parse_line_anchor(&n.anchor);
+        (b, l)
+    } else {
+        let (b, l) = parse_line_anchor(target);
+        (b, l)
+    };
+    let a = resolve_anchor(g, &base_aid)?;
+    let txt = fs::read_to_string(&a.path).ok()?;
+    let h = if let Some(lno) = line_range_opt {
+        let lines: Vec<&str> = txt.lines().collect();
+        let lo = lno.saturating_sub(1);
+        let hi = (lo + 40).min(lines.len());
+        fnv1a_12(&lines[lo.min(hi)..hi].join("\n"))
+    } else {
+        fnv1a_12(&txt)
+    };
+    let canonical = if g.nodes.contains_key(target) { target.to_string() } else { a.id.clone() };
+    Some((canonical, h))
+}
+
+fn cmd_kv_attach(g: &mut OntologyGraph, target: &str, slab_path: &str, tokens: usize, mode: &str) -> Result<(), String> {
+    let (canonical, content_hash) = compute_target_hash(g, target)
+        .unwrap_or_else(|| (target.to_string(), String::from("unhashed")));
+    let rec = format!("{slab_path}|{content_hash}|{tokens}|{mode}");
+    g.meta.insert(format!("kv:{canonical}"), rec);
+    println!("KV_ATTACHED [{canonical}] -> {slab_path} (hash={content_hash}, tokens={tokens}, mode={mode})");
+    Ok(())
+}
+
 fn cmd_query(g: &mut OntologyGraph, sub: &str, rest: &[String]) -> bool {
     let arg = rest.first().map(String::as_str);
     match sub {
+        "mount-plan" => {
+            let start = arg.unwrap_or("");
+            let max_depth: usize = rest
+                .windows(2)
+                .find(|w| w[0] == "--depth")
+                .and_then(|w| w[1].parse().ok())
+                .unwrap_or(1);
+            // Collect <start> + 1..max_depth neighbors (depends_on/touches/fixes/guards/calls/imports)
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            let mut q: VecDeque<(String, usize)> = VecDeque::new();
+            if !start.is_empty() {
+                seen.insert(start.to_string());
+                q.push_back((start.to_string(), 0));
+            }
+            while let Some((cur, d)) = q.pop_front() {
+                if d >= max_depth { continue; }
+                for e in &g.edges {
+                    if e.src == cur && !e.src.starts_with("proof:") && seen.insert(e.dst.clone()) {
+                        q.push_back((e.dst.clone(), d + 1));
+                    } else if e.dst == cur && !e.src.starts_with("proof:") && matches!(e.rel.as_str(), "guards" | "implies" | "blocks") && seen.insert(e.src.clone()) {
+                        q.push_back((e.src.clone(), d + 1));
+                    }
+                }
+            }
+            // Resolve each collected node into unique mountable targets (symbol or file anchor)
+            let mut targets: BTreeSet<String> = BTreeSet::new();
+            for id in &seen {
+                if g.meta.contains_key(&format!("kv:{id}")) || g.anchors.contains_key(id) {
+                    targets.insert(id.clone());
+                } else if let Some(n) = g.nodes.get(id) {
+                    if !n.anchor.is_empty() {
+                        let (base_a, _) = parse_line_anchor(&n.anchor);
+                        if let Some(a) = resolve_anchor(g, &base_a) {
+                            targets.insert(a.id.clone());
+                        } else if !base_a.is_empty() {
+                            targets.insert(base_a);
+                        }
+                    }
+                }
+            }
+            println!("MOUNT_PLAN(root={start}, depth={max_depth}, targets={}):", targets.len());
+            let (mut fresh, mut stale, mut missing, mut tot_tok) = (0usize, 0usize, 0usize, 0usize);
+            for t in &targets {
+                if let Some(val) = g.meta.get(&format!("kv:{t}")) {
+                    let parts: Vec<&str> = val.split('|').collect();
+                    let slab = parts.first().copied().unwrap_or("");
+                    let saved_h = parts.get(1).copied().unwrap_or("");
+                    let toks: usize = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let mode = parts.get(3).copied().unwrap_or("zrk2");
+                    let cur_h = compute_target_hash(g, t).map(|(_, h)| h).unwrap_or_else(|| "missing".into());
+                    let slab_exists = Path::new(slab).exists() || saved_h == "unhashed";
+                    if (saved_h == cur_h || saved_h == "unhashed") && slab_exists {
+                        fresh += 1;
+                        tot_tok += toks;
+                        println!("  [FRESH_KV] {t} -> {slab} (tokens={toks}, mode={mode})");
+                    } else {
+                        stale += 1;
+                        let why = if saved_h != cur_h { "source hash changed" } else { "slab file missing" };
+                        println!("  [STALE_KV] {t} -> {slab} ({why} -> re-prefill required)");
+                    }
+                } else {
+                    missing += 1;
+                    println!("  [NO_KV]    {t} (not yet captured — prefill & kv-attach)");
+                }
+            }
+            println!("MOUNT_SUMMARY: fresh={fresh} stale={stale} missing={missing} est_fresh_tokens={tot_tok}");
+            false
+        }
         "files" => {
             let pat = arg.unwrap_or("").to_lowercase();
             let mut sym_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -2002,6 +2102,7 @@ fn run() -> Result<(), String> {
         state_path = PathBuf::from(args.get(i + 1).ok_or("--state requires path")?);
         i += 2;
     }
+    let _lock = VaultLock::acquire(&state_path);
     let mut g = OntologyGraph::load(&state_path);
     g.meta.insert("_state_path".into(), state_path.to_string_lossy().to_string());
     let dirty = dispatch(&mut g, &args[i..])?;
@@ -2096,6 +2197,14 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
                 "py-file" => cmd_prove(g, &pid, &extra, false, None, Some(&payload), None, t_sec),
                 _ => cmd_prove(g, &pid, &extra, false, Some(&payload), None, None, t_sec),
             }
+        }
+        "kv-attach" => {
+            let target = args.get(i).ok_or("kv-attach requires <anchor_or_sym> <slab_path>")?;
+            let slab = args.get(i + 1).ok_or("kv-attach requires <slab_path>")?;
+            let tokens: usize = args.windows(2).find(|w| w[0] == "--tokens").and_then(|w| w[1].parse().ok()).unwrap_or(0);
+            let mode = args.windows(2).find(|w| w[0] == "--mode").map(|w| w[1].as_str()).unwrap_or("zrk2");
+            dirty = true;
+            cmd_kv_attach(g, target, slab, tokens, mode)
         }
         "reset" => {
             let working_only = args.iter().any(|a| a == "--working-only");
@@ -2608,6 +2717,15 @@ mod tests {
         assert!(!g.nodes.contains_key("a1"));
         dispatch(&mut g, &["reprove".into(), "bug1".into()]).unwrap();
         assert_eq!(g.nodes["bug1"].status, "PROVED");
+
+        // v0.9: kv-attach + automatic hash invalidation on edit + mount-plan
+        let slab = td.join("calc.zrk2");
+        fs::write(&slab, b"ZRK2").unwrap();
+        cmd_kv_attach(&mut g, "calc.py", slab.to_str().unwrap(), 1200, "zrk2").unwrap();
+        let saved_h = g.meta["kv:calc.py"].split('|').nth(1).unwrap().to_string();
+        assert_eq!(compute_target_hash(&g, "calc.py").unwrap().1, saved_h);
+        fs::write(&src_py, "def clamp(x):\n    if x < 0:\n        return 0\n    return x\n").unwrap();
+        assert_ne!(compute_target_hash(&g, "calc.py").unwrap().1, saved_h);
 
         let _ = fs::remove_dir_all(&td);
     }
