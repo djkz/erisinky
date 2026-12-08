@@ -1140,10 +1140,14 @@ fn cmd_mutate(
     let swaps: &[(&str, &str)] = &[
         ("<=", "<"),
         (">=", ">"),
+        (" < ", " <= "),
+        (" > ", " >= "),
         ("==", "!="),
         ("!=", "=="),
         ("&&", "||"),
         ("||", "&&"),
+        (" and ", " or "),
+        (" or ", " and "),
         ("+ 1", "- 1"),
         ("- 1", "+ 1"),
     ];
@@ -1189,7 +1193,8 @@ fn cmd_mutate(
         if orig.ends_with('\n') { patched.push('\n'); }
         fs::write(&fpath, &patched).map_err(|e| format!("write mutant: {e}"))?;
         let mut cmd = Command::new("bash");
-        cmd.arg("-lc").arg(test_cmd);
+        // CRITICAL: Prevent Python .pyc bytecode poisoning when mutating & restoring within the same integer second!
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1").arg("-lc").arg(test_cmd);
         let run_res = run_with_timeout(cmd, timeout_secs);
         let _ = fs::write(&fpath, &orig);
         let (ok, _, _) = run_res?;
@@ -1915,24 +1920,32 @@ fn cmd_dsl(g: &mut OntologyGraph, input: &str) -> Result<bool, String> {
                 if let (Some(lp), Some(rp)) = (rhs.find('('), rhs.rfind(')')) {
                     let kind = rhs[..lp].trim().to_string();
                     let inside = rhs[lp + 1..rp].trim();
-                    // Split first quoted string `"..."` and optional `, anchor`
-                    let (val, anc) = if let Some(s) = inside.strip_prefix('"') {
+                    // Split `"value"[, anchor[, "match"]]`
+                    let (val, anc, msub) = if let Some(s) = inside.strip_prefix('"') {
                         if let Some(endq) = s.find('"') {
                             let v = s[..endq].to_string();
-                            let after = s[endq + 1..].trim().trim_start_matches(',').trim().to_string();
-                            (v, after)
+                            let after = s[endq + 1..].trim().trim_start_matches(',').trim();
+                            if let Some((a_part, m_part)) = after.split_once(',') {
+                                (v, a_part.trim().to_string(), m_part.trim().trim_matches('"').to_string())
+                            } else {
+                                (v, after.to_string(), String::new())
+                            }
                         } else {
-                            (inside.trim_matches('"').to_string(), String::new())
+                            (inside.trim_matches('"').to_string(), String::new(), String::new())
                         }
                     } else if let Some((v, a)) = inside.rsplit_once(',') {
-                        (v.trim().to_string(), a.trim().to_string())
+                        (v.trim().to_string(), a.trim().to_string(), String::new())
                     } else {
-                        (inside.to_string(), String::new())
+                        (inside.to_string(), String::new(), String::new())
                     };
                     let mut argv = vec!["node".into(), id.clone(), kind, val];
                     if !anc.is_empty() {
                         argv.push("--anchor".into());
                         argv.push(anc);
+                    }
+                    if !msub.is_empty() {
+                        argv.push("--match".into());
+                        argv.push(msub);
                     }
                     if dispatch(g, &argv)? { dirty = true; }
                     continue;
