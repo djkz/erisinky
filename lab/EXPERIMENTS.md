@@ -235,3 +235,31 @@ Receipt: [`lab/results/span45_20x2.raw.jsonl`](file:///Users/tima/erisinky-wt/ex
 * **Discordant flips:** `1` (`4L` only) vs `2` (`5L` only), **100% artificial 8,192-tok cap boundary jitter** (`McNemar p = 1.00`, zero finite wrong→right rescues).
 * **Throughput:** `plain_4L` **`86.47 tok/s`** vs `span_4L5L` **`80.65 tok/s` (`-6.7%`, `avgL = 4.228`)**, incompatible with `step_ride`.
 * **Decision:** Keep **plain `4L` + Exp 1c tuned DSpark** (`varloop-mtp-scale300-best-acc.safetensors`) for tonight's overnight benchmarks; never impose artificial 8K thinking caps on reasoning benchmarks (use 16K–32K + graceful thinking-close with answer reserve).
+
+---
+
+## 8. Local $0 RTX 4080 QLoRA → Native Metal `.ilora` Trainer (`lab/qlora/`, Verified & Armed)
+Built, parity-verified, and smoke-tested a zero-cloud-cost PyTorch CUDA QLoRA trainer on `rig` (`10.0.0.14`, RTX 4080 `15.57 GiB` VRAM, `30 GiB` RAM, `/data` `1.3T` free NVMe) for exact `Inkling 2 Mini` (`inkling2_loop` varloop, `N_PASS=4`, `60` virtual layers) -> native Metal `ILOR0001` `.ilora`.
+
+### Architecture & Memory Layout (`~9.1 GiB` Static VRAM)
+* [`lab/qlora/pack_qlora_base.py`](file:///Users/tima/erisinky-wt/exp-lab/lab/qlora/pack_qlora_base.py): Unpacks `TML-d24-varloop-research-Q8_HYBRID.gguf` into `config.json`, exact BF16/FP32 `non_moe.safetensors` (`1,305.4 MiB`, `653` tensors), and 24 symmetric block-32 INT4 MoE shards (`moe_q4_L{00..23}.safetensors`, `546.8 MiB` each) staged at `rig:/data/qlora/weights/` (plus `rig:/data/dspark/inkling_io.safetensors`).
+* [`lab/qlora/inkling_qlora_model.py`](file:///Users/tima/erisinky-wt/exp-lab/lab/qlora/inkling_qlora_model.py): Exact `AttnResMix`, loop controllers (`tanh(gain)/tanh(forget)`), static+dynamic `ShortConv`, `QK_CLIP`/`REL_CLIP`, NoPE relative-bias + virtual zero-logit sink tile-checkpointed attention (`q_chunk=256`), custom-autograd `Q4MoEFunction` (`Top-8 SiTU`), unpadded `200,058` vocab + `softcap=30.0`, and **deployment-matched `lora_start` side-role masking** (mounted bank tokens `< lora_start` run base-only K/V; adapter activates ONLY on `>= lora_start`, matching `inkarus` `[roles] archivist`). Keeps 12 Core MoE layers (`blk.6..17`, 80% of visits) in VRAM and streams 12 Prelude/Coda MoE layers from pinned host RAM via one reusable staging buffer.
+* [`lab/qlora/train_ilora.py`](file:///Users/tima/erisinky-wt/exp-lab/lab/qlora/train_ilora.py): Assistant-only chunked CE trainer with warmup+cosine LR, grad accum, val-loss best `.ilora` promotion, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, and graphics-aware RTX 4080 VRAM watchdog (`--pause-vram-mib 2000`).
+
+### Verification Receipts (`2026-12-07`)
+1. **Metal ↔ PyTorch Base Logit Parity (`4L`, 29-tok prompt, [`lab/qlora/check_qlora_parity.py`](file:///Users/tima/erisinky-wt/exp-lab/lab/qlora/check_qlora_parity.py) vs [`examples/dump_logits.rs`](file:///Users/tima/erisinky-wt/exp-lab/examples/dump_logits.rs)):**
+   * **Top-1:** Exact match — `37352` (`"Slid"`), Metal `28.3930` vs PyTorch `28.5987`
+   * **Full-vocab (`200,058` logits) Cosine:** **`0.997418`** (after 60 virtual layers with Q4_0 MoE)
+2. **5-Step RTX 4080 Smoke Trains (`n_pass=4`, `rank=8`, Attention + Controller LoRA = `8.95M` trainable params, `lora_start` side-role masking active, static VRAM `9.09–9.13 GiB`, `9.0s` warm load):**
+
+| Context `T` | `lora_start` | Peak VRAM Alloc | Steady `s/step` | Effective `tok/s` | Loss (5 steps) | `gnorm` |
+|---:|---:|---:|---:|---:|---|---|
+| **`2048`** | `1792` | **`12.13 GiB`** (`3.4 GiB` free) | **`10.53 s`** | `195 tok/s` | `12.2511 → 11.8178` | `0.50 → 1.13` |
+| **`4096`** | `3840` | **`13.95 GiB`** (`1.6 GiB` free) | **`16.41 s`** | **`250 tok/s`** | `12.1846 → 11.7828` | `0.50 → 1.20` |
+
+3. **Native Metal `.ilora` (`ILOR0001`) Round-Trip ([`examples/dump_logits.rs`](file:///Users/tima/erisinky-wt/exp-lab/examples/dump_logits.rs)):**
+   * Exported `smoke_test.ilora` (`17.13 MiB`, **624 tensors**: 24 layers × 7 attn LoRAs + 12 core layers × 4 ctrl × 3 sub, `lin_scale=2.00`, `moe_scale=0.00`).
+   * Loaded cleanly into Metal `PersonaAdapter::load` in **`8 ms`** with zero errors and shifted `4L` top-1 logit (`28.3930 → 28.3555`).
+4. **LongMemEval Haystack Disjointness Audit (`PASSED 100%`):**
+   * Verified all **`450 / 450`** non-eval LongMemEval-S questions have **`0` gold-session overlap** and **`0` eval gold sessions in any haystack** against the 50 retrieval/answer holdout questions (`98` distinct eval gold session IDs).
+5. **Status:** **ARMED & WAITING (`*after the baseline`).** Hold Archivist `.ilora` training until tonight's clean overnight baselines complete; then train on the 450 disjoint LongMemEval rollouts + paired Base vs Archivist eval (`≥ 20` held-out Qs × `2+` seeds).
