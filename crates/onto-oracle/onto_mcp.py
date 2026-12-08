@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Zero-dependency MCP Stdio Server for `onto-oracle` v0.8.
+"""Zero-dependency MCP Stdio Server for `onto-oracle` v0.10.0 (Lean 4-Verb Surface).
 
-Exposes 7 focused dev/reasoning tools backed by native Rust `onto-oracle` + named persistent vaults
-under `~/.onto/vaults/<vault>.onto` (with Obsidian Markdown export under `~/.onto/obsidian/<vault>/`).
-
-Protocol: MCP JSON-RPC 2.0 over newline-delimited stdio (compatible with Antigravity & Codex CLI).
+Exposes 4 lean, engine-smart tools (`onto_init`, `onto_ask`, `onto_note`, `onto_check`) backed by native Rust
+`onto-oracle` + named persistent vaults under `~/.onto/vaults/<vault>.onto`. Complexity (LSP, 3-line anchor
+relocation, .pyc-safe mutation, non-git file/import/sync diffing, ZRK2 KV staleness, VaultLock) stays inside
+the engine so models never have to memorize 20 commands. Legacy tool names remain dispatchable for compatibility.
 """
 from __future__ import annotations
 
@@ -48,164 +48,84 @@ def run_oracle(state: Path, argv: list[str], stdin_text: str | None = None, time
 
 TOOLS: list[dict[str, Any]] = [
     {
-        "name": "onto_ingest",
+        "name": "onto_init",
         "description": (
-            "Ingest a codebase, LSP/compiler graph (TS 7.1/tsgo, gopls, clangd, pyright, rust-analyzer), "
-            "single file/spec, or episode memory bank into a named persistent onto-oracle vault. "
-            "Snapshots P2P tests & baseline imports and refreshes 3-line hashes of existing working anchors."
+            "Initialize/refresh a named persistent vault on a codebase, memory bank (`v1/slabs/`), or single file. "
+            "Auto-detects target type, snapshots baseline files, P2P tests, app imports & sync/lock sites, "
+            "and bubbles a compact orientation card. Set `use_lsp=true` for compiler/LSP graph ingestion."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Absolute path to repo dir, file/spec, or memory bank dir"},
-                "mode": {"type": "string", "enum": ["code", "lsp", "file", "bank"], "default": "code"},
-                "lsp_cmd": {"type": "string", "description": "Optional explicit LSP server cmd for mode='lsp' (empty = auto-detect)"},
-                "call_hierarchy": {"type": "boolean", "default": False, "description": "Query LSP callHierarchy outgoing calls (mode='lsp')"},
-                "vault": {"type": "string", "default": "default", "description": "Named persistent vault (stored in ~/.onto/vaults/<vault>.onto)"},
-                "state_path": {"type": "string", "description": "Optional explicit .onto path overriding vault"},
+                "target": {"type": "string", "description": "Path to repo directory, memory bank dir, or single file"},
+                "use_lsp": {"type": "boolean", "default": False, "description": "Try auto-detected LSP (tsgo, gopls, clangd, pyright, rust-analyzer)"},
+                "vault": {"type": "string", "default": "default"},
+                "state_path": {"type": "string"},
             },
             "required": ["target"],
         },
     },
     {
-        "name": "onto_dsl",
+        "name": "onto_ask",
         "description": (
-            "Execute one or more inline Graph-as-Thought DSL lines in a SINGLE call against the vault. "
-            "Syntax: `@id = fact|assumption|constraint|invariant|bug|edit|plan|event(\"value\", rel/file:L#)`, "
-            "`@src -rel-> @dst`, `?find(\"a|b\")`, `?blast(\"sym\")`, `?focus(\"seed\")`, `?links(\"id\")`, `?status`, `?check`, `?order(a, b)`, `?reprove(id)`."
+            "Smart read-only query against the vault: pass a file/symbol for a `<600t` 5K-worker packet "
+            "(`[ROOT_PLAN] + [YOUR_TASK] + blast + [KV_MOUNT]`), search terms (`a|b`) for match-centered excerpts "
+            "(`--user-only` + `ZERO_HITS` abstention on memory banks), or `locks` / `timeline` / `latest` / `status`."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "script": {"type": "string", "description": "Newline-separated inline DSL lines"},
+                "query": {"type": "string", "default": "status", "description": "File/symbol, search terms (`a|b`), or `locks`/`timeline`/`latest`/`status`"},
+                "budget": {"type": "integer", "default": 600, "description": "Max token budget for worker packets"},
                 "vault": {"type": "string", "default": "default"},
                 "state_path": {"type": "string"},
             },
-            "required": ["script"],
         },
     },
     {
-        "name": "onto_query",
+        "name": "onto_note",
         "description": (
-            "Query or audit the vault: `status` (1-line dashboard), `focus` (<300-tok working card), "
-            "`packet` (one-shot 5K-worker packet: [ROOT_PLAN] + [YOUR_TASK] + [KV_MOUNT]), "
-            "`receipt` (Anneal-style bounded Review-Surface Receipt: SPEC_SURFACE, TRUST_AUDIT_SURFACE, taint & touched paths), "
-            "`check` (STALE/UNGROUNDED_ASSUMPTION/mutants/dropped P2P/new imports), `render`, `blast`, `links` "
-            "(Obsidian backlink card), `files`, `symbols`, `locks`, `find`, `show`, `checklist`, `timeline`, `order`, `latest`, `count`, `absent`."
+            "Record grounded constraints, invariants, assumptions, bugs, edits, events, or edges in ONE call using "
+            "inline DSL (`@id = kind(\"value\", rel/file:L#)`, `@a -rel-> @b`), or attach a ZRK2 KV slab (`kv_target` + `kv_slab`). "
+            "Engine auto-verifies 3-line hashes and immediately flags blank-line/CONFLICT/AMBIGUOUS_RELOC issues."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "op": {
-                    "type": "string",
-                    "enum": [
-                        "status", "focus", "packet", "receipt", "check", "render", "blast", "links", "files", "symbols",
-                        "locks", "checklist", "find", "show", "timeline", "order", "latest", "count", "absent"
-                    ],
-                },
-                "arg": {"type": "string", "default": "", "description": "Primary argument (query, symbol, node_id, anchor_id, filter)"},
-                "extra_args": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Optional flags like ['--budget', '300'] or ['--lines', '1:80'] or ['--user-only']"},
+                "script": {"type": "string", "default": "", "description": "Newline-separated inline DSL statements"},
+                "kv_target": {"type": "string", "default": "", "description": "Optional anchor/symbol to attach a KV slab to"},
+                "kv_slab": {"type": "string", "default": "", "description": "Optional path to .zrk2/.zrk1 KV slab"},
+                "kv_tokens": {"type": "integer", "default": 0},
                 "vault": {"type": "string", "default": "default"},
                 "state_path": {"type": "string"},
             },
-            "required": ["op"],
         },
     },
     {
-        "name": "onto_prove",
+        "name": "onto_check",
         "description": (
-            "Run a deterministic shell command or Python check ONCE, persist it for `onto_reprove`, "
-            "and attach PROVED/DISPROVED (or RED_CONFIRMED with expect_red=true -> PROVED [RED->GREEN]) across one or many target nodes."
+            "Universal verifier & completion gate: optionally runs a proof command (`cmd`, with `expect_red=true` for RED->GREEN), "
+            "re-runs all saved proofs (`reprove=true`), runs boundary mutation (`mutate_file` + `cmd`, or `waive_id` + `waive_reason`), "
+            "rescans the disk tree (git or non-git), and ALWAYS bubbles the bounded Verification Receipt "
+            "(`SPEC_SURFACE`, `PROOF_SURFACE`, `NEW_APP_IMPORTS`, `DROPPED_P2P_TESTS`, `SYNC_TOPOLOGY_DRIFT`, `UNACCOUNTED_TOUCHED_PATHS`, `TAINT`)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "id": {"type": "string", "description": "Proof ID (or target node ID when nodes is empty)"},
-                "nodes": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Target node IDs proved by this run"},
-                "cmd": {"type": "string", "default": "", "description": "Shell verification command"},
-                "py": {"type": "string", "default": "", "description": "Inline Python check"},
-                "py_file": {"type": "string", "default": "", "description": "Path to Python verification script"},
-                "expect_red": {"type": "boolean", "default": False, "description": "Confirm test fails RED before fixing (RED_CONFIRMED)"},
-                "timeout": {"type": "integer", "default": 90},
-                "vault": {"type": "string", "default": "default"},
-                "state_path": {"type": "string"},
-            },
-            "required": ["id"],
-        },
-    },
-    {
-        "name": "onto_reprove",
-        "description": "Replay a previously saved proof command after code edits and refresh all linked target nodes.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "proof_id": {"type": "string"},
-                "timeout": {"type": "integer", "default": 90},
-                "vault": {"type": "string", "default": "default"},
-                "state_path": {"type": "string"},
-            },
-            "required": ["proof_id"],
-        },
-    },
-    {
-        "name": "onto_mutate",
-        "description": (
-            "Run pure-Rust boundary mutation testing on an anchored file (auto-closes killed mutants, opens `mutant:*` nodes for survivors), "
-            "OR waive a mathematically equivalent mutant (`waive_id` + `waive_reason`)."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "file": {"type": "string", "default": "", "description": "Relative anchored file path to mutate"},
-                "cmd": {"type": "string", "default": "", "description": "Test command to run per mutant"},
+                "cmd": {"type": "string", "default": "", "description": "Optional test/verification shell command"},
+                "id": {"type": "string", "default": "suite", "description": "Proof ID when running `cmd`"},
+                "nodes": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Optional target node IDs (defaults to all open obligations)"},
+                "expect_red": {"type": "boolean", "default": False},
+                "reprove": {"type": "boolean", "default": False},
+                "mutate_file": {"type": "string", "default": "", "description": "Optional relative file to boundary-mutate against `cmd`"},
                 "lines": {"type": "array", "items": {"type": "integer"}, "default": []},
-                "max_mutants": {"type": "integer", "default": 12},
-                "timeout": {"type": "integer", "default": 60},
-                "waive_id": {"type": "string", "default": "", "description": "Mutant node ID to waive as equivalent"},
-                "waive_reason": {"type": "string", "default": "", "description": "Algebraic/semantic reason mutant is equivalent"},
+                "waive_id": {"type": "string", "default": ""},
+                "waive_reason": {"type": "string", "default": ""},
+                "repo": {"type": "string", "default": ""},
+                "timeout": {"type": "integer", "default": 120},
                 "vault": {"type": "string", "default": "default"},
                 "state_path": {"type": "string"},
             },
-        },
-    },
-    {
-        "name": "onto_kv",
-        "description": (
-            "Attach pre-computed ZRK2/ZRK1 KV slab captures to anchored files/symbols (`op='attach'`) or "
-            "compute a fresh/stale/missing KV mount plan for a node's 1-hop neighborhood (`op='mount_plan'`) "
-            "so local Inkling can zero-copy mount only relevant functions per 1-file edit."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "op": {"type": "string", "enum": ["attach", "mount_plan"]},
-                "target": {"type": "string", "description": "Anchor/symbol (for attach) or edit/node ID (for mount_plan)"},
-                "slab_path": {"type": "string", "default": "", "description": "Path to .zrk2/.zrk1 KV slab (for attach)"},
-                "tokens": {"type": "integer", "default": 0},
-                "mode": {"type": "string", "default": "zrk2"},
-                "depth": {"type": "integer", "default": 1},
-                "vault": {"type": "string", "default": "default"},
-                "state_path": {"type": "string"},
-            },
-            "required": ["op", "target"],
-        },
-    },
-    {
-        "name": "onto_manage",
-        "description": (
-            "Vault CRUD & Obsidian management: `list_vaults`, `rm` (args=[node_id]), `unlink` (args=[src,rel,dst]), "
-            "`reanchor` (args=[node_id, file:L#, optional_match]), `reset` (args=['--working-only'] or []), "
-            "`export_vault` (exports Obsidian .md notes with [[wikilinks]] & YAML frontmatter to ~/.onto/obsidian/<vault>/ or args[0])."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "op": {"type": "string", "enum": ["list_vaults", "rm", "unlink", "reanchor", "reset", "export_vault"]},
-                "args": {"type": "array", "items": {"type": "string"}, "default": []},
-                "vault": {"type": "string", "default": "default"},
-                "state_path": {"type": "string"},
-            },
-            "required": ["op"],
         },
     },
 ]
@@ -214,6 +134,58 @@ TOOLS: list[dict[str, Any]] = [
 def handle_tool_call(name: str, args: dict[str, Any]) -> tuple[bool, str]:
     vault = args.get("vault") or "default"
     state = resolve_state(vault, args.get("state_path"))
+
+    if name == "onto_init":
+        target = str(args["target"])
+        if args.get("use_lsp"):
+            p = subprocess.run([sys.executable, LSP_BRIDGE, "--root", target, "--auto"], capture_output=True, text=True, timeout=120)
+            if p.returncode == 0 and p.stdout.strip():
+                return run_oracle(state, ["ingest-graph", "-"], stdin_text=p.stdout)
+        return run_oracle(state, ["init", target])
+
+    if name == "onto_ask":
+        q = str(args.get("query") or "status")
+        budget = int(args.get("budget", 600))
+        return run_oracle(state, ["ask", q, "--budget", str(budget)])
+
+    if name == "onto_note":
+        outs: list[str] = []
+        ok_all = True
+        script = str(args.get("script") or "").strip()
+        if script:
+            ok, out = run_oracle(state, ["note", "-"], stdin_text=script)
+            ok_all = ok_all and ok
+            outs.append(out)
+        if args.get("kv_target") and args.get("kv_slab"):
+            ok, out = run_oracle(state, ["kv-attach", str(args["kv_target"]), str(args["kv_slab"]), "--tokens", str(int(args.get("kv_tokens", 0)))])
+            ok_all = ok_all and ok
+            outs.append(out)
+        return ok_all, "\n".join(outs) if outs else "(no note or kv attachment provided)"
+
+    if name == "onto_check":
+        if args.get("waive_id"):
+            ok1, out1 = run_oracle(state, ["mutate", "waive", str(args["waive_id"]), "--reason", str(args.get("waive_reason") or "equivalent")])
+            ok2, out2 = run_oracle(state, ["check"])
+            return ok1 and ok2, f"{out1}\n{out2}"
+        argv = ["check"]
+        t_sec = int(args.get("timeout", 120))
+        argv += ["--timeout", str(t_sec)]
+        if args.get("mutate_file"):
+            argv += ["--mutate", str(args["mutate_file"])]
+            if args.get("lines"):
+                argv += ["--lines", ",".join(str(int(x)) for x in args["lines"])]
+        if args.get("cmd"):
+            argv += ["--cmd", str(args["cmd"]), "--id", str(args.get("id") or "suite")]
+        nodes = [str(n) for n in (args.get("nodes") or []) if str(n).strip()]
+        if nodes:
+            argv += ["--nodes", ",".join(nodes)]
+        if args.get("expect_red"):
+            argv.append("--expect-red")
+        if args.get("reprove"):
+            argv.append("--reprove")
+        if args.get("repo"):
+            argv += ["--repo", str(args["repo"])]
+        return run_oracle(state, argv, timeout=max(150, t_sec + 30))
 
     if name == "onto_ingest":
         target = str(args["target"])

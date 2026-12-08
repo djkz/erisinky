@@ -260,22 +260,19 @@ Before finishing, include two short debrief sections:
         return f"""Solve this software engineering task (`{tid}`).
 
 {env_block}
-Optional tool available inside the container: `onto-oracle` v0.9.2 (`/usr/local/bin/onto-oracle --state /tmp/onto.state`; keep `/tmp/onto.state` outside `/app`).
-Use whichever commands actually help you explore, verify, or stay oriented:
-- `ingest-code /app` (indexes symbols, sync/lock sites, baseline P2P tests & imports)
-- `query files|symbols|locks [pat]`, `query blast <sym> [--depth 2]`, `query focus <seed> --budget 300`, `query packet <file> --budget 600`
-- `dsl` / `node <id> constraint|invariant|assumption|bug|edit "<val>" --anchor <file:L#>` / `edge <src> <rel> <dst>`
-- `prove <id> [--nodes a,b] [--expect-red] --cmd "<cmd>"` (saves command for `reprove <id>`)
-- `mutate <rel_file> --cmd "<test cmd>" [--lines a,b] [--max 8]` (boundary mutator; `mutate waive <id> --reason "..."` for equivalent mutants)
-- Final completion check: run `onto-oracle --state /tmp/onto.state query receipt` (and `query check`) before wrapping up to audit open obligations, assumptions, dropped P2P tests, new imports, and unaccounted modified files.
+Optional 4-verb helper inside the container: `onto-oracle --state /tmp/onto.state` (keep state outside `/app`):
+- `init /app` — indexes symbols/locks and snapshots baseline files, P2P tests, imports & sync sites.
+- `ask <file_or_symbol|locks|query>` — returns a `<600t` working packet + blast radius (or text/lock search).
+- `note '@id = constraint|invariant|assumption|bug|edit("...", file:L#)'` — records line-hashed facts/edges.
+- `check [--cmd "<test>" [--expect-red]] [--mutate <file>] [--reprove]` — runs/re-runs proofs or boundary mutation, rescans disk, and prints the Verification Receipt (open obligations, assumptions, `NEW_APP_IMPORTS` / `NEW_TEST_IMPORTS`, `DROPPED_P2P_TESTS`, `SYNC_TOPOLOGY_DRIFT`, `UNACCOUNTED_TOUCHED_PATHS`).
 
 TASK INSTRUCTION:
 {instruction}
 
 Before finishing, include three brief sections:
-1. `GRAPH_PROOF:` output of `onto-oracle --state /tmp/onto.state query receipt` (if you used the oracle).
+1. `GRAPH_PROOF:` output of `onto-oracle --state /tmp/onto.state check` (if you used it).
 2. `TASK_DIFFICULTY_DEBRIEF:` what was genuinely hardest, subtle invariants/edge cases, and what tests caught real bugs.
-3. `ORACLE_FEEDBACK:` candid keep-vs-drop feedback on `onto-oracle` v0.9.2 (what saved turns/caught bugs vs what was noise or missing).
+3. `ORACLE_FEEDBACK:` candid keep-vs-drop feedback on the 4-verb `onto-oracle` v0.10.0 (what saved turns/caught bugs vs what was noise or missing).
 """
     else:
         return f"""You are solving a hard multi-file software engineering benchmark task (`{tid}`) using our native Rust Semantic-Ontology Oracle v0.6 (`/usr/local/bin/onto-oracle`, state file `/tmp/onto.state` inside container `{cid}`).
@@ -490,7 +487,7 @@ def run_one(spec: dict[str, str], arm: str, out_dir: Path, timeout_s: int, model
             task=tid,
             domain=f"swe/{spec['lang']}",
             arm=arm,
-            oracle_version=f"v0.9.2-{prompt_mode}" if arm == "oracle" else "none",
+            oracle_version=f"v0.10.0-{prompt_mode}" if arm == "oracle" else "none",
             passed=rec["passed"],
             reward=float(rec["reward"]),
             final_text=final_txt,
