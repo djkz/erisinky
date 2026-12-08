@@ -1,8 +1,46 @@
 # Harness Integration Brief: External-Attention Memory (`score_last` + `paste_ranges` + Provenance-Stamped Whiteboard) & `$0` Local RTX 4080 QLoRA/Distillation
 
 **Branch / Worktree:** `exp-lab` (`/Users/tima/erisinky-wt/exp-lab`)  
-**Date:** 2026-12-07  
-**Scope:** Ready-to-port architectural receipts, 2×2 ablations, honest caveats, and concrete `memory-attn` / `inkarus` integration checklist.
+**Date:** 2026-12-08  
+**Scope:** Ready-to-port architectural receipts, held-out ablations (including the night-2026-12-07 stamper falsification), `$0` RTX 4080 QLoRA/Distillation results, and implemented MSA2 (`arXiv:2612.07395`) MBP optimizations #1–#3.
+
+---
+
+## 0. Critical Update (2026-12-08 Morning Audit & Falsification)
+
+> [!WARNING]
+> **DO NOT SHIP `stamp_provenance()` v2 in its current form.** The night-2026-12-07 held-out check ([`night-2026-12-07.md`](file:///Users/tima/inkarus/docs/plans/night-2026-12-07.md)) falsified its generalization:
+> - **20 unseen temporal questions:** `19/40` ON vs `18/40` OFF (noise).
+> - **`lme24` regression:** flat overall (`16` vs `17/48`), **regressed `knowledge-update` from `6/8 → 3/8`** (dropped real short/paraphrased facts as "ungrounded") and **failed abstention every time** it was ON.
+> - **All 2026-12-08 fine-tune evals below run with `--no-stamp`** so adapter gains are cleanly isolated.
+
+### What *Did* Deliver Real, Verified Wins on MBP (M5 Max)
+1. **`4L → 2L` Rank-16 Pure-KL Distillation ([`distill_4to2_v2_r16.ilora`](file:///Users/tima/erisinky-wt/exp-lab/lab/results/distill_4to2_v2_r16.ilora), `34 MiB`, `val_kl: 0.2238 → 0.0978`, `-56.3%`):**
+   - Metal 23-doc unseen code benchmark (`n=1,472`): `base_4L` `79.6 tok/s` (`NLL 1.0566`) vs `base_2L` `120.2 tok/s` (`NLL 1.0899`) vs `2L + distill_4to2_v1` (r8) `114.5 tok/s` (`NLL 1.0850`, `14.7%` gap closed) vs **`2L + distill_4to2_v2_r16` (r16) `113.5 tok/s` (`+42.6%` vs `4L`, cleanly above the `100 tok/s` floor, only `1.0 tok/s` overhead vs r8) & `NLL 1.0788` (`33.3%` of the entire `4L→2L` gap closed!)**.
+2. **100% On-Policy STaR/RFT [`archivist_v2.ilora`](file:///Users/tima/erisinky-wt/exp-lab/lab/results/archivist_v2.ilora) (`10.2 MiB`, r8, `--no-ctrl-lora`, `scale=1.0`, `--no-stamp`):**
+   - **Real 333K `agy` (`transcript_3day`, M01–M15, 2 seeds = 30 runs/arm, exact 67-fact rubric):**
+     - `single_pass`: **`11/30 (36.7%, +6.7 pp)`** vs Base `9/30 (30.0%)`, **`10.7s/Q` vs `12.0s/Q` (`11%` faster!)**, `127` vs `128` think tok/Q, zero repetition.
+     - `wb_archivist`: **`7/30 (23.3%, +3.3 pp)`** vs Base `6/30 (20.0%)`, facts **`52/134 (38.8%, +5.2 pp)`** vs Base `45/134 (33.6%)`, **`24.5s/Q` vs `26.2s/Q` (`6.5%` faster!)**.
+   - **Held-out LongMemEval-S (`lme24` hard slice: 4 `knowledge-update` + 5 `multi-session` + 3 `temporal-reasoning`, 2 seeds = 24 paired runs/arm, `--no-stamp`, per-row verdicts saved in [`lme_archivist_v2_verdicts.jsonl`](file:///Users/tima/erisinky-wt/exp-lab/lab/results/lme_archivist_v2_verdicts.jsonl)):**
+     - **`wb_archivist`**: Base `8/24 (33.3%)` → **`archivist_v2` `11/24 (45.8%, +12.5 pp!)`** (`knowledge-update` `3/8 → 4/8`, `multi-session` `4/10 → 5/10`, `temporal-reasoning` `1/6 → 2/6`), **`+4 gained / -1 lost`**, `456t` vs `473t` think, **`13.3s` vs `16.2s` (`17.9%` faster)**, **`0` over-refusals**, **`0` empty boards**.
+     - The **1** loss (`80ec1f4f s=42`) was `partial_gold_mounted` under `INK_BANK_INDEX=i8` (`MntAll 21/24` vs `24/24` exact fp16); on all `21/24` runs with all gold mounted, `archivist_v2` went **`+4 / -0` (`52.4%` vs `33.3%`, `+19.0 pp`!)**.
+     - **Actionable retrieval takeaway:** Use `ExactFp16` (or unpooled Q8) at `<= 500K` tokens for `100%` `MntAll`, and use `Msa2Pool4I8` / `Msa2Pool4Wht2` as **Stage-1 coarse filter (top 512 pages) → exact unpooled rerank** at `1M–10M` tokens.
+   - **Real MBP Memory Fix Discovered Live:** Packing 4 consecutive `12–13 GiB` `ZRK1` banks through macOS Unified Buffer Cache evicted the `18.3 GiB` GGUF (`+87.7M` pageins → `319s/round` cliff at Bank 5). Adding `F_NOCACHE` to [`ZeroRopeKvCache::write_disk`](file:///Users/tima/erisinky-wt/exp-lab/src/kv_share.rs#L3872-L3883) + `ERISINKY_ZRK2=1` (`4.99 GiB`) completely eliminated the cliff (`+8` pageouts across 8 consecutive 120K banks, full `11s–13s` speed!).
+3. **MSA2 (`arXiv:2612.07395`) MBP Optimizations #1–#3 Implemented, Unit-Tested (`42/42` pass), and Benchmarked ([`examples/bench_msa2_opts.rs`](file:///Users/tima/erisinky-wt/exp-lab/examples/bench_msa2_opts.rs)):**
+   - **Opt #1 — Exp-Free Compressed `bank.rs` Index ([`src/bank.rs`](file:///Users/tima/erisinky-wt/exp-lab/src/bank.rs), `333K` `agy` M01–M15):**
+     - `ExactFp16`: `650.5 MiB` (`19.1 GiB/10M tok`), `7.61 ms/Q`, `20.6%` exact attention mass@16K.
+     - **`Msa2Pool4I8`** (`4→1` salience-pooled INT8, exp-free max-logit): **`82.8 MiB` (`7.9×` smaller, `2.4 GiB/10M tok`)**, **`4.12 ms/Q` (`1.85×` faster)**, `83.2%` Top-256 overlap, **`19.9% / 20.6%` (`96.6%`) exact mass captured!**
+     - **`Msa2Pool4Wht2`** (`4→1` salience-pooled WHT-2bit): **`21.6 MiB` (`30.1×` smaller, `0.6 GiB/10M tok`)**, **`4.65 ms/Q` (`1.64×` faster)**, `77.6%` Top-256 overlap, **`19.5% / 20.6%` (`94.7%`) exact mass captured!**
+     - **`Msa2Pool4Wht2Pure`** (single-pass 100% exp-free, zero `lse` buffer): **`21.6 MiB` (`30.1×` smaller)**, **`4.22 ms/Q` (`1.80×` faster)**, **`18.6% / 20.6%` (`90.3%`) exact mass captured!**
+   - **Opt #2 — Lookahead Async NVMe Cold-Page Prefetch ([`src/kv256k.rs`](file:///Users/tima/erisinky-wt/exp-lab/src/kv256k.rs), `ColdPrefetchHandle` + `submit_lookahead_batch`):**
+     - Parallel `F_NOCACHE pread` into `StorageModeShared` hidden behind a 2.0 ms SWA window (`5` intervening SWA layers `L6..L10`):
+       - `K=8` cold pages (`8.25 MiB`): `sync_stall = 1.81 ms` → `submit = 3.8 µs`, `bg_io = 1.96 ms`, **`wait_stall = 0.000 ms (100.0% hidden!)`**
+       - `K=16` cold pages (`16.50 MiB`): `sync_stall = 1.75 ms` → `submit = 2.8 µs`, `bg_io = 1.63 ms`, **`wait_stall = 0.000 ms (100.0% hidden!)`**
+   - **Opt #3 — `ZRK2` Compact NoPE Q8 + Slot-Deduped Cold Slabs ([`src/kv_share.rs`](file:///Users/tima/erisinky-wt/exp-lab/src/kv_share.rs), `ERISINKY_ZRK2=1|notaps`):**
+     - Packed 4 real LongMemEval slabs (`22,288` tokens):
+       - `ZRK1` (baseline): `13.25 GiB / 125K`, pack `6,998 ms`, mount `479.5 ms`, logit `cos = 1.000000`.
+       - **`ZRK2 (Q8+taps)`**: **`4.99 GiB / 125K` (`2.66×` smaller)**, pack `6,811 ms`, **mount `191.9 ms` (`2.50×` faster!)**, **`cos = 0.999911` (`top1 = MATCH`)**.
+       - **`ZRK2 (Q8+notap)`**: **`2.84 GiB / 125K` (`4.66×` smaller)**, pack `6,870 ms`, **mount `66.7 ms` (`7.19×` faster!)**, **`cos = 0.999911` (`top1 = MATCH`)**.
 
 ---
 

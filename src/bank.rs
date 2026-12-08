@@ -22,8 +22,115 @@ use std::path::{Path, PathBuf};
 
 /// Tokens per scored page.
 pub const PAGE: usize = 64;
+/// Tokens pooled into one MSA2 compressed index key (`4 -> 1`).
+pub const MSA2_POOL: usize = 4;
+/// Sub-blocks per page (`64 / 4 = 16`).
+pub const MSA2_NSUB: usize = PAGE / MSA2_POOL;
 /// Query heads per K/V head.
 const GQA: usize = NH / NKV;
+
+/// Scoring mode for `BankKeys`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BankIndexMode {
+    /// Exact fp16 L5 keys + token-level online logsumexp (`k_bank_lse` -> `k_bank_lz` -> `k_bank_score`).
+    ExactFp16,
+    /// MSA2 4->1 salience-pooled INT8 keys (`7.9x` smaller) + exp-free max-logit per page + page softmax.
+    Msa2Pool4I8,
+    /// MSA2 4->1 salience-pooled WHT-2bit keys (`30x` smaller) + exp-free max-logit per page + page softmax.
+    Msa2Pool4Wht2,
+    /// MSA2 4->1 salience-pooled WHT-2bit keys + 100% exp-free single-pass `max(0, max_logit - sink)` scoring.
+    Msa2Pool4Wht2Pure,
+}
+
+impl BankIndexMode {
+    pub fn from_env() -> Self {
+        match std::env::var("INK_BANK_INDEX").ok().as_deref().map(str::trim) {
+            Some("i8") | Some("msa2_i8") => Self::Msa2Pool4I8,
+            Some("wht2") | Some("msa2_wht2") => Self::Msa2Pool4Wht2,
+            Some("wht2_pure") | Some("pure") => Self::Msa2Pool4Wht2Pure,
+            _ => Self::ExactFp16,
+        }
+    }
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct Msa2PageI8 {
+    sc: [u16; MSA2_NSUB],
+    k_i8: [[i8; HD]; MSA2_NSUB],
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct Msa2PageWht2 {
+    sc: [u16; MSA2_NSUB],
+    k_w2: [[u32; 8]; MSA2_NSUB],
+}
+
+const LM2_CUT: [f32; 3] = [-0.9815988, 0.0, 0.9815988];
+
+/// Orthonormal 128-point Fast Walsh-Hadamard Transform (`1/sqrt(128)`).
+#[inline]
+fn fwht_128(v: &mut [f32; HD]) {
+    let mut len = 1usize;
+    while len < HD {
+        let step = len * 2;
+        let mut i = 0;
+        while i < HD {
+            for j in 0..len {
+                let a = v[i + j];
+                let b = v[i + j + len];
+                v[i + j] = a + b;
+                v[i + j + len] = a - b;
+            }
+            i += step;
+        }
+        len = step;
+    }
+    let inv = 1.0f32 / (HD as f32).sqrt();
+    for x in v.iter_mut() {
+        *x *= inv;
+    }
+}
+
+/// Salience-weighted (L2-norm softmax) 4->1 pooling of `t0..t1` keys for KV head `g` (supports both `ZRK1` & `ZRK2`).
+#[inline]
+fn pool_salience_4(map: &MappedZrk, g: usize, t0: usize, t1: usize, out: &mut [f32; HD]) {
+    let cnt = t1 - t0;
+    let mut rows = [[0f32; HD]; MSA2_POOL];
+    let mut norms = [0f32; MSA2_POOL];
+    let mut max_r = f32::NEG_INFINITY;
+    for (i, t) in (t0..t1).enumerate() {
+        map.read_slot0_key_f32(g, t, &mut rows[i]);
+        let mut s2 = 0f32;
+        for c in 0..HD {
+            let x = rows[i][c];
+            s2 += x * x;
+        }
+        let r = s2.sqrt();
+        norms[i] = r;
+        if r > max_r {
+            max_r = r;
+        }
+    }
+    let mut w = [0f32; MSA2_POOL];
+    let mut wsum = 0f32;
+    for i in 0..cnt {
+        let e = (norms[i] - max_r).exp();
+        w[i] = e;
+        wsum += e;
+    }
+    let inv = if wsum > 0.0 { 1.0 / wsum } else { 1.0 / cnt as f32 };
+    for x in out.iter_mut() {
+        *x = 0.0;
+    }
+    for i in 0..cnt {
+        let wi = w[i] * inv;
+        for c in 0..HD {
+            out[c] += wi * rows[i][c];
+        }
+    }
+}
 
 /// A block of a bank, by its index in the paths `BankKeys::open` was given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -43,6 +150,8 @@ struct Block {
 pub struct BankKeys {
     /// Before `blocks`, so the buffers over the mappings go before the mappings do.
     gpu: RefCell<Option<GpuKeys>>,
+    msa2_i8: RefCell<Option<Buf>>,
+    msa2_wht2: RefCell<Option<Buf>>,
     blocks: Vec<Block>,
     pages: usize,
 }
@@ -90,10 +199,15 @@ impl BankKeys {
         for p in paths {
             let path = p.as_ref().to_path_buf();
             let map = MappedZrk::open(&path).ok_or_else(|| format!("{}: not a .zrk block (missing or malformed)", path.display()))?;
-            let r = map.as_ref();
-            let n = r.toks.len();
-            if n == 0 || r.full_kv.len() < NKV * n * HD || r.full_kv.len() % (2 * NKV * n * HD) != 0 {
-                return Err(format!("{}: {} K/V values for {n} tokens is no whole number of full slots", path.display(), r.full_kv.len()));
+            let n = map.n_toks();
+            if n == 0 || map.n_full_slots == 0 {
+                return Err(format!("{}: invalid block ({n} tokens, {} full slots)", path.display(), map.n_full_slots));
+            }
+            if !map.is_zrk2() {
+                let r = map.as_ref();
+                if r.full_kv.len() < NKV * n * HD || r.full_kv.len() % (2 * NKV * n * HD) != 0 {
+                    return Err(format!("{}: {} K/V values for {n} tokens is no whole number of full slots", path.display(), r.full_kv.len()));
+                }
             }
             let pack = path
                 .file_stem()
@@ -105,7 +219,7 @@ impl BankKeys {
             blocks.push(Block { path, map, n, pack, page0: pages });
             pages += n.div_ceil(PAGE);
         }
-        Ok(BankKeys { blocks, pages, gpu: RefCell::new(None) })
+        Ok(BankKeys { blocks, pages, gpu: RefCell::new(None), msa2_i8: RefCell::new(None), msa2_wht2: RefCell::new(None) })
     }
 
     /// Block `b`'s mapped file: its first byte (page-aligned), and its sections' layout.
@@ -235,9 +349,265 @@ impl BankKeys {
 
     // ------------------------------------------------------------------------------------------------- GPU
 
+    /// Bytes of an MSA2 compressed index (`Msa2Pool4I8` or `Msa2Pool4Wht2`) over the whole bank.
+    pub fn msa2_index_bytes(&self, mode: BankIndexMode) -> usize {
+        match mode {
+            BankIndexMode::ExactFp16 => self.key_bytes(),
+            BankIndexMode::Msa2Pool4I8 => self.pages * NKV * std::mem::size_of::<Msa2PageI8>(),
+            BankIndexMode::Msa2Pool4Wht2 | BankIndexMode::Msa2Pool4Wht2Pure => {
+                self.pages * NKV * std::mem::size_of::<Msa2PageWht2>()
+            }
+        }
+    }
+
+    /// Build (once) the contiguous GPU buffer of `Msa2PageI8` (`4->1` salience-pooled INT8 keys, `7.9x` smaller than fp16).
+    fn ensure_msa2_i8(&self, eng: &Engine) {
+        if self.msa2_i8.borrow().is_some() {
+            return;
+        }
+        let n_entries = self.pages * NKV;
+        let bytes = n_entries * std::mem::size_of::<Msa2PageI8>();
+        let buf = eng.gpu.buffer(bytes.max(16));
+        let dst = buf.contents().as_ptr() as *mut Msa2PageI8;
+        let dst_addr = dst as usize;
+        let views: Vec<(&MappedZrk, usize, usize)> =
+            self.blocks.iter().map(|blk| (&blk.map, blk.n, blk.page0)).collect();
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let mut items: Vec<(usize, usize, usize)> = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            let np = blk.n.div_ceil(PAGE);
+            let step = np.div_ceil(threads).max(1);
+            let mut p = 0;
+            while p < np {
+                items.push((b, p, (p + step).min(np)));
+                p += step;
+            }
+        }
+        std::thread::scope(|s| {
+            for th in 0..threads {
+                let (items, views) = (&items, &views);
+                s.spawn(move || {
+                    let mut kpool = [0f32; HD];
+                    for &(b, pa, pb) in items.iter().skip(th).step_by(threads) {
+                        let (map, n, page0) = views[b];
+                        for p in pa..pb {
+                            let pt0 = p * PAGE;
+                            let pt1 = ((p + 1) * PAGE).min(n);
+                            for g in 0..NKV {
+                                let mut ent = Msa2PageI8 { sc: [0u16; MSA2_NSUB], k_i8: [[0i8; HD]; MSA2_NSUB] };
+                                for sb in 0..MSA2_NSUB {
+                                    let t0 = pt0 + sb * MSA2_POOL;
+                                    if t0 >= pt1 {
+                                        break;
+                                    }
+                                    let t1 = (t0 + MSA2_POOL).min(pt1);
+                                    pool_salience_4(map, g, t0, t1, &mut kpool);
+                                    let amax = kpool.iter().fold(0f32, |m, &x| m.max(x.abs()));
+                                    if amax > 1e-8 {
+                                        let sc = amax / 127.0;
+                                        let inv = 127.0 / amax;
+                                        ent.sc[sb] = crate::kv_share::f32_to_f16(sc);
+                                        for c in 0..HD {
+                                            ent.k_i8[sb][c] = (kpool[c] * inv).round().clamp(-127.0, 127.0) as i8;
+                                        }
+                                    }
+                                }
+                                unsafe { *(dst_addr as *mut Msa2PageI8).add((page0 + p) * NKV + g) = ent };
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        *self.msa2_i8.borrow_mut() = Some(buf);
+    }
+
+    /// Build (once) the contiguous GPU buffer of `Msa2PageWht2` (`4->1` salience-pooled WHT-2bit keys, `30x` smaller than fp16).
+    fn ensure_msa2_wht2(&self, eng: &Engine) {
+        if self.msa2_wht2.borrow().is_some() {
+            return;
+        }
+        let n_entries = self.pages * NKV;
+        let bytes = n_entries * std::mem::size_of::<Msa2PageWht2>();
+        let buf = eng.gpu.buffer(bytes.max(16));
+        let dst = buf.contents().as_ptr() as *mut Msa2PageWht2;
+        let dst_addr = dst as usize;
+        let views: Vec<(&MappedZrk, usize, usize)> =
+            self.blocks.iter().map(|blk| (&blk.map, blk.n, blk.page0)).collect();
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let mut items: Vec<(usize, usize, usize)> = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            let np = blk.n.div_ceil(PAGE);
+            let step = np.div_ceil(threads).max(1);
+            let mut p = 0;
+            while p < np {
+                items.push((b, p, (p + step).min(np)));
+                p += step;
+            }
+        }
+        std::thread::scope(|s| {
+            for th in 0..threads {
+                let (items, views) = (&items, &views);
+                s.spawn(move || {
+                    let mut kpool = [0f32; HD];
+                    for &(b, pa, pb) in items.iter().skip(th).step_by(threads) {
+                        let (map, n, page0) = views[b];
+                        for p in pa..pb {
+                            let pt0 = p * PAGE;
+                            let pt1 = ((p + 1) * PAGE).min(n);
+                            for g in 0..NKV {
+                                let mut ent = Msa2PageWht2 { sc: [0u16; MSA2_NSUB], k_w2: [[0u32; 8]; MSA2_NSUB] };
+                                for sb in 0..MSA2_NSUB {
+                                    let t0 = pt0 + sb * MSA2_POOL;
+                                    if t0 >= pt1 {
+                                        break;
+                                    }
+                                    let t1 = (t0 + MSA2_POOL).min(pt1);
+                                    pool_salience_4(map, g, t0, t1, &mut kpool);
+                                    fwht_128(&mut kpool);
+                                    let s2: f32 = kpool.iter().map(|&x| x * x).sum();
+                                    let rms = (s2 / HD as f32).sqrt();
+                                    if rms > 1e-8 {
+                                        let inv = 1.0 / rms;
+                                        ent.sc[sb] = crate::kv_share::f32_to_f16(rms);
+                                        for w in 0..8 {
+                                            let mut pack = 0u32;
+                                            for k in 0..16 {
+                                                let z = kpool[w * 16 + k] * inv;
+                                                let q = if z < LM2_CUT[0] {
+                                                    0u32
+                                                } else if z < LM2_CUT[1] {
+                                                    1u32
+                                                } else if z < LM2_CUT[2] {
+                                                    2u32
+                                                } else {
+                                                    3u32
+                                                };
+                                                pack |= q << (2 * k);
+                                            }
+                                            ent.k_w2[sb][w] = pack;
+                                        }
+                                    }
+                                }
+                                unsafe { *(dst_addr as *mut Msa2PageWht2).add((page0 + p) * NKV + g) = ent };
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        *self.msa2_wht2.borrow_mut() = Some(buf);
+    }
+
+    /// Page scores of `n` captured tokens' slot-0 queries on the GPU, selecting exact or MSA2 compressed index via `mode`.
+    pub(crate) fn score_gpu_mode(
+        &self, eng: &Engine, qcap: &Buf, ncap: usize, row0: usize, n: usize, mode: BankIndexMode,
+    ) -> Result<Vec<f32>, String> {
+        self.gpu_ready(eng)?;
+        if mode == BankIndexMode::ExactFp16 {
+            return self.score_gpu_exact(eng, qcap, ncap, row0, n);
+        }
+        let pages = self.pages;
+        if pages == 0 || n == 0 {
+            return Ok(vec![0f32; pages]);
+        }
+        let g = self.gpu.borrow();
+        let g = g.as_ref().expect("made above");
+        let nq = NH * n;
+        let score = eng.gpu.buffer(pages * 4);
+        let mut _keep: Vec<Buf> = Vec::new();
+        let cb = eng.gpu.cmd();
+        let e = Enc::new(&cb);
+
+        match mode {
+            BankIndexMode::Msa2Pool4Wht2Pure => {
+                self.ensure_msa2_wht2(eng);
+                let idx_ref = self.msa2_wht2.borrow();
+                let idx = idx_ref.as_ref().unwrap();
+                let qh = eng.gpu.buffer(nq * HD * 2);
+                e.pso(&g.psos["k_bank_fwht_q"]);
+                let aq = FwhtQArgs { nq_tok: n as u32, row0: row0 as u32 };
+                e.buf(qcap, 0, 0);
+                e.buf(&qh, 0, 1);
+                e.bytes(&aq, 2);
+                e.dispatch((nq, 1, 1), 32);
+                e.barrier();
+                e.pso(&g.psos["k_bank_msa2_wht2_pure"]);
+                let a = Msa2PureArgs { pages: pages as u32, nq_tok: n as u32, row0: row0 as u32, ncap: ncap as u32 };
+                e.buf(idx, 0, 0);
+                e.buf(&qh, 0, 1);
+                e.buf(qcap, 0, 2);
+                e.buf(&score, 0, 3);
+                e.bytes(&a, 4);
+                // 1 TG per page, 256 threads = 8 simdgroups = 8 KV heads, zero atomics, zero lse buffer!
+                e.dispatch((pages, 1, 1), 256);
+                _keep.push(qh);
+            }
+            BankIndexMode::Msa2Pool4I8 | BankIndexMode::Msa2Pool4Wht2 => {
+                let lse = eng.gpu.buffer(nq * pages * 4);
+                let lz = eng.gpu.buffer(nq * 4);
+                let tg = (GQA * n).next_multiple_of(32).clamp(32, 128);
+                let a_m = Msa2Args { pages: pages as u32, nq_tok: n as u32, row0: row0 as u32, _pad: 0 };
+                if mode == BankIndexMode::Msa2Pool4Wht2 {
+                    let qh = eng.gpu.buffer(nq * HD * 2);
+                    e.pso(&g.psos["k_bank_fwht_q"]);
+                    let aq = FwhtQArgs { nq_tok: n as u32, row0: row0 as u32 };
+                    e.buf(qcap, 0, 0);
+                    e.buf(&qh, 0, 1);
+                    e.bytes(&aq, 2);
+                    e.dispatch((nq, 1, 1), 32);
+                    e.barrier();
+                    self.ensure_msa2_wht2(eng);
+                    let idx_ref = self.msa2_wht2.borrow();
+                    e.pso(&g.psos["k_bank_msa2_wht2"]);
+                    e.buf(idx_ref.as_ref().unwrap(), 0, 0);
+                    e.buf(&qh, 0, 1);
+                    _keep.push(qh);
+                } else {
+                    self.ensure_msa2_i8(eng);
+                    let idx_ref = self.msa2_i8.borrow();
+                    e.pso(&g.psos["k_bank_msa2_i8"]);
+                    e.buf(idx_ref.as_ref().unwrap(), 0, 0);
+                    e.buf(qcap, 0, 1);
+                }
+                e.buf(&lse, 0, 2);
+                e.bytes(&a_m, 3);
+                e.dispatch((pages, NKV, 1), tg);
+                e.barrier();
+                e.pso(&g.psos["k_bank_lz"]);
+                let a = LzArgs { pages: pages as u32, nq_tok: n as u32, row0: row0 as u32, ncap: ncap as u32 };
+                e.buf(&lse, 0, 0);
+                e.buf(qcap, 0, 1);
+                e.buf(&lz, 0, 2);
+                e.bytes(&a, 3);
+                e.dispatch((nq, 1, 1), 256);
+                e.barrier();
+                e.pso(&g.psos["k_bank_score"]);
+                let a = ScoreArgs { pages: pages as u32, nq: nq as u32 };
+                e.buf(&lse, 0, 0);
+                e.buf(&lz, 0, 1);
+                e.buf(&score, 0, 2);
+                e.bytes(&a, 3);
+                e.dispatch((pages.div_ceil(256), 1, 1), 256);
+                _keep.push(lse);
+                _keep.push(lz);
+            }
+            BankIndexMode::ExactFp16 => unreachable!(),
+        }
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let out = unsafe { std::slice::from_raw_parts(score.contents().as_ptr() as *const f32, pages) };
+        Ok(out.to_vec())
+    }
+
     /// Page scores of `n` captured tokens' slot-0 queries (rows `row0..row0 + n` of the capture buffer `qcap`, which
-    /// holds `ncap` rows), on the GPU.
+    /// holds `ncap` rows), on the GPU (mode chosen by `INK_BANK_INDEX`, default `ExactFp16`).
     pub(crate) fn score_gpu(&self, eng: &Engine, qcap: &Buf, ncap: usize, row0: usize, n: usize) -> Result<Vec<f32>, String> {
+        self.score_gpu_mode(eng, qcap, ncap, row0, n, BankIndexMode::from_env())
+    }
+
+    fn score_gpu_exact(&self, eng: &Engine, qcap: &Buf, ncap: usize, row0: usize, n: usize) -> Result<Vec<f32>, String> {
         self.gpu_ready(eng)?;
         let g = self.gpu.borrow();
         let g = g.as_ref().expect("made above");
@@ -287,10 +657,31 @@ impl BankKeys {
         if self.gpu.borrow().is_some() {
             return Ok(());
         }
-        let psos = eng.gpu.compile_lib(SCORE_SRC, &["k_bank_lse", "k_bank_lz", "k_bank_score"]);
+        let psos = eng.gpu.compile_lib(
+            SCORE_SRC,
+            &["k_bank_lse", "k_bank_lz", "k_bank_score", "k_bank_fwht_q", "k_bank_msa2_i8", "k_bank_msa2_wht2", "k_bank_msa2_wht2_pure"],
+        );
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
         let (mut bufs, mut resident) = (Vec::new(), 0);
         for (b, blk) in self.blocks.iter().enumerate() {
+            if blk.map.is_zrk2() {
+                let bytes = NKV * blk.n * HD * 2;
+                let buf = eng.gpu.buffer(bytes);
+                let dst = unsafe { std::slice::from_raw_parts_mut(buf.contents().as_ptr() as *mut u16, NKV * blk.n * HD) };
+                let mut row = [0f32; HD];
+                for g in 0..NKV {
+                    for t in 0..blk.n {
+                        blk.map.read_slot0_key_f32(g, t, &mut row);
+                        let base = (g * blk.n + t) * HD;
+                        for c in 0..HD {
+                            dst[base + c] = crate::kv_share::f32_to_f16(row[c]);
+                        }
+                    }
+                }
+                resident += bytes;
+                bufs.push((buf, 0));
+                continue;
+            }
             let keys = self.keys(b);
             let bytes = std::mem::size_of_val(keys);
             // The mapping starts on a page; the keys at `off[1]` (4-byte aligned): open the buffer at the page below.
@@ -387,10 +778,35 @@ struct ScoreArgs {
     nq: u32,
 }
 
+#[repr(C)]
+struct Msa2Args {
+    pages: u32,
+    nq_tok: u32,
+    row0: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+struct Msa2PureArgs {
+    pages: u32,
+    nq_tok: u32,
+    row0: u32,
+    ncap: u32,
+}
+
+#[repr(C)]
+struct FwhtQArgs {
+    nq_tok: u32,
+    row0: u32,
+}
+
 /// 1. `k_bank_lse`: one threadgroup per (page, K/V head); the page's 64 keys staged in threadgroup memory, one thread
 ///    per query of the head's 3 query heads, an online logsumexp over the page: `lse[(h * nq_tok + tok) * pages + p]`.
 /// 2. `k_bank_lz`: one threadgroup per query: the logsumexp over every page and the query's sink.
 /// 3. `k_bank_score`: one thread per page: the sum over queries of `exp(lse - lz)`.
+/// 4. `k_bank_msa2_i8` / `k_bank_msa2_wht2`: MSA2 4->1 salience-pooled compressed index (`7.9x` / `30x` smaller),
+///    zero `exp()` in the inner loop (`max` over 16 sub-block logits).
+/// 5. `k_bank_msa2_wht2_pure`: single-pass 100% exp-free scorer (1 TG per page, 8 simdgroups = 8 KV heads, zero `lse` buffer).
 ///
 /// No infinities anywhere (the library is built with fast math).
 const SCORE_SRC: &str = r#"
@@ -400,6 +816,40 @@ using namespace metal;
 struct LseArgs { uint n; uint page0; uint pages; uint nq_tok; uint row0; uint key_off; };
 struct LzArgs { uint pages; uint nq_tok; uint row0; uint ncap; };
 struct ScoreArgs { uint pages; uint nq; };
+struct Msa2Args { uint pages; uint nq_tok; uint row0; uint _pad; };
+struct Msa2PureArgs { uint pages; uint nq_tok; uint row0; uint ncap; };
+struct FwhtQArgs { uint nq_tok; uint row0; };
+struct Msa2PageI8 { half sc[16]; char k_i8[16][128]; };
+struct Msa2PageWht2 { half sc[16]; uint k_w2[16][8]; };
+
+constant float LM2[4] = { -1.5104176f, -0.45278004f, 0.45278004f, 1.5104176f };
+
+// Pre-transform captured queries once per query (`NH * nq_tok` vectors) via 128-pt orthonormal FWHT (32 lanes x 4 vals).
+kernel void k_bank_fwht_q(device const half* qc [[buffer(0)]], device half* qh [[buffer(1)]],
+                          constant FwhtQArgs& a [[buffer(2)]],
+                          uint q [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint h = q / a.nq_tok, tok = q % a.nq_tok;
+    threadgroup float buf[128];
+    device const half* src = qc + ((ulong)(a.row0 + tok) * 24u + h) * 128u;
+    for (uint i = lane; i < 128u; i += 32u) buf[i] = float(src[i]);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint len = 1u; len < 128u; len <<= 1u) {
+        const uint step = len << 1u;
+        for (uint p = lane; p < 64u; p += 32u) {
+            const uint blk = p / len;
+            const uint j = p % len;
+            const uint ia = blk * step + j;
+            const uint ib = ia + len;
+            const float va = buf[ia], vb = buf[ib];
+            buf[ia] = va + vb;
+            buf[ib] = va - vb;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float inv = 0.0883883476f;
+    device half* dst = qh + (ulong)q * 128u;
+    for (uint i = lane; i < 128u; i += 32u) dst[i] = half(buf[i] * inv);
+}
 
 kernel void k_bank_lse(device const half* kb [[buffer(0)]], device const half* qc [[buffer(1)]],
                        device float* lse [[buffer(2)]], constant LseArgs& a [[buffer(3)]],
@@ -466,6 +916,125 @@ kernel void k_bank_score(device const float* lse [[buffer(0)]], device const flo
     float s = 0.0f;
     for (uint q = 0; q < a.nq; q++) s += exp(lse[(ulong)q * a.pages + p] - lz[q]);
     score[p] = s;
+}
+
+kernel void k_bank_msa2_i8(device const Msa2PageI8* idx [[buffer(0)]], device const half* qc [[buffer(1)]],
+                           device float* lse [[buffer(2)]], constant Msa2Args& a [[buffer(3)]],
+                           uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                           uint2 ntg2 [[threads_per_threadgroup]]) {
+    const uint ntg = ntg2.x;
+    const uint page = tgp.x, g = tgp.y;
+    threadgroup Msa2PageI8 pg;
+    device const uint* src = (device const uint*)(idx + (ulong)page * 8u + g);
+    threadgroup uint* dst = (threadgroup uint*)&pg;
+    for (uint i = tid; i < 520u; i += ntg) dst[i] = src[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint nq = a.nq_tok * 3u;
+    for (uint qi = tid; qi < nq; qi += ntg) {
+        const uint tok = qi / 3u, h = g * 3u + qi % 3u;
+        device const packed_half4* qp = (device const packed_half4*)(qc + ((ulong)(a.row0 + tok) * 24u + h) * 128u);
+        half4 q[32];
+        for (uint c = 0; c < 32; c++) q[c] = half4(qp[c]);
+        float m = -1e30f;
+        for (uint sb = 0; sb < 16; sb++) {
+            float sc = float(pg.sc[sb]);
+            if (sc <= 0.0f) continue;
+            threadgroup const char4* k4 = (threadgroup const char4*)pg.k_i8[sb];
+            float acc = 0.0f;
+            for (uint c = 0; c < 32; c++) acc += dot(float4(q[c]), float4(k4[c]));
+            m = max(m, acc * sc);
+        }
+        lse[((ulong)h * a.nq_tok + tok) * a.pages + page] = m;
+    }
+}
+
+kernel void k_bank_msa2_wht2(device const Msa2PageWht2* idx [[buffer(0)]], device const half* qh [[buffer(1)]],
+                             device float* lse [[buffer(2)]], constant Msa2Args& a [[buffer(3)]],
+                             uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                             uint2 ntg2 [[threads_per_threadgroup]]) {
+    const uint ntg = ntg2.x;
+    const uint page = tgp.x, g = tgp.y;
+    threadgroup Msa2PageWht2 pg;
+    device const uint* src = (device const uint*)(idx + (ulong)page * 8u + g);
+    threadgroup uint* dst = (threadgroup uint*)&pg;
+    for (uint i = tid; i < 136u; i += ntg) dst[i] = src[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint nq = a.nq_tok * 3u;
+    for (uint qi = tid; qi < nq; qi += ntg) {
+        const uint tok = qi / 3u, h = g * 3u + qi % 3u;
+        const ulong q_idx = (ulong)h * a.nq_tok + tok;
+        device const packed_half4* qp = (device const packed_half4*)(qh + q_idx * 128u);
+        half4 q[32];
+        for (uint c = 0; c < 32; c++) q[c] = half4(qp[c]);
+        float m = -1e30f;
+        for (uint sb = 0; sb < 16; sb++) {
+            float sc = float(pg.sc[sb]);
+            if (sc <= 0.0f) continue;
+            float acc = 0.0f;
+            for (uint w = 0; w < 8; w++) {
+                uint u = pg.k_w2[sb][w];
+                float4 k0 = float4(LM2[u & 3u], LM2[(u >> 2) & 3u], LM2[(u >> 4) & 3u], LM2[(u >> 6) & 3u]);
+                float4 k1 = float4(LM2[(u >> 8) & 3u], LM2[(u >> 10) & 3u], LM2[(u >> 12) & 3u], LM2[(u >> 14) & 3u]);
+                float4 k2 = float4(LM2[(u >> 16) & 3u], LM2[(u >> 18) & 3u], LM2[(u >> 20) & 3u], LM2[(u >> 22) & 3u]);
+                float4 k3 = float4(LM2[(u >> 24) & 3u], LM2[(u >> 26) & 3u], LM2[(u >> 28) & 3u], LM2[(u >> 30) & 3u]);
+                acc += dot(float4(q[w * 4 + 0]), k0) + dot(float4(q[w * 4 + 1]), k1)
+                     + dot(float4(q[w * 4 + 2]), k2) + dot(float4(q[w * 4 + 3]), k3);
+            }
+            m = max(m, acc * sc);
+        }
+        lse[q_idx * a.pages + page] = m;
+    }
+}
+
+// Single-pass 100% exp-free MSA2 scorer: 1 TG (256 threads = 8 simdgroups = 8 KV heads) per page.
+kernel void k_bank_msa2_wht2_pure(device const Msa2PageWht2* idx [[buffer(0)]], device const half* qh [[buffer(1)]],
+                                  device const float* qcf [[buffer(2)]], device float* score [[buffer(3)]],
+                                  constant Msa2PureArgs& a [[buffer(4)]],
+                                  uint page [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (page >= a.pages) return;
+    threadgroup Msa2PageWht2 pg[8];
+    threadgroup float red[8];
+    device const uint* src = (device const uint*)(idx + (ulong)page * 8u);
+    threadgroup uint* dst = (threadgroup uint*)pg;
+    for (uint i = tid; i < 1088u; i += 256u) dst[i] = src[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint g = sg;
+    const uint nq = a.nq_tok * 3u;
+    float local_sum = 0.0f;
+    for (uint qi = lane; qi < nq; qi += 32u) {
+        const uint tok = qi / 3u, h = g * 3u + qi % 3u;
+        const ulong q_idx = (ulong)h * a.nq_tok + tok;
+        device const packed_half4* qp = (device const packed_half4*)(qh + q_idx * 128u);
+        const float sink = qcf[(ulong)a.ncap * 24u * 64u + (a.row0 + tok) * 24u + h];
+        half4 q[32];
+        for (uint c = 0; c < 32; c++) q[c] = half4(qp[c]);
+        float m = -1e30f;
+        for (uint sb = 0; sb < 16; sb++) {
+            float sc = float(pg[g].sc[sb]);
+            if (sc <= 0.0f) continue;
+            float acc = 0.0f;
+            for (uint w = 0; w < 8; w++) {
+                uint u = pg[g].k_w2[sb][w];
+                float4 k0 = float4(LM2[u & 3u], LM2[(u >> 2) & 3u], LM2[(u >> 4) & 3u], LM2[(u >> 6) & 3u]);
+                float4 k1 = float4(LM2[(u >> 8) & 3u], LM2[(u >> 10) & 3u], LM2[(u >> 12) & 3u], LM2[(u >> 14) & 3u]);
+                float4 k2 = float4(LM2[(u >> 16) & 3u], LM2[(u >> 18) & 3u], LM2[(u >> 20) & 3u], LM2[(u >> 22) & 3u]);
+                float4 k3 = float4(LM2[(u >> 24) & 3u], LM2[(u >> 26) & 3u], LM2[(u >> 28) & 3u], LM2[(u >> 30) & 3u]);
+                acc += dot(float4(q[w * 4 + 0]), k0) + dot(float4(q[w * 4 + 1]), k1)
+                     + dot(float4(q[w * 4 + 2]), k2) + dot(float4(q[w * 4 + 3]), k3);
+            }
+            m = max(m, acc * sc);
+        }
+        local_sum += max(0.0f, m - sink);
+    }
+    float gsum = simd_sum(local_sum);
+    if (lane == 0) red[g] = gsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (uint i = 0; i < 8u; i++) tot += red[i];
+        score[page] = tot;
+    }
 }
 "#;
 

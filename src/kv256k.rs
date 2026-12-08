@@ -19,7 +19,8 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1504,8 +1505,49 @@ impl RadixPageTable {
 }
 
 // ----------------------------------------------------------------------------- F_NOCACHE NVMe Cold Page Store
+struct AsyncColdTask {
+    jobs: Vec<(u64, u32)>,
+    p_dst_addr: usize,
+    s_dst_addr: usize,
+    hot_cap: usize,
+    psb: usize,
+    ssb: usize,
+    rec_bytes: usize,
+    done_tx: mpsc::SyncSender<Result<(u64, Duration), String>>,
+}
+
+/// Ticket returned by `NvmeColdStore::prefetch_pages_async` / `HotRamLruCache::submit_lookahead_batch` (MSA2 lookahead
+/// pattern: launch at layer `n-5`..`n-2` so parallel `F_NOCACHE pread` into `StorageModeShared` overlaps SWA compute).
+pub struct ColdPrefetchHandle {
+    done_rx: Option<mpsc::Receiver<Result<(u64, Duration), String>>>,
+    n_jobs: usize,
+}
+
+impl ColdPrefetchHandle {
+    pub fn empty() -> Self {
+        Self { done_rx: None, n_jobs: 0 }
+    }
+
+    pub fn jobs(&self) -> usize {
+        self.n_jobs
+    }
+
+    /// Block only if the background NVMe reads have not yet finished; returns `(bytes_read, io_time, caller_stall_time)`.
+    pub fn wait(mut self, cold: &mut NvmeColdStore) -> Result<(u64, Duration, Duration), String> {
+        let Some(rx) = self.done_rx.take() else {
+            return Ok((0, Duration::ZERO, Duration::ZERO));
+        };
+        let t_wait = Instant::now();
+        let res = rx.recv().map_err(|_| "async cold prefetcher worker closed".to_string())??;
+        let stall = t_wait.elapsed();
+        cold.bytes_read += res.0;
+        cold.read_time += res.1;
+        Ok((res.0, res.1, stall))
+    }
+}
+
 pub struct NvmeColdStore {
-    file: File,
+    file: Arc<File>,
     pub page_toks: usize,
     pub kv_bits: u32,
     pub payload_slot_bytes: usize, // bytes of payload for 1 full slot x 1 page
@@ -1514,20 +1556,89 @@ pub struct NvmeColdStore {
     free_slots: Vec<u64>,
     next_slot: u64,
     scratch: Vec<u8>,
+    async_tx: Option<mpsc::Sender<AsyncColdTask>>,
+    async_worker: Option<thread::JoinHandle<()>>,
     pub bytes_written: u64,
     pub bytes_read: u64,
     pub write_time: Duration,
     pub read_time: Duration,
 }
 
+impl Drop for NvmeColdStore {
+    fn drop(&mut self) {
+        self.async_tx.take();
+        if let Some(h) = self.async_worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 impl NvmeColdStore {
     pub fn new(page_toks: usize, kv_bits: u32) -> Result<Self, String> {
         assert!(matches!(kv_bits, 4 | 3 | 33 | 2), "kv_bits must be 4, 3 (K3V2), 33 (KV3), or 2");
-        let file = open_nocache_temp_file("kv256k-cold")?;
+        let file = Arc::new(open_nocache_temp_file("kv256k-cold")?);
         let payload_slot_bytes = NKV * page_toks * kv_pair_payload_bytes(kv_bits);
         let scale_slot_bytes = 2 * NKV * page_toks * 2;
         let raw_bytes = N_FULL * (payload_slot_bytes + scale_slot_bytes);
         let aligned_page_bytes = raw_bytes.div_ceil(ALIGN_4K) * ALIGN_4K;
+        let (tx, rx) = mpsc::channel::<AsyncColdTask>();
+        let f_bg = Arc::clone(&file);
+        let worker = thread::Builder::new()
+            .name("kv256k-cold-lookahead".into())
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    let t0 = Instant::now();
+                    let nthreads = task.jobs.len().min(4).max(1);
+                    let next = AtomicUsize::new(0);
+                    let err_flag = AtomicBool::new(false);
+                    let jobs = &task.jobs;
+                    let f_ref = &*f_bg;
+                    let psb = task.psb;
+                    let ssb = task.ssb;
+                    let rec_bytes = task.rec_bytes;
+                    let hot_cap = task.hot_cap;
+                    let p_dst_addr = task.p_dst_addr;
+                    let s_dst_addr = task.s_dst_addr;
+                    thread::scope(|sc| {
+                        for _ in 0..nthreads {
+                            let next = &next;
+                            let err_flag = &err_flag;
+                            sc.spawn(move || {
+                                let mut local_buf = vec![0u8; rec_bytes];
+                                loop {
+                                    let k = next.fetch_add(1, Ordering::Relaxed);
+                                    if k >= jobs.len() { break; }
+                                    let (cold_slot, pid) = jobs[k];
+                                    let foff = cold_slot * rec_bytes as u64;
+                                    if f_ref.read_exact_at(&mut local_buf, foff).is_err() {
+                                        err_flag.store(true, Ordering::Relaxed);
+                                        return;
+                                    }
+                                    let mut off = 0usize;
+                                    let p_dst = p_dst_addr as *mut u8;
+                                    let s_dst = s_dst_addr as *mut u8;
+                                    for slot in 0..N_FULL {
+                                        let pidx = slot * hot_cap + pid as usize;
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(local_buf.as_ptr().add(off), p_dst.add(pidx * psb), psb);
+                                            off += psb;
+                                            std::ptr::copy_nonoverlapping(local_buf.as_ptr().add(off), s_dst.add(pidx * ssb), ssb);
+                                            off += ssb;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    let res = if err_flag.load(Ordering::Relaxed) {
+                        Err("async cold store parallel read_exact_at failed".into())
+                    } else {
+                        Ok(((jobs.len() * rec_bytes) as u64, t0.elapsed()))
+                    };
+                    let _ = task.done_tx.send(res);
+                }
+            })
+            .map_err(|e| format!("spawn cold lookahead worker: {e}"))?;
         Ok(Self {
             file,
             page_toks,
@@ -1538,11 +1649,39 @@ impl NvmeColdStore {
             free_slots: Vec::new(),
             next_slot: 0,
             scratch: vec![0u8; aligned_page_bytes],
+            async_tx: Some(tx),
+            async_worker: Some(worker),
             bytes_written: 0,
             bytes_read: 0,
             write_time: Duration::ZERO,
             read_time: Duration::ZERO,
         })
+    }
+
+    /// Non-blocking lookahead prefetch: submits parallel `F_NOCACHE pread` directly into `StorageModeShared` GPU buffers
+    /// so NVMe I/O overlaps Inkling's 5 intervening SWA layers (MSA2 lookahead adapted to Apple Silicon unified memory).
+    pub fn prefetch_pages_async(
+        &self, jobs: Vec<(u64, u32)>, kv_comp: &Buf, kv_scales: &Buf, hot_cap: usize,
+    ) -> ColdPrefetchHandle {
+        if jobs.is_empty() {
+            return ColdPrefetchHandle::empty();
+        }
+        let n_jobs = jobs.len();
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let task = AsyncColdTask {
+            jobs,
+            p_dst_addr: kv_comp.contents().as_ptr() as usize,
+            s_dst_addr: kv_scales.contents().as_ptr() as usize,
+            hot_cap,
+            psb: self.payload_slot_bytes,
+            ssb: self.scale_slot_bytes,
+            rec_bytes: self.aligned_page_bytes,
+            done_tx,
+        };
+        if let Some(tx) = &self.async_tx {
+            let _ = tx.send(task);
+        }
+        ColdPrefetchHandle { done_rx: Some(done_rx), n_jobs }
     }
 
     pub fn alloc_slot(&mut self) -> u64 {
@@ -1762,6 +1901,28 @@ impl HotRamLruCache {
             cold.fetch_pages_to_gpu(&jobs, kv_comp, kv_scales, self.hot_cap)?;
         }
         Ok((hit, miss))
+    }
+
+    /// Lookahead async prefetch: allocates hot LRU slots now (evicting cold victims if needed) and launches parallel
+    /// `F_NOCACHE pread` into `StorageModeShared` GPU buffers off the critical path so NVMe latency overlaps SWA layers.
+    pub fn submit_lookahead_batch(
+        &mut self, logical_ids: &[u64], cold: &mut NvmeColdStore, kv_comp: &Buf, kv_scales: &Buf,
+    ) -> Result<(usize, usize, ColdPrefetchHandle), String> {
+        let mut jobs: Vec<(u64, u32)> = Vec::new();
+        let (mut hit, mut miss) = (0usize, 0usize);
+        for &lid in logical_ids {
+            if self.lookup_hot(lid).is_some() {
+                hit += 1;
+                self.hits += 1;
+            } else if let Some(&cslot) = self.logical_to_cold.get(&lid) {
+                let pid = self.alloc_for_logical(lid, false, false, cold, kv_comp, kv_scales)?;
+                jobs.push((cslot, pid));
+                miss += 1;
+                self.misses += 1;
+            }
+        }
+        let handle = cold.prefetch_pages_async(jobs, kv_comp, kv_scales, self.hot_cap);
+        Ok((hit, miss, handle))
     }
 
     pub fn free_logical(&mut self, logical_id: u64, cold: &mut NvmeColdStore) {
