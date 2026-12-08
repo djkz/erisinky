@@ -13,7 +13,9 @@ echo "==> Building native macOS release..."
 cargo build --release --manifest-path "$CRATE_DIR/Cargo.toml"
 cp "$CRATE_DIR/target/release/onto-oracle" "$HOME/.local/bin/onto-oracle"
 chmod +x "$HOME/.local/bin/onto-oracle"
-echo "    installed: $HOME/.local/bin/onto-oracle"
+cp "$CRATE_DIR/onto_mcp.py" "$HOME/.local/bin/onto-oracle-mcp"
+chmod +x "$HOME/.local/bin/onto-oracle-mcp"
+echo "    installed: $HOME/.local/bin/onto-oracle + $HOME/.local/bin/onto-oracle-mcp"
 
 if [[ "${1:-}" != "--host-only" ]] && command -v docker >/dev/null 2>&1; then
   echo "==> Building static Linux arm64 + amd64 binaries (offline cache)..."
