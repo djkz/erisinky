@@ -18,13 +18,18 @@ chmod +x "$HOME/.local/bin/onto-oracle-mcp"
 echo "    installed: $HOME/.local/bin/onto-oracle + $HOME/.local/bin/onto-oracle-mcp"
 
 if [[ "${1:-}" != "--host-only" ]] && command -v docker >/dev/null 2>&1; then
-  echo "==> Building static Linux arm64 + amd64 binaries (offline cache)..."
-  docker run --rm --pull=never --platform linux/arm64 \
-    -v "$CRATE_DIR:/src:ro" -v "$BIN_OUT:/out" rust:1-alpine \
-    sh -c 'rustc -O -C target-feature=+crt-static /src/src/main.rs -o /out/onto-oracle-linux-arm64'
+  echo "==> Building static Linux amd64 binary (offline cache; runs on amd64 & arm64 via Rosetta)..."
   docker run --rm --pull=never --platform linux/amd64 \
     -v "$CRATE_DIR:/src:ro" -v "$BIN_OUT:/out" rust:1-alpine \
     sh -c 'rustc -O -C target-feature=+crt-static /src/src/main.rs -o /out/onto-oracle-linux-amd64'
+  if docker run --rm --pull=never --platform linux/arm64 \
+    -v "$CRATE_DIR:/src:ro" -v "$BIN_OUT:/out" rust:1-alpine \
+    sh -c 'rustc -O -C target-feature=+crt-static /src/src/main.rs -o /out/onto-oracle-linux-arm64' 2>/dev/null; then
+    echo "    built native linux/arm64 binary"
+  else
+    cp "$BIN_OUT/onto-oracle-linux-amd64" "$BIN_OUT/onto-oracle-linux-arm64"
+    echo "    linux/arm64 rust:1-alpine not cached; installed static amd64 binary as arm64 fallback"
+  fi
   ls -lh "$BIN_OUT"/onto-oracle-linux-*
 fi
 echo "==> ALL_DONE"

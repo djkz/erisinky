@@ -2,6 +2,8 @@
 
 Review doc covering experiments for **`TML-d24-varloop-research` (`Q8_HYBRID`, M5 Max 48 GB)** + **`rig` (RTX 4080 16 GB, `/data` 1.4T)** on worktree branch **`exp-lab`**.
 
+> **Companion Oracle & RSI Ledger:** For all `onto-oracle` (v0.2→v0.9.2), SWE/Suite12 A/B runs, 5K worker-packet benchmarks, Keep-vs-Drop prompt pruning, and the **RSI Fault Registry** (`RSI-001..RSI-010`), see [`oracle_bench/EXPERIMENT_AND_RSI_LEDGER.md`](file:///Users/tima/erisinky-wt/exp-lab/lab/oracle_bench/EXPERIMENT_AND_RSI_LEDGER.md) and [`oracle_bench/DEBRIEF_LEDGER.jsonl`](file:///Users/tima/erisinky-wt/exp-lab/lab/oracle_bench/DEBRIEF_LEDGER.jsonl).
+
 > **Branch & Eval Rules**
 > * **Branch status:** `exp-lab` sits on the unmerged `dspark-harvest` branch (`348d383`), pending the `queue23` branch-vs-base check before merging into `inkarus`.
 > * **What the 6/6 POC set can and cannot measure:** `6 Train / 6 Holdout` (`~2,300` holdout tokens, `1,140` anchors) is valid for **per-token DSpark acceptance (`tok/step`)** and pipeline verification, **NOT for binary accuracy** (Exp 2, 4, 5). Any accuracy claim requires **≥ 20 problems × 2 seeds** before trusting a delta.

@@ -18,7 +18,7 @@ use store::{Anchor, Edge, Node, OntologyGraph, SearchLog, VaultLock};
 
 fn usage() {
     eprintln!(
-        "onto-oracle v0.9.1 — Semantic-Ontology Graph, LSP Ingestion, KV-Mount Plan, Verification Receipts & Inline DSL\n\n\
+        "onto-oracle v0.9.2 — Semantic-Ontology Graph, LSP Ingestion, 5K Worker Packets, KV-Mount Plan & Verification Receipts\n\n\
 USAGE:\n\
   onto-oracle [--state|-s <file>] <command> [args...]   (or set ONTO_STATE=<file>)\n\n\
 COMMANDS:\n\
@@ -55,6 +55,8 @@ COMMANDS:\n\
   reset [--working-only]           Clear working nodes/edges (keeping code index with --working-only) or wipe vault\n\
   export-vault <dir>               Export working ontology nodes + [[wikilinks]] as Obsidian Markdown notes with YAML frontmatter\n\
   query receipt [--repo <dir>]     Bounded Review-Surface Receipt: SPEC_SURFACE, TRUST_AUDIT_SURFACE, TAINT & touched-path accounting\n\
+  query packet <file_or_id> [--budget <toks>]\n\
+                                   One-shot 5K-worker context packet (default 600t): [ROOT_PLAN] + [YOUR_TASK] + [KV_MOUNT]\n\
   query mount-plan <id> [--depth N] Plan which ZRK2 KV slabs are FRESH_KV / STALE_KV / NO_KV for a symbol or edit target\n\
   query focus <seed_or_open> [--budget <toks>]\n\
                                    Strict token-budgeted (default 300 tok) working card: open/stale/assumptions/mutants + 1-hop + proof\n\
@@ -1577,9 +1579,138 @@ fn compute_receipt(g: &OntologyGraph, explicit_repo: Option<&str>) -> ReceiptRep
     ReceiptReport { receipt_hash, verdict, spec_lines, trust_items, unaccounted, taints }
 }
 
+fn format_worker_packet(g: &OntologyGraph, target: &str, budget_toks: usize) -> String {
+    let max_chars = budget_toks.saturating_mul(4).max(320);
+    let root_cap = (max_chars * 42) / 100;
+    let mut out = String::new();
+    let push_capped = |buf: &mut String, line: &str, cap: usize| -> bool {
+        if buf.len() + line.len() + 1 > cap {
+            return false;
+        }
+        buf.push_str(line);
+        buf.push('\n');
+        true
+    };
+    let _ = push_capped(&mut out, &format!("=== WORKER PACKET (target={target} | budget={budget_toks}t) ==="), max_chars);
+
+    // 1. ROOT_PLAN: global constraints, invariants, assumptions, and cross-file edit summary
+    let _ = push_capped(&mut out, "[ROOT_PLAN]", max_chars);
+    let mut root_nodes: Vec<&Node> = g
+        .nodes
+        .values()
+        .filter(|n| !is_raw_code_node(n) && n.status != "DISPROVED")
+        .filter(|n| matches!(n.kind.as_str(), "constraint" | "invariant" | "assumption" | "edit" | "plan"))
+        .collect();
+    let r_rank = |k: &str| match k { "constraint" => 0u8, "invariant" => 1, "assumption" => 2, "edit" => 3, _ => 4 };
+    root_nodes.sort_by(|a, b| r_rank(&a.kind).cmp(&r_rank(&b.kind)).then(a.id.cmp(&b.id)));
+    for n in &root_nodes {
+        let ln = format!("  - {} ({}) [{}|{}] = {}", n.id, n.kind, n.status, n.anchor, n.value.chars().take(80).collect::<String>());
+        if !push_capped(&mut out, &ln, root_cap) {
+            let _ = push_capped(&mut out, "  ... (root plan capped)", max_chars);
+            break;
+        }
+    }
+
+    // 2. YOUR_TASK: nodes touching <target> + 1-hop neighbors + incident edges
+    let _ = push_capped(&mut out, "[YOUR_TASK]", max_chars);
+    let tl = target.to_lowercase();
+    let mut focal_ids: BTreeSet<String> = BTreeSet::new();
+    for n in g.nodes.values().filter(|n| !is_raw_code_node(n) && n.kind != "proof") {
+        if tl.is_empty()
+            || n.id.to_lowercase().contains(&tl)
+            || n.anchor.to_lowercase().contains(&tl)
+            || n.value.to_lowercase().contains(&tl)
+        {
+            focal_ids.insert(n.id.clone());
+        }
+    }
+    let mut neighbor_ids: BTreeSet<String> = focal_ids.clone();
+    for e in &g.edges {
+        if e.src.starts_with("proof:") { continue; }
+        if focal_ids.contains(&e.src) && g.nodes.get(&e.dst).map(|n| !is_raw_code_node(n) && n.kind != "proof").unwrap_or(false) {
+            neighbor_ids.insert(e.dst.clone());
+        } else if focal_ids.contains(&e.dst) && g.nodes.get(&e.src).map(|n| !is_raw_code_node(n) && n.kind != "proof").unwrap_or(false) {
+            neighbor_ids.insert(e.src.clone());
+        }
+    }
+    let task_cap = (max_chars * 84) / 100;
+    for id in &neighbor_ids {
+        if let Some(n) = g.nodes.get(id) {
+            let tag = if focal_ids.contains(id) { "*" } else { "+" };
+            let p = if n.proof.is_empty() { String::new() } else { format!(" | {}", n.proof) };
+            let ln = format!("  {tag} {} ({}) [{}|{}] = {}{}", n.id, n.kind, n.status, n.anchor, n.value.chars().take(90).collect::<String>(), p);
+            if !push_capped(&mut out, &ln, task_cap) { break; }
+        }
+    }
+    let mut edge_n = 0usize;
+    for e in &g.edges {
+        if e.src.starts_with("proof:") { continue; }
+        let touches = focal_ids.contains(&e.src) || focal_ids.contains(&e.dst)
+            || (!tl.is_empty() && (e.src.to_lowercase().contains(&tl) || e.dst.to_lowercase().contains(&tl)));
+        if touches {
+            let ln = format!("  E {} --{}--> {}", e.src, e.rel, e.dst);
+            if !push_capped(&mut out, &ln, task_cap) { break; }
+            edge_n += 1;
+            if edge_n >= 10 { break; }
+        }
+    }
+
+    // 3. KV_MOUNT: mountable file/symbol slabs for <target> + 1-hop targets
+    let _ = push_capped(&mut out, "[KV_MOUNT]", max_chars);
+    let mut mount_targets: BTreeSet<String> = BTreeSet::new();
+    for a in g.anchors.values() {
+        if !tl.is_empty() && a.id.to_lowercase().contains(&tl) {
+            mount_targets.insert(a.id.clone());
+        }
+    }
+    for id in &neighbor_ids {
+        if g.meta.contains_key(&format!("kv:{id}")) || g.anchors.contains_key(id) {
+            mount_targets.insert(id.clone());
+        } else if let Some(n) = g.nodes.get(id) {
+            let (base_a, _) = parse_line_anchor(&n.anchor);
+            if !base_a.is_empty() {
+                if let Some(a) = resolve_anchor(g, &base_a) {
+                    mount_targets.insert(a.id.clone());
+                } else {
+                    mount_targets.insert(base_a);
+                }
+            }
+        }
+    }
+    for t in &mount_targets {
+        let ln = if let Some(val) = g.meta.get(&format!("kv:{t}")) {
+            let parts: Vec<&str> = val.split('|').collect();
+            let slab = parts.first().copied().unwrap_or("");
+            let saved_h = parts.get(1).copied().unwrap_or("");
+            let toks: usize = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let cur_h = compute_target_hash(g, t).map(|(_, h)| h).unwrap_or_else(|| "missing".into());
+            let ok = (saved_h == cur_h || saved_h == "unhashed") && (Path::new(slab).exists() || saved_h == "unhashed");
+            if ok {
+                format!("  [FRESH_KV] {t} -> {slab} ({toks}t)")
+            } else {
+                format!("  [STALE_KV] {t} -> {slab} (re-prefill)")
+            }
+        } else {
+            format!("  [NO_KV]    {t}")
+        };
+        if !push_capped(&mut out, &ln, max_chars) { break; }
+    }
+    out
+}
+
 fn cmd_query(g: &mut OntologyGraph, sub: &str, rest: &[String]) -> bool {
     let arg = rest.first().map(String::as_str);
     match sub {
+        "packet" => {
+            let target = arg.unwrap_or("");
+            let budget_toks: usize = rest
+                .windows(2)
+                .find(|w| w[0] == "--budget")
+                .and_then(|w| w[1].parse().ok())
+                .unwrap_or(600);
+            print!("{}", format_worker_packet(g, target, budget_toks));
+            false
+        }
         "receipt" => {
             // Anneal-inspired bounded Review-Surface Receipt (100% language-agnostic):
             // Separates (1) SPEC_SURFACE, (2) TRUST_AUDIT_SURFACE, and (3) TOUCHED_PATH_ACCOUNTING.
@@ -2211,6 +2342,7 @@ fn cmd_dsl(g: &mut OntologyGraph, input: &str) -> Result<bool, String> {
                     "find" => { if dispatch(g, &["find".into(), arg_clean.into()])? { dirty = true; } }
                     "blast" => { let _ = dispatch(g, &["query".into(), "blast".into(), arg_clean.into()])?; }
                     "focus" => { let _ = dispatch(g, &["query".into(), "focus".into(), arg_clean.into(), "--budget".into(), "300".into()])?; }
+                    "packet" => { let _ = dispatch(g, &["query".into(), "packet".into(), arg_clean.into(), "--budget".into(), "600".into()])?; }
                     "links" => { let _ = dispatch(g, &["query".into(), "links".into(), arg_clean.into()])?; }
                     "reprove" => { if dispatch(g, &["reprove".into(), arg_clean.into()])? { dirty = true; } }
                     "order" => {
@@ -2893,5 +3025,24 @@ mod tests {
         assert!(r2.taints.is_empty());
         assert_eq!(r2.trust_items.len(), 1);
         assert_ne!(r1.receipt_hash, r2.receipt_hash);
+    }
+
+    #[test]
+    fn v092_worker_packet_bounded_and_scoped() {
+        let mut g = OntologyGraph::default();
+        dispatch(&mut g, &["node".into(), "c1".into(), "constraint".into(), "preserve API".into()]).unwrap();
+        dispatch(&mut g, &["node".into(), "b1".into(), "bug".into(), "drops live seq".into(), "--anchor".into(), "src/flush.cc:L12".into()]).unwrap();
+        dispatch(&mut g, &["node".into(), "e1".into(), "edit".into(), "fix flush boundary".into(), "--anchor".into(), "src/flush.cc:L12".into()]).unwrap();
+        dispatch(&mut g, &["node".into(), "e2".into(), "edit".into(), "unrelated wal edit".into(), "--anchor".into(), "src/wal.cc:L5".into()]).unwrap();
+        dispatch(&mut g, &["edge".into(), "e1".into(), "fixes".into(), "b1".into()]).unwrap();
+        let pkt = format_worker_packet(&g, "flush.cc", 400);
+        assert!(pkt.contains("[ROOT_PLAN]"));
+        assert!(pkt.contains("[YOUR_TASK]"));
+        assert!(pkt.contains("[KV_MOUNT]"));
+        assert!(pkt.contains("c1 (constraint)"));
+        assert!(pkt.contains("* e1 (edit)"));
+        assert!(pkt.contains("E e1 --fixes--> b1"));
+        assert!(pkt.contains("[NO_KV]    src/flush.cc"));
+        assert!(pkt.len() <= 400 * 4 + 64);
     }
 }

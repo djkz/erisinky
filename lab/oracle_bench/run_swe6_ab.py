@@ -46,11 +46,25 @@ def run_cmd(cmd: list[str], timeout: int = 300) -> subprocess.CompletedProcess[s
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
+def extract_cached_instruction(tid: str) -> str:
+    for d in (BENCH_ROOT / "swe6_baseline", BENCH_ROOT / "swe6_oracle"):
+        pf = d / f"prompt_{tid}.txt"
+        if pf.exists():
+            txt = pf.read_text()
+            if "TASK INSTRUCTION:\n" in txt:
+                body = txt.split("TASK INSTRUCTION:\n", 1)[1]
+                for stop in ("\nWORKFLOW & OUTPUT REQUIREMENTS:", "\nFINAL RESPONSE FORMAT", "\nBefore finishing"):
+                    if stop in body:
+                        body = body.split(stop, 1)[0]
+                return body.strip()
+    raise FileNotFoundError(f"Missing instruction for {tid} in {PROBE_ROOT} and cached prompts")
+
+
 def task_paths(spec: dict[str, str]) -> tuple[Path, dict[str, Any], str, str, str]:
     tid = spec["id"]
     if spec["suite"] == "tbench":
         tdir = PROBE_ROOT / "tbench10/tasks" / tid
-        toml = tomllib.loads((tdir / "task.toml").read_text())
+        toml = tomllib.loads((tdir / "task.toml").read_text()) if (tdir / "task.toml").exists() else {"artifacts": ["/app/"]}
         env_img = f"tb4-env-{tid}:latest"
         ver_img = f"tb4-ver-{tid}:latest"
         arch = run_cmd(["docker", "image", "inspect", "-f", "{{.Architecture}}", env_img], timeout=15).stdout.strip()
@@ -218,34 +232,50 @@ def verify_deepswe(task_dir: Path, task_toml: dict[str, Any], agent_cid: str, im
         }
 
 
-def build_prompt(arm: str, spec: dict[str, str], instruction: str, cid: str) -> str:
+def build_prompt(arm: str, spec: dict[str, str], instruction: str, cid: str, prompt_mode: str = "minimal", timeout_s: int = 1200) -> str:
     tid = spec["id"]
     is_deepswe = spec["suite"] == "deepswe"
     commit_rule = (
-        "\n- IMPORTANT GIT COMMIT RULE: The evaluator scores `git diff <base_commit> HEAD` inside `/app`. "
-        "Before finishing, make sure ALL your changes (including new files) are committed cleanly in `/app` "
-        "(and if the task asks for a new branch from main, create/commit on it) so `git status` is clean.\n"
+        "\n- Git commit note: the evaluator scores `git diff <base_commit> HEAD` inside `/app`, so commit all changes cleanly before finishing.\n"
         if is_deepswe
         else "\n- Make sure all modified/added source and test files are saved cleanly under `/app`.\n"
     )
-    env_block = f"""ENVIRONMENT:
-- The target repository and build/test toolchain live inside a running Linux Docker container: `{cid}` at `/app`.
-- You are running in a scratch directory on the host. Use the helper script `./ctr '<bash command>'` (which runs `docker exec -i {cid} bash -lc ...` in `/app`) to inspect files, edit files, compile, and run tests inside the container.
-- For multi-line writes/patches inside the container, you can pipe heredocs or python scripts through `docker exec -i {cid} bash -lc '...'` or `docker cp`.
-- Do NOT rely on files outside `/app` inside the container.{commit_rule}"""
+    env_block = f"""Environment:
+- Repository and build/test tools are inside running Linux container `{cid}` at `/app`.
+- Use `./ctr '<bash command>'` (runs `docker exec -i {cid} bash -lc ...` in `/app`) to inspect, edit, build, and test.
+- Time budget: {timeout_s // 60} min ({timeout_s}s).{commit_rule}"""
 
     if arm == "baseline":
-        return f"""You are solving a hard multi-file software engineering benchmark task (`{tid}`).
+        return f"""Solve this software engineering task (`{tid}`).
 
 {env_block}
 TASK INSTRUCTION:
 {instruction}
 
-WORKFLOW & OUTPUT REQUIREMENTS:
-1. Explore `/app`, read all relevant files, identify concurrency/ordering/cross-file invariants, plan your edits across all affected files, implement them, and run thorough tests inside the container.
-2. In your final response, ALWAYS include BOTH structured debrief sections:
-   - `TASK_DIFFICULTY_DEBRIEF:` What was genuinely hard, subtle, or error-prone on this specific task? List the exact cross-file invariants, concurrency/type/protocol traps, or boundary cases that nearly tripped you up, and what tests caught them.
-   - `ORACLE_FEEDBACK:` Imagine you had a native Rust semantic-ontology graph + LSP/compiler graph + deterministic mechanical checker (coverage, boundary mutation, RED->GREEN proof, P2P test retention, import-diff guard). What exact oracle queries, graph edges, or mechanical checks would have cut your exploration/context in half or prevented subtle misses on THIS specific language/domain?
+Before finishing, include two short debrief sections:
+- `TASK_DIFFICULTY_DEBRIEF:` What was genuinely subtle or error-prone, and what caught defects.
+- `ORACLE_FEEDBACK:` What graph queries or mechanical checks would have helped most here.
+"""
+    if prompt_mode == "minimal":
+        return f"""Solve this software engineering task (`{tid}`).
+
+{env_block}
+Optional tool available inside the container: `onto-oracle` v0.9.2 (`/usr/local/bin/onto-oracle --state /tmp/onto.state`; keep `/tmp/onto.state` outside `/app`).
+Use whichever commands actually help you explore, verify, or stay oriented:
+- `ingest-code /app` (indexes symbols, sync/lock sites, baseline P2P tests & imports)
+- `query files|symbols|locks [pat]`, `query blast <sym> [--depth 2]`, `query focus <seed> --budget 300`, `query packet <file> --budget 600`
+- `dsl` / `node <id> constraint|invariant|assumption|bug|edit "<val>" --anchor <file:L#>` / `edge <src> <rel> <dst>`
+- `prove <id> [--nodes a,b] [--expect-red] --cmd "<cmd>"` (saves command for `reprove <id>`)
+- `mutate <rel_file> --cmd "<test cmd>" [--lines a,b] [--max 8]` (boundary mutator; `mutate waive <id> --reason "..."` for equivalent mutants)
+- Final completion check: run `onto-oracle --state /tmp/onto.state query receipt` (and `query check`) before wrapping up to audit open obligations, assumptions, dropped P2P tests, new imports, and unaccounted modified files.
+
+TASK INSTRUCTION:
+{instruction}
+
+Before finishing, include three brief sections:
+1. `GRAPH_PROOF:` output of `onto-oracle --state /tmp/onto.state query receipt` (if you used the oracle).
+2. `TASK_DIFFICULTY_DEBRIEF:` what was genuinely hardest, subtle invariants/edge cases, and what tests caught real bugs.
+3. `ORACLE_FEEDBACK:` candid keep-vs-drop feedback on `onto-oracle` v0.9.2 (what saved turns/caught bugs vs what was noise or missing).
 """
     else:
         return f"""You are solving a hard multi-file software engineering benchmark task (`{tid}`) using our native Rust Semantic-Ontology Oracle v0.6 (`/usr/local/bin/onto-oracle`, state file `/tmp/onto.state` inside container `{cid}`).
@@ -334,10 +364,11 @@ def parse_codex_jsonl(events_path: Path) -> dict[str, Any]:
     }
 
 
-def run_one(spec: dict[str, str], arm: str, out_dir: Path, timeout_s: int, model: str | None) -> dict[str, Any]:
+def run_one(spec: dict[str, str], arm: str, out_dir: Path, timeout_s: int, model: str | None, prompt_mode: str = "minimal") -> dict[str, Any]:
     tid = spec["id"]
     tdir, toml, env_img, ver_img, arch = task_paths(spec)
-    instruction = (tdir / "instruction.md").read_text()
+    inst_path = tdir / "instruction.md"
+    instruction = inst_path.read_text() if inst_path.exists() else extract_cached_instruction(tid)
     work_dir = out_dir / f"work_{tid}"
     if work_dir.exists():
         shutil.rmtree(work_dir)
@@ -367,7 +398,7 @@ def run_one(spec: dict[str, str], arm: str, out_dir: Path, timeout_s: int, model
         ctr_script.write_text(f"#!/usr/bin/env bash\nexec docker exec -i {cid} bash -lc \"cd /app && $*\"\n")
         ctr_script.chmod(ctr_script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
-        prompt = build_prompt(arm, spec, instruction, cid)
+        prompt = build_prompt(arm, spec, instruction, cid, prompt_mode=prompt_mode, timeout_s=timeout_s)
         (out_dir / f"prompt_{tid}.txt").write_text(prompt)
         events_path = out_dir / f"events_{tid}.jsonl"
         final_path = out_dir / f"final_{tid}.txt"
@@ -459,11 +490,11 @@ def run_one(spec: dict[str, str], arm: str, out_dir: Path, timeout_s: int, model
             task=tid,
             domain=f"swe/{spec['lang']}",
             arm=arm,
-            oracle_version="v0.6" if arm == "oracle" else "none",
+            oracle_version=f"v0.9.2-{prompt_mode}" if arm == "oracle" else "none",
             passed=rec["passed"],
             reward=float(rec["reward"]),
             final_text=final_txt,
-            meta={"solve_s": solve_s, "cmd_calls": stats["cmd_calls"], "oracle_calls": stats["oracle_calls"]},
+            meta={"solve_s": solve_s, "cmd_calls": stats["cmd_calls"], "oracle_calls": stats["oracle_calls"], "prompt_mode": prompt_mode},
         )
         u = stats["usage"]
         print(
@@ -491,6 +522,7 @@ def main() -> None:
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--timeout", type=int, default=1200)
     ap.add_argument("--model", default=None)
+    ap.add_argument("--prompt-mode", choices=["minimal", "full"], default="minimal")
     ap.add_argument("--out-dir", default=None)
     args = ap.parse_args()
 
@@ -507,7 +539,7 @@ def main() -> None:
 
     results: list[dict[str, Any]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        futs = [ex.submit(run_one, spec, args.arm, out_dir, args.timeout, args.model) for spec in selected]
+        futs = [ex.submit(run_one, spec, args.arm, out_dir, args.timeout, args.model, args.prompt_mode) for spec in selected]
         for f in concurrent.futures.as_completed(futs):
             results.append(f.result())
 

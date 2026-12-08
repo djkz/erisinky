@@ -88,6 +88,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "onto_query",
         "description": (
             "Query or audit the vault: `status` (1-line dashboard), `focus` (<300-tok working card), "
+            "`packet` (one-shot 5K-worker packet: [ROOT_PLAN] + [YOUR_TASK] + [KV_MOUNT]), "
             "`receipt` (Anneal-style bounded Review-Surface Receipt: SPEC_SURFACE, TRUST_AUDIT_SURFACE, taint & touched paths), "
             "`check` (STALE/UNGROUNDED_ASSUMPTION/mutants/dropped P2P/new imports), `render`, `blast`, `links` "
             "(Obsidian backlink card), `files`, `symbols`, `locks`, `find`, `show`, `checklist`, `timeline`, `order`, `latest`, `count`, `absent`."
@@ -98,7 +99,7 @@ TOOLS: list[dict[str, Any]] = [
                 "op": {
                     "type": "string",
                     "enum": [
-                        "status", "focus", "receipt", "check", "render", "blast", "links", "files", "symbols",
+                        "status", "focus", "packet", "receipt", "check", "render", "blast", "links", "files", "symbols",
                         "locks", "checklist", "find", "show", "timeline", "order", "latest", "count", "absent"
                     ],
                 },
