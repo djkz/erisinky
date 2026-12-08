@@ -97,6 +97,7 @@ def main():
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--max-len", type=int, default=4096)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--eval-every", type=int, default=0, help="Evaluate & promote best .ilora every N opt steps (0=end of epoch only)")
     ap.add_argument("--pause-vram-mib", type=int, default=2000)
     ap.add_argument("--smoke", action="store_true", help="Run 5-step synthetic VRAM/speed/loss/export smoke test")
     ap.add_argument("--smoke-len", type=int, default=2048)
@@ -210,6 +211,14 @@ def main():
                 )
                 acc_loss = 0.0
                 acc_cnt = 0
+
+                if a.eval_every > 0 and val_rows and (opt_step % a.eval_every == 0):
+                    vl = evaluate(model, val_rows)
+                    print(f"[eval step={opt_step}] val_loss={vl:.4f} (best={best_val:.4f})", flush=True)
+                    if vl < best_val:
+                        best_val = vl
+                        model.export_ilora(a.out, name=a.name)
+                        print(f"  -> promoted best .ilora to {a.out}", flush=True)
 
         if val_rows:
             vl = evaluate(model, val_rows)
