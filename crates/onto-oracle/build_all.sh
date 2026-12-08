@@ -32,4 +32,12 @@ if [[ "${1:-}" != "--host-only" ]] && command -v docker >/dev/null 2>&1; then
   fi
   ls -lh "$BIN_OUT"/onto-oracle-linux-*
 fi
+
+if [[ "${1:-}" == "--self-check" || "${2:-}" == "--self-check" ]]; then
+  echo "==> Running Step-5 Self-Reflexive Closure Gate on onto-oracle itself..."
+  TMP_VAULT="/tmp/onto_self_check_$$.onto"
+  trap 'rm -f "$TMP_VAULT" "$TMP_VAULT.lock"' EXIT
+  "$HOME/.local/bin/onto-oracle" --state "$TMP_VAULT" init "$CRATE_DIR"
+  "$HOME/.local/bin/onto-oracle" --state "$TMP_VAULT" check --cmd "cargo test --manifest-path $CRATE_DIR/Cargo.toml --quiet"
+fi
 echo "==> ALL_DONE"

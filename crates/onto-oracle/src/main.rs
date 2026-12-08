@@ -18,7 +18,7 @@ use store::{Anchor, Edge, Node, OntologyGraph, SearchLog, VaultLock};
 
 fn usage() {
     eprintln!(
-        "onto-oracle v0.10.1 — Lean 4-Verb Semantic-Ontology & Proof Engine\n\n\
+        "onto-oracle v0.10.2 — Lean 4-Verb Semantic-Ontology & Proof Engine\n\n\
 USAGE:\n\
   onto-oracle [--state|-s <file>] <command> [args...]   (or set ONTO_STATE=<file>)\n\n\
 LEAN 4-VERB API (recommended — complexity stays inside the engine):\n\
@@ -202,9 +202,9 @@ fn refresh_working_anchors(g: &mut OntologyGraph) -> (usize, usize) {
                 continue; // Line still intact at same position!
             }
         }
-        // Search within ±50 lines: prefer unique 3-line context match, else unique 1-line match; >1 match => AMBIGUOUS_RELOC!
-        let lo = idx.saturating_sub(50);
-        let hi = (idx + 50).min(lines.len().saturating_sub(1));
+        // Search within ±120 lines: prefer unique 3-line context match, else unique 1-line match; >1 match => AMBIGUOUS_RELOC!
+        let lo = idx.saturating_sub(120);
+        let hi = (idx + 120).min(lines.len().saturating_sub(1));
         let mut exact3_hits = Vec::new();
         let mut line1_hits = Vec::new();
         for j in lo..=hi {
@@ -348,7 +348,9 @@ fn cmd_ingest_bank(g: &mut OntologyGraph, dir: &Path) -> Result<(), String> {
 fn is_code_ext(ext: &str) -> bool {
     matches!(
         ext,
-        "py" | "rs" | "go" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh"
+        "py" | "rs" | "go" | "ts" | "tsx" | "js" | "jsx" | "mjs"
+            | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh"
+            | "metal" | "cu" | "cuh" | "wgsl" | "glsl"
     )
 }
 
@@ -385,6 +387,7 @@ fn is_common_kw(s: &str) -> bool {
             | "insert" | "is_empty" | "empty" | "take" | "clone" | "clear" | "contains" | "as_ref"
             | "as_mut" | "unwrap" | "into" | "iter" | "collect" | "entry" | "extend" | "retain"
             | "remove" | "drain" | "split" | "trim" | "open" | "read" | "write" | "drop" | "load"
+            | "store" | "fetch_add" | "fetch_sub" | "swap" | "send" | "recv" | "join" | "wait" | "notify_one" | "notify_all"
             | "Some" | "Ok" | "Err" | "Vec" | "String" | "Box" | "Arc" | "Option" | "Result"
             | "std" | "fmt" | "log" | "errors" | "require" | "expect" | "describe" | "it" | "test"
     )
@@ -481,6 +484,14 @@ fn extract_symbol(ext: &str, raw_line: &str) -> Option<(String, bool)> {
                 }
             }
         }
+        "metal" | "cu" | "cuh" => {
+            if let Some(r) = t.strip_prefix("kernel void ").or_else(|| t.strip_prefix("[[kernel]] void ")).or_else(|| t.strip_prefix("__global__ void ")) {
+                return first_ident(r).map(|s| (s.to_string(), true));
+            }
+            if let Some(r) = t.strip_prefix("struct ") {
+                return first_ident(r).map(|s| (s.to_string(), false));
+            }
+        }
         _ => {}
     }
     None
@@ -511,14 +522,15 @@ fn strip_quoted_literals(line: &str) -> String {
 
 fn detect_sync_tag(line: &str) -> Option<&'static str> {
     let trimmed = line.trim_start();
-    if trimmed.starts_with('#') || trimmed.starts_with("//") {
+    if trimmed.starts_with('#') || trimmed.starts_with("//") || trimmed.starts_with("use ") || trimmed.starts_with("import ") || trimmed.starts_with("from ") {
         return None;
     }
     let stripped = strip_quoted_literals(trimmed);
     let low = stripped.to_lowercase();
     if low.contains("lock_guard") || low.contains("unique_lock") || low.contains("shared_lock")
         || low.contains(".lock(") || low.contains(".rlock(") || low.contains(".unlock(")
-        || low.contains(".acquire(") || low.contains(".release(") || low.contains("asyncio.lock")
+        || low.contains(".acquire(") || low.contains("lock.release(") || low.contains("mutex.release(")
+        || low.contains("sem.release(") || low.contains("asyncio.lock")
         || low.contains("rwlock") || low.contains("create_new(")
     {
         Some("lock")
@@ -1597,20 +1609,48 @@ fn cmd_prove(
             .collect::<Vec<_>>()
             .join(" | ")
     };
+    let fail_summary = |out_s: &str, err_s: &str| -> String {
+        let mut key_lines: Vec<&str> = Vec::new();
+        for src in [out_s, err_s] {
+            for l in src.lines() {
+                let lt = l.trim();
+                if lt.contains("FAILED")
+                    || lt.contains("panicked at")
+                    || lt.starts_with("error[")
+                    || lt.starts_with("error:")
+                    || lt.contains("AssertionError")
+                    || lt.contains("FAIL:")
+                {
+                    key_lines.push(lt);
+                    if key_lines.len() >= 6 { break; }
+                }
+            }
+            if key_lines.len() >= 6 { break; }
+        }
+        if !key_lines.is_empty() {
+            key_lines.join(" | ")
+        } else if !stderr.is_empty() && !stdout.is_empty() {
+            format!("{} || {}", tail_lines(out_s, 3), tail_lines(err_s, 3))
+        } else if !stderr.is_empty() {
+            tail_lines(err_s, 6)
+        } else {
+            tail_lines(out_s, 6)
+        }
+    };
     let (status, msg): (String, String) = if expect_red {
-        let combined = if !stderr.is_empty() { tail_lines(&stderr, 4) } else { tail_lines(&stdout, 4) };
+        let combined = fail_summary(&stdout, &stderr);
         let syntax_err = combined.contains("SyntaxError:") || combined.contains("IndentationError:");
         if !ok && !syntax_err {
-            ("RED_CONFIRMED".to_string(), combined.chars().take(240).collect())
+            ("RED_CONFIRMED".to_string(), combined.chars().take(360).collect())
         } else {
-            ("DISPROVED".to_string(), format!("expected RED failure (ok={ok}, syntax_err={syntax_err}): {combined}").chars().take(320).collect())
+            ("DISPROVED".to_string(), format!("expected RED failure (ok={ok}, syntax_err={syntax_err}): {combined}").chars().take(480).collect())
         }
     } else if ok {
         let m = if stdout.is_empty() { "OK".to_string() } else { tail_lines(&stdout, 3) };
         ("PROVED".to_string(), m.chars().take(240).collect())
     } else {
-        let combined = if !stderr.is_empty() { tail_lines(&stderr, 6) } else { tail_lines(&stdout, 6) };
-        ("DISPROVED".to_string(), combined.chars().take(320).collect())
+        let combined = fail_summary(&stdout, &stderr);
+        ("DISPROVED".to_string(), combined.chars().take(520).collect())
     };
 
     let mut targets: Vec<String> = Vec::new();
@@ -2801,6 +2841,26 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+fn parse_line_spec(spec: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let p = part.trim();
+        if p.is_empty() { continue; }
+        if let Some((a_s, b_s)) = p.split_once(':').or_else(|| p.split_once('-')) {
+            if let (Ok(a), Ok(b)) = (a_s.trim().parse::<usize>(), b_s.trim().parse::<usize>()) {
+                let lo = a.min(b);
+                let hi = a.max(b).min(lo + 400);
+                for n in lo..=hi { out.push(n); }
+                continue;
+            }
+        }
+        if let Ok(n) = p.parse::<usize>() {
+            out.push(n);
+        }
+    }
+    out
+}
+
 fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
     let Some(cmd) = args.first().map(String::as_str) else {
         return Ok(false);
@@ -2937,7 +2997,7 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
             }
             if let Some(ref mf) = mut_file {
                 let test_cmd = cmd_str.as_deref().ok_or("check --mutate <file> requires --cmd \"<test>\"")?;
-                let target_lines: Vec<usize> = lines_csv.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                let target_lines = parse_line_spec(&lines_csv);
                 cmd_mutate(g, mf, test_cmd, &target_lines, 8, timeout_s)?;
                 dirty = true;
             } else if let Some(ref c) = cmd_str {
