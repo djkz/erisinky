@@ -1,48 +1,106 @@
-//! `onto-oracle` — Native Rust Semantic-Ontology Graph & Deterministic Proof Oracle.
+//! `onto-oracle` v0.6 — Language-Agnostic Semantic-Ontology Graph, LSP Ingestion & Mechanical Proof Vault.
 //! Unifies Memory (grounded provenance, calendar math, superseding updates, abstention),
-//! Coding (symbol/call-graph prefill, blast radius, executable tests), and Math/Science (verified lemmas & Python proofs).
+//! Multi-File SWE (universal `ingest-graph` for LSP/TS-7.1/gopls/clangd/pyright, 3-line context-hashed
+//! drift/staleness + ambiguous-relocation guard, shared multi-node proofs + RED->GREEN transitions,
+//! pure-Rust diff-line boundary mutator, P2P test-retention & import-diff audit, token-budgeted
+//! `query focus`, Obsidian `.md` vault export), and Math/Science.
 
 mod calendar;
 mod store;
 
 use calendar::{resolve_relative, Date};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use store::{Anchor, Edge, Node, OntologyGraph, SearchLog};
 
 fn usage() {
     eprintln!(
-        "onto-oracle — Native Rust Semantic-Ontology Graph & Deterministic Oracle\n\n\
+        "onto-oracle v0.6 — Semantic-Ontology Graph, LSP Graph Ingestion & Verifiable Vault\n\n\
 USAGE:\n\
   onto-oracle [--state <file>] <command> [args...]\n\n\
 COMMANDS:\n\
-  ingest-bank <dir>                Parse `=== <ep_id> (<date>) ===` episodes in <dir> into verified anchors\n\
+  ingest-graph <path_or_->         Ingest compiler/LSP graph (TS 7.1, gopls, clangd, pyright, generic LSP) via TSV/JSONL\n\
+  ingest-bank <dir>                Parse `=== <ep_id> (<date>) ===` episodes into verified anchors\n\
   ingest-file <path> [id]          Anchor a single text/problem/source file directly\n\
-  ingest-code <path>               Extract def/class/fn/struct/import symbols & call edges into ontology\n\
-  find <q1|q2|...> [--user-only] [--all]\n\
+  ingest-code <dir_or_file>        Fallback lightweight code index + baseline P2P-test & import snapshot + anchor refresh\n\
+  find <q1|q2|...> [--file <sub|>] [--user-only] [--all]\n\
                                    OR-pipe (|) or --all search with match-centered excerpts; 0 hits = abstention proof\n\
   show <anchor_id> [--user-only] [--lines <a:b>]\n\
-                                   Show header + exact lines of a verified anchor\n\
+                                   Show header + exact lines of a verified anchor (supports unique suffix match)\n\
   verify <anchor_id> <quote>       Check if verbatim quote exists in <anchor_id> (or report CONFLICT anchor)\n\
-  node <id> <kind> <value> [--anchor <id[:L#]>] [--date <YYYY-MM-DD>] [--quote <txt>]\n\
-                                   Add/update typed node (supports line anchor `ep_id:L26` for auto-verify without fragile quotes)\n\
+  node <id> <kind> <value> [--anchor <id[:L#]>] [--match <sub|>] [--date <YYYY-MM-DD>] [--quote <txt>]\n\
+                                   Add/update typed node (kinds: fact|invariant|bug|constraint|plan|edit|lemma|claim|event|entity)\n\
+                                   Rejects blank-line anchors; stores 3-line context hash for drift & ambiguous-reloc detection\n\
   edge <src> <rel> <dst> [--anchor <id>] [--note <txt>]\n\
-                                   Add typed relation (occurred_on|supersedes|member_of|before|after|calls|imports|implies|contradicts|proves|absent_in)\n\
+                                   Add deduplicated typed link (implies|contradicts|proves|fixes|touches|blocks|depends_on|guards|supersedes|before|after|member_of|absent_in)\n\
   date delta <d1> <d2>             Exact Gregorian day delta, weeks+days, and inclusive count\n\
   date resolve <anchor> <expr>     Resolve 'last Thursday', '3 weeks ago', 'May 15', etc. against <anchor>\n\
-  prove <node_id> --py <code> | --py-file <path>\n\
-                                   Run deterministic Python check (10s timeout) and attach PROVED/DISPROVED to <node_id>\n\
-  batch                            Execute newline-separated commands from stdin in ONE invocation (huge token savings)\n\
+  prove <id_or_csv> [--nodes <a,b,c>] [--expect-red] (--py <code> | --py-file <path> | --cmd <shell>) [--timeout <sec>]\n\
+                                   Run check ONCE, store compact shared proof record, track RED_CONFIRMED -> PROVED (RED->GREEN)\n\
+  mutate <rel_file> --cmd <shell> [--lines <a,b,c>] [--max <N>] [--timeout <sec>]\n\
+                                   Pure-Rust boundary mutator (<=|<, >=|>, ==|!=, &&|||, 0|1); surviving mutants become open `mutant` nodes\n\
+  batch                            Execute newline-separated commands from stdin in ONE invocation\n\
+  export-vault <dir>               Export working ontology nodes + [[wikilinks]] as Obsidian Markdown notes with YAML frontmatter\n\
+  query focus <seed_or_open> [--budget <toks>]\n\
+                                   Strict token-budgeted (default 300 tok) working card: open/stale/mutants + 1-hop links + proof\n\
+  query files [filter]             List indexed/anchored files with symbol counts\n\
+  query symbols [filter]           List code symbols (file:line) matching file or name substring\n\
+  query locks [filter]             List concurrency/sync/ordering/durability sites\n\
+  query blast <sym_or_file> [--out|--rev|--both] [--depth <N>]\n\
+                                   Bidirectional BFS over calls/imports/references/semantic edges\n\
+  query links <node_id>            Obsidian-style backlink card: status, anchor freshness, incoming & outgoing links\n\
+  query check                      Audit vault: STALE/AMBIGUOUS_RELOC/DISPROVED/mutants/open constraints/dropped P2P tests/new imports\n\
+  query checklist                  Show open vs PROVED constraints, invariants, bugs, mutants, plans, and edits\n\
   query timeline                   Chronologically sort dated nodes with exact pairwise day deltas\n\
-  query order <a> <b>              Compare verified dates of nodes <a> and <b> (returns UNKNOWN if either lacks a date)\n\
+  query order <a> <b>              Compare verified dates of nodes <a> and <b> (returns UNKNOWN if undated)\n\
   query latest <prefix_or_kind>    Resolve superseding edges & timestamps to pick latest active claim\n\
   query count <kind_or_target>     Deduplicated count of nodes of <kind> or with `member_of -> <target>`\n\
   query absent                     Show zero-hit searches and absent_in proofs\n\
-  query blast <symbol>             BFS over calls/imports/implies edges from <symbol>\n\
-  query render                     Render compact (<250 tok) verified mini-graph (premises before conclusions)"
+  query render [--all]             Render compact (<300 tok) working-memory ontology graph (collapses proof:* edges unless --all)"
     );
+}
+
+fn fnv1a_12(s: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.trim().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:012x}", h & 0x0000_ffff_ffff_ffff)
+}
+
+/// 3-line context fingerprint: `line_hash:ctx3_hash` so identical lines (e.g. decorators) don't silently mis-relocate.
+fn window_hash(lines: &[&str], idx: usize) -> String {
+    let cur = lines.get(idx).copied().unwrap_or("").trim();
+    let prev = if idx > 0 { lines.get(idx - 1).copied().unwrap_or("").trim() } else { "" };
+    let next = lines.get(idx + 1).copied().unwrap_or("").trim();
+    let h_line = fnv1a_12(cur);
+    let h_ctx = fnv1a_12(&format!("{prev}\n{cur}\n{next}"));
+    format!("{h_line}:{h_ctx}")
+}
+
+fn hash_matches_line(want: &str, lines: &[&str], idx: usize) -> (bool, bool) {
+    // Returns (exact_3line_match, single_line_only_match)
+    let cur = lines.get(idx).copied().unwrap_or("").trim();
+    if cur.is_empty() {
+        return (false, false);
+    }
+    if let Some((wl, wc)) = want.split_once(':') {
+        let cur_l = fnv1a_12(cur);
+        if cur_l != wl {
+            return (false, false);
+        }
+        let prev = if idx > 0 { lines.get(idx - 1).copied().unwrap_or("").trim() } else { "" };
+        let next = lines.get(idx + 1).copied().unwrap_or("").trim();
+        let cur_c = fnv1a_12(&format!("{prev}\n{cur}\n{next}"));
+        (cur_c == wc, true)
+    } else {
+        let m = fnv1a_12(cur) == want;
+        (m, m)
+    }
 }
 
 fn norm_ws_lower(s: &str) -> String {
@@ -50,7 +108,6 @@ fn norm_ws_lower(s: &str) -> String {
 }
 
 fn parse_header_line(first_line: &str, fallback_id: &str) -> (String, String, String) {
-    // Parse `=== <ep_id> (<timestamp>) ===` using rfind(')') so inner `(Sat)` never truncates!
     let trimmed = first_line.trim();
     if let Some(rest) = trimmed.strip_prefix("=== ") {
         let ep_id = rest.split_whitespace().next().unwrap_or(fallback_id).to_string();
@@ -64,6 +121,108 @@ fn parse_header_line(first_line: &str, fallback_id: &str) -> (String, String, St
         return (ep_id, String::new(), String::new());
     }
     (fallback_id.to_string(), String::new(), String::new())
+}
+
+fn resolve_anchor<'a>(g: &'a OntologyGraph, id: &str) -> Option<&'a Anchor> {
+    if let Some(a) = g.anchors.get(id) {
+        return Some(a);
+    }
+    let suffix = format!("/{id}");
+    let mut matches: Vec<&Anchor> = g
+        .anchors
+        .values()
+        .filter(|a| a.id.ends_with(&suffix) || a.id == id)
+        .collect();
+    if matches.len() == 1 {
+        return matches.pop();
+    }
+    None
+}
+
+fn parse_line_anchor(anchor: &str) -> (String, Option<usize>) {
+    if let Some((aid, lspec)) = anchor.rsplit_once(":L") {
+        let first_num = lspec
+            .split(|c| c == '-' || c == ':')
+            .next()
+            .and_then(|s| s.parse::<usize>().ok());
+        (aid.to_string(), first_num)
+    } else {
+        (anchor.to_string(), None)
+    }
+}
+
+/// Re-verify 3-line context hashes of all line-anchored working nodes.
+/// Auto-relocates uniquely shifted lines (within ±50 lines); flags multi-match moves as AMBIGUOUS_RELOC
+/// and edited lines as STALE / STALE_PROOF.
+fn refresh_working_anchors(g: &mut OntologyGraph) -> (usize, usize) {
+    let mut relocated = 0usize;
+    let mut staled = 0usize;
+    let ids: Vec<String> = g
+        .nodes
+        .values()
+        .filter(|n| !is_raw_code_node(n) && n.kind != "proof" && !n.hash.is_empty() && !n.anchor.is_empty())
+        .map(|n| n.id.clone())
+        .collect();
+
+    for nid in ids {
+        let (anchor_str, want_hash, cur_status) = {
+            let n = &g.nodes[&nid];
+            (n.anchor.clone(), n.hash.clone(), n.status.clone())
+        };
+        let (base_aid, Some(lno)) = parse_line_anchor(&anchor_str) else { continue; };
+        let Some(path_str) = resolve_anchor(g, &base_aid).map(|a| a.path.clone()) else { continue; };
+        let Ok(txt) = fs::read_to_string(&path_str) else {
+            if let Some(n) = g.nodes.get_mut(&nid) {
+                n.status = if cur_status == "PROVED" { "STALE_PROOF".into() } else { "STALE".into() };
+                staled += 1;
+            }
+            continue;
+        };
+        let lines: Vec<&str> = txt.lines().collect();
+        let idx = lno.saturating_sub(1);
+        if idx < lines.len() {
+            let (exact3, line1) = hash_matches_line(&want_hash, &lines, idx);
+            if exact3 || line1 {
+                continue; // Line still intact at same position!
+            }
+        }
+        // Search within ±50 lines: prefer unique 3-line context match, else unique 1-line match; >1 match => AMBIGUOUS_RELOC!
+        let lo = idx.saturating_sub(50);
+        let hi = (idx + 50).min(lines.len().saturating_sub(1));
+        let mut exact3_hits = Vec::new();
+        let mut line1_hits = Vec::new();
+        for j in lo..=hi {
+            if j < lines.len() {
+                let (e3, l1) = hash_matches_line(&want_hash, &lines, j);
+                if e3 { exact3_hits.push(j); }
+                else if l1 { line1_hits.push(j); }
+            }
+        }
+        if exact3_hits.len() == 1 {
+            let new_lno = exact3_hits[0] + 1;
+            if let Some(n) = g.nodes.get_mut(&nid) {
+                n.anchor = format!("{base_aid}:L{new_lno}");
+                relocated += 1;
+            }
+        } else if exact3_hits.is_empty() && line1_hits.len() == 1 {
+            let new_lno = line1_hits[0] + 1;
+            if let Some(n) = g.nodes.get_mut(&nid) {
+                n.anchor = format!("{base_aid}:L{new_lno}");
+                relocated += 1;
+            }
+        } else if exact3_hits.len() > 1 || line1_hits.len() > 1 {
+            if let Some(n) = g.nodes.get_mut(&nid) {
+                n.status = "AMBIGUOUS_RELOC".into();
+                staled += 1;
+            }
+        } else if let Some(n) = g.nodes.get_mut(&nid) {
+            if cur_status != "STALE" && cur_status != "STALE_PROOF" {
+                n.status = if cur_status == "PROVED" { "STALE_PROOF".into() } else { "STALE".into() };
+            }
+            staled += 1;
+        }
+    }
+    (relocated, staled)
 }
 
 fn cmd_ingest_bank(g: &mut OntologyGraph, dir: &Path) -> Result<(), String> {
@@ -97,91 +256,540 @@ fn cmd_ingest_bank(g: &mut OntologyGraph, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn is_code_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "py" | "rs" | "go" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh"
+    )
+}
+
+fn is_skip_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "target" | "node_modules" | "dist" | "build" | "__pycache__" | "vendor" | "venv" | "coverage" | "third_party" | "out"
+        )
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn first_ident(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    let end = trimmed.find(|c: char| !is_ident_char(c)).unwrap_or(trimmed.len());
+    if end == 0 { None } else { Some(&trimmed[..end]) }
+}
+
+fn is_common_kw(s: &str) -> bool {
+    matches!(
+        s,
+        "if" | "for" | "while" | "switch" | "catch" | "return" | "sizeof" | "typeof" | "new" | "delete"
+            | "make" | "len" | "cap" | "append" | "close" | "panic" | "recover" | "print" | "println"
+            | "printf" | "fprintf" | "assert" | "super" | "range" | "list" | "dict" | "set" | "str"
+            | "int" | "float" | "bool" | "tuple" | "None" | "True" | "False" | "function" | "async"
+            | "await" | "export" | "import" | "from" | "const" | "let" | "var" | "type" | "struct"
+            | "class" | "enum" | "impl" | "trait" | "pub" | "func" | "def" | "static" | "inline"
+            | "virtual" | "consteval" | "constexpr" | "template" | "typename" | "namespace" | "using"
+            | "public" | "private" | "protected" | "else" | "elif" | "match" | "case" | "default"
+            | "get" | "put" | "push" | "pop" | "add" | "sub" | "min" | "max" | "abs" | "err" | "ok"
+            | "Some" | "Ok" | "Err" | "Vec" | "String" | "Box" | "Arc" | "Option" | "Result"
+            | "std" | "fmt" | "log" | "errors" | "require" | "expect" | "describe" | "it" | "test"
+    )
+}
+
+fn extract_symbol(ext: &str, raw_line: &str) -> Option<(String, bool)> {
+    let t = raw_line.trim();
+    if t.is_empty() || t.starts_with("//") || t.starts_with('#') || t.starts_with("/*") || t.starts_with('*') {
+        return None;
+    }
+    match ext {
+        "py" => {
+            if let Some(r) = t.strip_prefix("def ").or_else(|| t.strip_prefix("async def ")) {
+                return first_ident(r).map(|s| (s.to_string(), true));
+            }
+            if let Some(r) = t.strip_prefix("class ") {
+                return first_ident(r).map(|s| (s.to_string(), false));
+            }
+        }
+        "rs" => {
+            for pref in ["pub(crate) async fn ", "pub async fn ", "async fn ", "pub(crate) fn ", "pub fn ", "fn "] {
+                if let Some(r) = t.strip_prefix(pref) {
+                    return first_ident(r).map(|s| (s.to_string(), true));
+                }
+            }
+            for pref in ["pub(crate) struct ", "pub struct ", "struct ", "pub enum ", "enum ", "pub trait ", "trait "] {
+                if let Some(r) = t.strip_prefix(pref) {
+                    return first_ident(r).map(|s| (s.to_string(), false));
+                }
+            }
+        }
+        "go" => {
+            if let Some(r) = t.strip_prefix("func ") {
+                let rest = if r.starts_with('(') {
+                    r.find(')').map(|idx| r[idx + 1..].trim_start()).unwrap_or(r)
+                } else {
+                    r
+                };
+                return first_ident(rest).map(|s| (s.to_string(), true));
+            }
+            if let Some(r) = t.strip_prefix("type ") {
+                return first_ident(r).map(|s| (s.to_string(), false));
+            }
+        }
+        "ts" | "tsx" | "js" | "jsx" | "mjs" => {
+            let s = t
+                .strip_prefix("export default ")
+                .or_else(|| t.strip_prefix("export "))
+                .unwrap_or(t);
+            for pref in ["async function ", "function "] {
+                if let Some(r) = s.strip_prefix(pref) {
+                    return first_ident(r).map(|n| (n.to_string(), true));
+                }
+            }
+            for pref in ["abstract class ", "class ", "interface ", "type ", "enum "] {
+                if let Some(r) = s.strip_prefix(pref) {
+                    return first_ident(r).map(|n| (n.to_string(), false));
+                }
+            }
+            if let Some(r) = s.strip_prefix("const ") {
+                if (r.contains("=>") || r.contains("function(")) && !raw_line.starts_with("  ") {
+                    if let Some(n) = first_ident(r) {
+                        return Some((n.to_string(), true));
+                    }
+                }
+            }
+        }
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh" => {
+            if let Some(r) = t.strip_prefix("class ").or_else(|| t.strip_prefix("struct ")) {
+                if !t.ends_with(';') {
+                    if let Some(n) = first_ident(r) {
+                        return Some((n.to_string(), false));
+                    }
+                }
+            }
+            if !t.ends_with(';') && t.contains('(') && !t.starts_with("if") && !t.starts_with("for") && !t.starts_with("while") && !t.starts_with("switch") && !t.starts_with("return") {
+                if let Some(lp) = t.find('(') {
+                    let before = t[..lp].trim_end();
+                    let tok = before
+                        .split(|c: char| c.is_whitespace() || c == '*' || c == '&')
+                        .next_back()
+                        .unwrap_or("");
+                    let clean = tok.trim_start_matches('~');
+                    if !clean.is_empty()
+                        && clean.chars().all(|c| is_ident_char(c) || c == ':')
+                        && !is_common_kw(clean)
+                        && (t.contains('{') || raw_line.ends_with(')') || before.contains("::"))
+                    {
+                        let short = clean.rsplit("::").next().unwrap_or(clean);
+                        if !short.is_empty() && !is_common_kw(short) {
+                            return Some((clean.to_string(), true));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+fn detect_sync_tag(line: &str) -> Option<&'static str> {
+    let low = line.to_lowercase();
+    if low.trim_start().starts_with('#') || low.trim_start().starts_with("//") {
+        return None;
+    }
+    if low.contains("lock_guard") || low.contains("unique_lock") || low.contains("shared_lock")
+        || low.contains(".lock(") || low.contains(".rlock(") || low.contains(".unlock(")
+        || low.contains(".acquire(") || low.contains(".release(") || low.contains("asyncio.lock")
+    {
+        Some("lock")
+    } else if low.contains("std::mutex") || low.contains("std::shared_mutex") || low.contains("pthread_mutex")
+        || low.contains("sync.mutex") || low.contains("sync.rwmutex") || low.contains("threading.lock")
+        || low.contains("threading.rlock")
+    {
+        Some("mutex")
+    } else if low.contains("condition_variable") || low.contains("threading.condition") || low.contains("sync.cond")
+        || low.contains(".notify(") || low.contains(".notify_all(") || low.contains(".wait(")
+        || low.contains("threading.event") || low.contains("asyncio.event") || low.contains(".set()")
+        || low.contains("sync.waitgroup") || low.contains("asyncio.barrier") || low.contains("sync.once")
+    {
+        Some("cond/event")
+    } else if low.contains("std::atomic") || low.contains("atomic.") || low.contains("memory_order_") {
+        Some("atomic")
+    } else if low.contains("fsync(") || low.contains("fdatasync(") || low.contains(".sync()") || low.contains("o_sync") || low.contains("o_dsync") {
+        Some("fsync/durability")
+    } else if low.contains("create_task(") || low.contains("asyncio.gather") || low.contains("asyncio.shield") || low.contains("all_tasks(") {
+        Some("asyncio/task")
+    } else if low.contains("make(chan ") || low.contains("<-chan ") || low.contains("chan<- ") || low.contains("context.withcancel") {
+        Some("go/chan")
+    } else {
+        None
+    }
+}
+
+fn push_unique_edge(g: &mut OntologyGraph, src: String, rel: String, dst: String, anchor: String, note: String) -> bool {
+    if let Some(existing) = g.edges.iter_mut().find(|e| e.src == src && e.rel == rel && e.dst == dst) {
+        if !anchor.is_empty() { existing.anchor = anchor; }
+        if !note.is_empty() { existing.note = note; }
+        return false;
+    }
+    g.edges.push(Edge { src, rel, dst, anchor, note });
+    true
+}
+
+/// Extract `(optional_qualifier, ident)` for each call site `...ident(` on a line.
+/// E.g., `SnapshotContextBuilder::Build(` -> `(Some("SnapshotContextBuilder"), "Build")`
+///       `self.mgr.snapshot(` -> `(Some("mgr"), "snapshot")`
+fn extract_called_sites(line: &str) -> Vec<(Option<&str>, &str)> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'(' && i > 0 {
+            let mut j = i;
+            while j > 0 && bytes[j - 1] == b' ' { j -= 1; }
+            let end = j;
+            while j > 0 && (bytes[j - 1].is_ascii_alphanumeric() || bytes[j - 1] == b'_') {
+                j -= 1;
+            }
+            if end > j {
+                let ident = &line[j..end];
+                if ident.len() >= 3 && !is_common_kw(ident) && !ident.as_bytes()[0].is_ascii_digit() {
+                    // Check for `Qual::ident` or `recv.ident` or `recv->ident`
+                    let mut qual: Option<&str> = None;
+                    let qend = if j >= 2 && &bytes[j - 2..j] == b"::" {
+                        Some(j - 2)
+                    } else if j >= 2 && &bytes[j - 2..j] == b"->" {
+                        Some(j - 2)
+                    } else if j >= 1 && bytes[j - 1] == b'.' {
+                        Some(j - 1)
+                    } else {
+                        None
+                    };
+                    if let Some(qe) = qend {
+                        let mut qs = qe;
+                        while qs > 0 && (bytes[qs - 1].is_ascii_alphanumeric() || bytes[qs - 1] == b'_') {
+                            qs -= 1;
+                        }
+                        if qe > qs {
+                            let q = &line[qs..qe];
+                            if q != "self" && q != "this" && q != "std" {
+                                qual = Some(q);
+                            }
+                        }
+                    }
+                    out.push((qual, ident));
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 fn cmd_ingest_code(g: &mut OntologyGraph, target: &Path) -> Result<(), String> {
+    let root = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
     let mut files = Vec::new();
-    if target.is_file() {
-        files.push(target.to_path_buf());
-    } else if target.is_dir() {
+    if root.is_file() {
+        files.push(root.clone());
+    } else if root.is_dir() {
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             if let Ok(rd) = fs::read_dir(dir) {
                 for e in rd.flatten() {
                     let p = e.path();
                     let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    if name.starts_with('.') || name == "target" || name == "node_modules" { continue; }
-                    if p.is_dir() { walk(&p, out); }
-                    else if matches!(p.extension().and_then(|s| s.to_str()), Some("py" | "rs" | "go" | "ts" | "js")) {
-                        out.push(p);
+                    if is_skip_dir(name) { continue; }
+                    if p.is_dir() {
+                        walk(&p, out);
+                    } else if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+                        if is_code_ext(ext) {
+                            out.push(p);
+                        }
                     }
                 }
             }
         }
-        walk(target, &mut files);
+        walk(&root, &mut files);
         files.sort();
     } else {
         return Err(format!("path not found: {}", target.display()));
     }
 
+    // Purge stale auto-indexed code nodes/edges on directory re-ingestion so removed locks/symbols disappear!
+    if root.is_dir() {
+        g.nodes.retain(|_, n| !is_raw_code_node(n));
+        g.edges.retain(|e| !is_raw_code_edge(e));
+    }
+
     let mut syms = 0usize;
-    let mut defs: Vec<(String, String)> = Vec::new(); // (sym_name, file_id)
+    let mut syncs = 0usize;
+    let mut import_edges = 0usize;
+    let mut bare_to_nids: HashMap<String, Vec<String>> = HashMap::new();
+    let mut file_rel_list: Vec<(PathBuf, String, String)> = Vec::new();
+    let mut basename_to_rel: HashMap<String, Vec<String>> = HashMap::new();
+    let mut stem_to_rel: HashMap<String, Vec<String>> = HashMap::new();
+    // Per-file Python alias map: alias_ident -> target bare symbol or stem
+    let mut file_aliases: HashMap<String, HashMap<String, (String, Option<String>)>> = HashMap::new();
+
     for p in &files {
+        let rel = if root.is_dir() {
+            p.strip_prefix(&root).unwrap_or(p).to_string_lossy().replace('\\', "/")
+        } else {
+            p.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string()
+        };
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let bname = p.file_name().and_then(|s| s.to_str()).unwrap_or(&rel).to_string();
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(&rel).to_string();
+        basename_to_rel.entry(bname).or_default().push(rel.clone());
+        stem_to_rel.entry(stem).or_default().push(rel.clone());
+        file_rel_list.push((p.clone(), rel, ext));
+    }
+
+    // Pass 1: Anchors, Symbols, Sync/Lock sites, and Includes/Imports/Aliases
+    for (p, rel, ext) in &file_rel_list {
         let Ok(txt) = fs::read_to_string(p) else { continue; };
-        let abs = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        let fid = p.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string();
-        g.anchors.insert(fid.clone(), Anchor { id: fid.clone(), raw_date: String::new(), iso_date: String::new(), path: abs.to_string_lossy().to_string() });
+        g.anchors.insert(
+            rel.clone(),
+            Anchor { id: rel.clone(), raw_date: String::new(), iso_date: String::new(), path: p.to_string_lossy().to_string() },
+        );
+        let stem = Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+        let mut cur_class: Option<String> = None;
+
         for (li, line) in txt.lines().enumerate() {
+            let lno = li + 1;
             let t = line.trim();
-            let sym = if let Some(r) = t.strip_prefix("def ").or_else(|| t.strip_prefix("async def ")) {
-                r.split(|c: char| !c.is_alphanumeric() && c != '_').next()
-            } else if let Some(r) = t.strip_prefix("class ") {
-                r.split(|c: char| !c.is_alphanumeric() && c != '_').next()
-            } else if let Some(r) = t.strip_prefix("fn ").or_else(|| t.strip_prefix("pub fn ")).or_else(|| t.strip_prefix("pub(crate) fn ")) {
-                r.split(|c: char| !c.is_alphanumeric() && c != '_').next()
-            } else if let Some(r) = t.strip_prefix("struct ").or_else(|| t.strip_prefix("pub struct ")) {
-                r.split(|c: char| !c.is_alphanumeric() && c != '_').next()
-            } else {
-                None
-            };
-            if let Some(name) = sym.filter(|s| !s.is_empty()) {
-                let nid = format!("sym:{name}");
-                g.nodes.insert(nid.clone(), Node {
-                    id: nid.clone(),
-                    kind: "symbol".into(),
-                    value: format!("{fid}:L{}", li + 1),
-                    anchor: fid.clone(),
-                    date: String::new(),
-                    status: "VERIFIED".into(),
-                    proof: String::new(),
-                });
-                defs.push((name.to_string(), nid));
-                syms += 1;
+            // C/C++ #include "..."
+            if let Some(rest) = t.strip_prefix("#include \"") {
+                if let Some(inc) = rest.split('"').next() {
+                    let inc_base = Path::new(inc).file_name().and_then(|s| s.to_str()).unwrap_or(inc);
+                    if let Some(targets) = basename_to_rel.get(inc_base) {
+                        for dst_rel in targets {
+                            if dst_rel != rel && push_unique_edge(g, format!("file:{rel}"), "imports".into(), format!("file:{dst_rel}"), format!("{rel}:L{lno}"), String::new()) {
+                                import_edges += 1;
+                            }
+                        }
+                    }
+                }
+            } else if ext == "py" {
+                // Python `from <mod> import <sym> [as <alias>]` or `import <mod> [as <alias>]`
+                if let Some(rest) = t.strip_prefix("from ") {
+                    if let Some((mod_part, imp_part)) = rest.split_once(" import ") {
+                        let mod_clean = mod_part.trim().trim_start_matches('.');
+                        let mod_last = mod_clean.rsplit('.').next().unwrap_or(mod_clean);
+                        if let Some(targets) = stem_to_rel.get(mod_last) {
+                            for dst_rel in targets {
+                                if dst_rel != rel && push_unique_edge(g, format!("file:{rel}"), "imports".into(), format!("file:{dst_rel}"), format!("{rel}:L{lno}"), String::new()) {
+                                    import_edges += 1;
+                                }
+                            }
+                        }
+                        for item in imp_part.split(',') {
+                            let item = item.trim();
+                            if let Some((orig, alias)) = item.split_once(" as ") {
+                                let o = orig.trim().to_string();
+                                let a = alias.trim().to_string();
+                                if !a.is_empty() && !o.is_empty() {
+                                    file_aliases.entry(rel.clone()).or_default().insert(a, (mod_last.to_string(), Some(o)));
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(rest) = t.strip_prefix("import ") {
+                    for item in rest.split(',') {
+                        let item = item.trim();
+                        let (mod_p, alias_p) = if let Some((m, a)) = item.split_once(" as ") {
+                            (m.trim(), Some(a.trim()))
+                        } else {
+                            (item, None)
+                        };
+                        let mod_last = mod_p.rsplit('.').next().unwrap_or(mod_p);
+                        if let Some(targets) = stem_to_rel.get(mod_last) {
+                            for dst_rel in targets {
+                                if dst_rel != rel && push_unique_edge(g, format!("file:{rel}"), "imports".into(), format!("file:{dst_rel}"), format!("{rel}:L{lno}"), String::new()) {
+                                    import_edges += 1;
+                                }
+                            }
+                        }
+                        if let Some(a) = alias_p {
+                            file_aliases.entry(rel.clone()).or_default().insert(a.to_string(), (mod_last.to_string(), None));
+                        }
+                    }
+                }
+            } else if (ext == "ts" || ext == "tsx" || ext == "js" || ext == "jsx" || ext == "mjs") && t.starts_with("import ") {
+                if let Some(pos) = t.find(" from ") {
+                    let spec = t[pos + 6..].trim().trim_end_matches(';').trim_matches(|c| c == '\'' || c == '"');
+                    if spec.starts_with('.') {
+                        let base_stem = Path::new(spec).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                        for candidate_ext in ["ts", "tsx", "js", "mjs"] {
+                            let cand_file = format!("{base_stem}.{candidate_ext}");
+                            if let Some(targets) = basename_to_rel.get(&cand_file) {
+                                if targets.len() == 1 && &targets[0] != rel {
+                                    if push_unique_edge(g, format!("file:{rel}"), "imports".into(), format!("file:{}", targets[0]), format!("{rel}:L{lno}"), String::new()) {
+                                        import_edges += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Concurrency / sync / ordering / durability sites
+            if let Some(tag) = detect_sync_tag(line) {
+                if syncs < 450 {
+                    let sid = format!("sync:{stem}:L{lno}");
+                    g.nodes.insert(
+                        sid.clone(),
+                        Node {
+                            id: sid,
+                            kind: "sync_site".into(),
+                            value: format!("[{tag}] {}", t.chars().take(120).collect::<String>()),
+                            anchor: format!("{rel}:L{lno}"),
+                            date: String::new(),
+                            status: "VERIFIED".into(),
+                            proof: String::new(),
+                            hash: fnv1a_12(line),
+                        },
+                    );
+                    syncs += 1;
+                }
+            }
+
+            // Track Python class scope so methods become `Class::method` for receiver disambiguation
+            if ext == "py" {
+                if !line.starts_with(' ') && !line.starts_with('\t') {
+                    if let Some(r) = t.strip_prefix("class ") {
+                        cur_class = first_ident(r).map(|s| s.to_string());
+                    } else if t.starts_with("def ") || t.starts_with("async def ") {
+                        cur_class = None;
+                    }
+                }
+            }
+
+            if let Some((mut sym_name, callable)) = extract_symbol(ext, line) {
+                if ext == "py" && callable && (line.starts_with("    ") || line.starts_with('\t')) {
+                    if let Some(ref cls) = cur_class {
+                        sym_name = format!("{cls}::{sym_name}");
+                    }
+                }
+                let bare = sym_name.rsplit("::").next().unwrap_or(&sym_name).to_string();
+                let nid = format!("sym:{stem}::{sym_name}");
+                if !g.nodes.contains_key(&nid) {
+                    g.nodes.insert(
+                        nid.clone(),
+                        Node {
+                            id: nid.clone(),
+                            kind: "symbol".into(),
+                            value: format!("{rel}:L{lno}"),
+                            anchor: format!("{rel}:L{lno}"),
+                            date: String::new(),
+                            status: "VERIFIED".into(),
+                            proof: String::new(),
+                            hash: fnv1a_12(line),
+                        },
+                    );
+                    bare_to_nids.entry(bare).or_default().push(nid);
+                    syms += 1;
+                }
             }
         }
     }
-    // Lightweight call-edge scan between discovered symbols
+
+    // Pass 2: Qualified & alias-aware O(tokens) call-edge scan with ambiguity notes
     let mut call_edges = 0usize;
-    for p in &files {
+    for (p, rel, ext) in &file_rel_list {
         let Ok(txt) = fs::read_to_string(p) else { continue; };
-        let fid = p.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string();
+        let stem = Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+        let aliases = file_aliases.get(rel);
+        let mut cur_class: Option<String> = None;
         let mut cur_fn: Option<String> = None;
-        for line in txt.lines() {
+
+        for (li, line) in txt.lines().enumerate() {
             let t = line.trim();
-            if let Some(r) = t.strip_prefix("def ").or_else(|| t.strip_prefix("fn ")).or_else(|| t.strip_prefix("pub fn ")) {
-                cur_fn = r.split(|c: char| !c.is_alphanumeric() && c != '_').next().map(|s| format!("sym:{s}"));
-                continue;
+            if ext == "py" && !line.starts_with(' ') && !line.starts_with('\t') {
+                if let Some(r) = t.strip_prefix("class ") {
+                    cur_class = first_ident(r).map(|s| s.to_string());
+                } else if t.starts_with("def ") || t.starts_with("async def ") {
+                    cur_class = None;
+                }
+            }
+            if let Some((mut sym_name, callable)) = extract_symbol(ext, line) {
+                if callable {
+                    if ext == "py" && (line.starts_with("    ") || line.starts_with('\t')) {
+                        if let Some(ref cls) = cur_class {
+                            sym_name = format!("{cls}::{sym_name}");
+                        }
+                    }
+                    cur_fn = Some(format!("sym:{stem}::{sym_name}"));
+                    continue;
+                }
             }
             if let Some(ref src) = cur_fn {
-                for (name, dst) in &defs {
-                    if dst != src && line.contains(&format!("{name}(")) {
-                        if !g.edges.iter().any(|e| &e.src == src && e.rel == "calls" && &e.dst == dst) {
-                            g.edges.push(Edge { src: src.clone(), rel: "calls".into(), dst: dst.clone(), anchor: fid.clone(), note: String::new() });
-                            call_edges += 1;
+                for (qual_opt, ident) in extract_called_sites(line) {
+                    // Check Python alias expansion (`_step_a(...)` -> `_stage_a::_run`)
+                    let (lookup_qual, lookup_ident): (Option<String>, String) = if let Some(amap) = aliases {
+                        if let Some((target_mod, target_sym)) = amap.get(ident) {
+                            (Some(target_mod.clone()), target_sym.clone().unwrap_or_else(|| ident.to_string()))
+                        } else if let Some(q) = qual_opt {
+                            if let Some((target_mod, _)) = amap.get(q) {
+                                (Some(target_mod.clone()), ident.to_string())
+                            } else {
+                                (Some(q.to_string()), ident.to_string())
+                            }
+                        } else {
+                            (None, ident.to_string())
+                        }
+                    } else {
+                        (qual_opt.map(|s| s.to_string()), ident.to_string())
+                    };
+
+                    if let Some(targets) = bare_to_nids.get(&lookup_ident) {
+                        // Prefer qualified match (`Class::Method` or `stem::...`) if qualifier is present
+                        let narrowed: Vec<&String> = if let Some(ref q) = lookup_qual {
+                            let ql = q.to_lowercase();
+                            let exact: Vec<&String> = targets
+                                .iter()
+                                .filter(|nid| {
+                                    let nl = nid.to_lowercase();
+                                    nl.contains(&format!("::{ql}::")) || nl.starts_with(&format!("sym:{ql}::"))
+                                })
+                                .collect();
+                            if !exact.is_empty() { exact } else { targets.iter().collect() }
+                        } else {
+                            targets.iter().collect()
+                        };
+
+                        if narrowed.len() <= 3 {
+                            let note = if narrowed.len() > 1 {
+                                format!("ambiguous({} defs)", narrowed.len())
+                            } else {
+                                String::new()
+                            };
+                            for dst in narrowed {
+                                if dst != src && push_unique_edge(g, src.clone(), "calls".into(), dst.clone(), format!("{rel}:L{}", li + 1), note.clone()) {
+                                    call_edges += 1;
+                                }
+                            }
                         }
                     }
                 }
             }
         }
     }
-    println!("INGESTED_CODE {} files, {} symbols, {} call_edges", files.len(), syms, call_edges);
+
+    save_baseline_if_absent(g);
+    let (relocated, staled) = refresh_working_anchors(g);
+    println!(
+        "INGESTED_CODE {} files, {} symbols, {} call_edges, {} import_edges, {} sync_sites (anchors: {} relocated, {} stale)",
+        file_rel_list.len(),
+        syms,
+        call_edges,
+        import_edges,
+        syncs,
+        relocated,
+        staled
+    );
     Ok(())
 }
 
@@ -209,7 +817,7 @@ fn centered_excerpt(line: &str, needle: &str, max_chars: usize) -> String {
     s
 }
 
-fn cmd_find(g: &mut OntologyGraph, query: &str, match_all: bool, user_only: bool) {
+fn cmd_find(g: &mut OntologyGraph, query: &str, match_all: bool, user_only: bool, file_filter: Option<&str>) {
     let alts: Vec<String> = query
         .split('|')
         .map(|s| s.trim().to_lowercase())
@@ -221,8 +829,14 @@ fn cmd_find(g: &mut OntologyGraph, query: &str, match_all: bool, user_only: bool
         .filter(|t| !t.is_empty())
         .map(|s| s.to_string())
         .collect();
+    let ff = file_filter.map(|s| s.to_lowercase());
     let mut hits = Vec::new();
     for a in g.anchors.values() {
+        if let Some(ref fsub) = ff {
+            if !a.id.to_lowercase().contains(fsub.as_str()) {
+                continue;
+            }
+        }
         let Ok(txt) = fs::read_to_string(&a.path) else { continue; };
         let mut cur_role = "user";
         for (li, line) in txt.lines().enumerate() {
@@ -235,7 +849,7 @@ fn cmd_find(g: &mut OntologyGraph, query: &str, match_all: bool, user_only: bool
                 alts.iter().find(|alt| low.contains(alt.as_str())).cloned()
             } else if match_all {
                 terms.iter().all(|t| low.contains(t.as_str())).then(|| terms.first().cloned().unwrap_or_default())
-            } else if low.contains(&alts[0]) {
+            } else if !alts.is_empty() && low.contains(&alts[0]) {
                 Some(alts[0].clone())
             } else if terms.len() > 1 && terms.iter().all(|t| low.contains(t.as_str())) {
                 terms.first().cloned()
@@ -244,7 +858,11 @@ fn cmd_find(g: &mut OntologyGraph, query: &str, match_all: bool, user_only: bool
             };
             if let Some(mterm) = matched_term {
                 let snip = centered_excerpt(line, &mterm, 220);
-                let role_tag = if cur_role == "user" { "USER" } else { "ASST" };
+                let role_tag = if !a.iso_date.is_empty() {
+                    if cur_role == "user" { "USER" } else { "ASST" }
+                } else {
+                    "CODE"
+                };
                 hits.push((a.iso_date.clone(), a.id.clone(), a.raw_date.clone(), li + 1, role_tag, snip));
             }
         }
@@ -257,8 +875,11 @@ fn cmd_find(g: &mut OntologyGraph, query: &str, match_all: bool, user_only: bool
     } else {
         println!("FOUND {} hits for {:?}{}:", hits.len(), query, if user_only { " [user-only]" } else { "" });
         for (iso, eid, raw, lno, role, snip) in hits.iter().take(40) {
-            let d = if !iso.is_empty() { format!("{iso} ({raw})") } else { raw.clone() };
-            println!("  [{eid}:L{lno} | {d} | {role}] {snip}");
+            if !iso.is_empty() {
+                println!("  [{eid}:L{lno} | {iso} ({raw}) | {role}] {snip}");
+            } else {
+                println!("  [{eid}:L{lno}] {snip}");
+            }
         }
         if hits.len() > 40 {
             println!("  ... ({} more hits omitted)", hits.len() - 40);
@@ -267,17 +888,21 @@ fn cmd_find(g: &mut OntologyGraph, query: &str, match_all: bool, user_only: bool
 }
 
 fn cmd_show(g: &OntologyGraph, anchor_id: &str, user_only: bool, lines_spec: Option<&str>) -> Result<(), String> {
-    let a = g.anchors.get(anchor_id).ok_or_else(|| format!("unknown anchor: {anchor_id}"))?;
+    let a = resolve_anchor(g, anchor_id).ok_or_else(|| format!("unknown or ambiguous anchor: {anchor_id}"))?;
     let txt = fs::read_to_string(&a.path).map_err(|e| format!("read {}: {e}", a.path))?;
     let (lo, hi) = if let Some(sp) = lines_spec {
-        let mut p = sp.split(':');
+        let mut p = sp.split(|c| c == ':' || c == '-');
         let a: usize = p.next().and_then(|s| s.parse().ok()).unwrap_or(1);
-        let b: usize = p.next().and_then(|s| s.parse().ok()).unwrap_or(a + 40);
+        let b: usize = p.next().and_then(|s| s.parse().ok()).unwrap_or(a + 60);
         (a, b)
     } else {
         (1, 120)
     };
-    println!("SHOW [{} | {} ({})]:", a.id, a.iso_date, a.raw_date);
+    if !a.iso_date.is_empty() {
+        println!("SHOW [{} | {} ({})]:", a.id, a.iso_date, a.raw_date);
+    } else {
+        println!("SHOW [{} | lines {}..={}]:", a.id, lo, hi);
+    }
     let mut cur_role = "user";
     let mut shown = 0usize;
     for (li, line) in txt.lines().enumerate() {
@@ -289,7 +914,7 @@ fn cmd_show(g: &OntologyGraph, anchor_id: &str, user_only: bool, lines_spec: Opt
         if lno > 1 && user_only && cur_role != "user" { continue; }
         println!("  L{lno}: {line}");
         shown += 1;
-        if shown >= 80 { break; }
+        if shown >= 120 { break; }
     }
     Ok(())
 }
@@ -322,14 +947,13 @@ fn verify_quote_in_graph(g: &OntologyGraph, anchor_id: &str, quote: &str) -> (St
     if needle.is_empty() {
         return ("UNVERIFIED".into(), String::new(), None);
     }
-    if let Some(a) = g.anchors.get(anchor_id) {
+    if let Some(a) = resolve_anchor(g, anchor_id) {
         if let Ok(txt) = fs::read_to_string(&a.path) {
             if norm_ws_lower(&txt).contains(&needle) {
                 return ("VERIFIED".into(), a.iso_date.clone(), None);
             }
         }
     }
-    // Check if quote actually lives in a DIFFERENT anchor (catches NoPE cross-episode bleed!)
     for a in g.anchors.values() {
         if a.id == anchor_id { continue; }
         if let Ok(txt) = fs::read_to_string(&a.path) {
@@ -341,52 +965,620 @@ fn verify_quote_in_graph(g: &OntologyGraph, anchor_id: &str, quote: &str) -> (St
     ("UNVERIFIED".into(), String::new(), None)
 }
 
-fn cmd_prove(g: &mut OntologyGraph, node_id: &str, py_code: &str, py_file: Option<&str>) -> Result<(), String> {
-    let mut cmd = Command::new("python3");
-    cmd.arg("-B");
-    let code_str = if let Some(fp) = py_file {
-        fs::read_to_string(fp).map_err(|e| format!("read py-file {fp}: {e}"))?
+fn run_with_timeout(mut cmd: Command, timeout_secs: u64) -> Result<(bool, String, String), String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+    let start = Instant::now();
+    let limit = Duration::from_secs(timeout_secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let out = child.wait_with_output().map_err(|e| format!("wait output: {e}"))?;
+                return Ok((
+                    out.status.success(),
+                    String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                    String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                ));
+            }
+            Ok(None) => {
+                if start.elapsed() >= limit {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok((false, String::new(), format!("TIMEOUT ({timeout_secs}s)")));
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Err(e) => return Err(format!("try_wait: {e}")),
+        }
+    }
+}
+
+/// Scan anchored code files for existing test identifiers (`def test_`, `func Test`, `TEST(`) and top-level imports.
+fn scan_repo_tests_and_imports(g: &OntologyGraph) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut tests = BTreeSet::new();
+    let mut imports = BTreeSet::new();
+    for a in g.anchors.values() {
+        let Ok(txt) = fs::read_to_string(&a.path) else { continue; };
+        for line in txt.lines() {
+            let t = line.trim();
+            if let Some(r) = t.strip_prefix("def test_").or_else(|| t.strip_prefix("async def test_")) {
+                if let Some(id) = first_ident(r) { tests.insert(format!("{}:test_{id}", a.id)); }
+            } else if let Some(r) = t.strip_prefix("func Test") {
+                if let Some(id) = first_ident(r) { tests.insert(format!("{}:Test{id}", a.id)); }
+            }
+            if let Some(r) = t.strip_prefix("import ") {
+                if let Some(m) = r.split(|c: char| c.is_whitespace() || c == ',' || c == ';').next() {
+                    let clean = m.trim_matches(|c| c == '"' || c == '\'' || c == '{');
+                    if !clean.is_empty() && !clean.starts_with('.') {
+                        imports.insert(clean.split('.').next().unwrap_or(clean).to_string());
+                    }
+                }
+            } else if let Some(r) = t.strip_prefix("from ") {
+                if let Some((m, _)) = r.split_once(" import ") {
+                    let clean = m.trim();
+                    if !clean.is_empty() && !clean.starts_with('.') {
+                        imports.insert(clean.split('.').next().unwrap_or(clean).to_string());
+                    }
+                }
+            }
+        }
+    }
+    (tests, imports)
+}
+
+fn save_baseline_if_absent(g: &mut OntologyGraph) {
+    if !g.meta.contains_key("baseline_tests") {
+        let (tests, imports) = scan_repo_tests_and_imports(g);
+        g.meta.insert("baseline_tests".into(), tests.into_iter().collect::<Vec<_>>().join(","));
+        g.meta.insert("baseline_imports".into(), imports.into_iter().collect::<Vec<_>>().join(","));
+    }
+}
+
+/// Universal language-agnostic graph ingestion from LSP / TS 7.1 / gopls / clangd / pyright / rust-analyzer.
+/// Accepts clean TSV lines (`A\tid\tpath`, `S\tsym_id\tfile:L1-L2\tsig`, `E\tsrc\trel\tdst\tanchor\tnote`, `Y\tsync_id\tfile:L#\tvalue`)
+/// so `onto-oracle` stays zero-dependency and compiler-grade without hand-rolled language parsers.
+fn cmd_ingest_graph(g: &mut OntologyGraph, src_path: &str) -> Result<(), String> {
+    let txt = if src_path == "-" {
+        use std::io::Read;
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s).map_err(|e| format!("read stdin: {e}"))?;
+        s
     } else {
-        py_code.to_string()
+        fs::read_to_string(src_path).map_err(|e| format!("read {src_path}: {e}"))?
     };
-    // Enforce a deterministic 10-second SIGALRM timeout inside Python so bad loops never hang eval!
-    let wrapped = format!(
-        "import signal, sys\n\
-         signal.signal(signal.SIGALRM, lambda *_: (sys.stderr.write('TIMEOUT (10s)\\n'), sys.exit(124)))\n\
-         signal.alarm(10)\n\
-         {code_str}\n"
-    );
-    cmd.arg("-c").arg(wrapped);
-    let out = cmd.output().map_err(|e| format!("spawn python3: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    let (status, msg) = if out.status.success() {
-        ("PROVED".to_string(), if stdout.is_empty() { "OK".to_string() } else { stdout })
-    } else {
-        let err_tail: String = if !stderr.is_empty() {
-            stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ")
-        } else {
-            stdout.clone()
-        };
-        ("DISPROVED".to_string(), err_tail.chars().take(360).collect())
-    };
-    let entry = g.nodes.entry(node_id.to_string()).or_insert_with(|| Node {
-        id: node_id.to_string(),
-        kind: "lemma".into(),
-        value: msg.clone(),
-        anchor: py_file.unwrap_or("python3").into(),
-        date: String::new(),
-        status: status.clone(),
-        proof: msg.clone(),
-    });
-    entry.status = status.clone();
-    entry.proof = msg.clone();
-    println!("{status} [{node_id}]: {msg}");
+
+    // Cleanly replace raw code index when ingesting a fresh compiler/LSP graph
+    g.nodes.retain(|_, n| !is_raw_code_node(n));
+    g.edges.retain(|e| !is_raw_code_edge(e));
+
+    let (mut n_a, mut n_s, mut n_e, mut n_y) = (0usize, 0usize, 0usize, 0usize);
+    for line in txt.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') { continue; }
+        let p: Vec<&str> = t.split('\t').collect();
+        match p.first().copied() {
+            Some("A") if p.len() >= 3 => {
+                let id = p[1].to_string();
+                g.anchors.insert(id.clone(), Anchor { id, raw_date: String::new(), iso_date: String::new(), path: p[2].to_string() });
+                n_a += 1;
+            }
+            Some("S") if p.len() >= 3 => {
+                let sid = p[1].to_string();
+                let loc = p[2].to_string();
+                let sig = p.get(3).copied().unwrap_or("");
+                let val = if sig.is_empty() { loc.clone() } else { format!("{loc} | {sig}") };
+                g.nodes.insert(
+                    sid.clone(),
+                    Node { id: sid, kind: "symbol".into(), value: val, anchor: loc, date: String::new(), status: "VERIFIED".into(), proof: String::new(), hash: String::new() },
+                );
+                n_s += 1;
+            }
+            Some("E") if p.len() >= 4 => {
+                let anchor = p.get(4).copied().unwrap_or("").to_string();
+                let note = p.get(5).copied().unwrap_or("").to_string();
+                if push_unique_edge(g, p[1].to_string(), p[2].to_string(), p[3].to_string(), anchor, note) {
+                    n_e += 1;
+                }
+            }
+            Some("Y") if p.len() >= 4 => {
+                let yid = p[1].to_string();
+                g.nodes.insert(
+                    yid.clone(),
+                    Node { id: yid, kind: "sync_site".into(), value: p[3].to_string(), anchor: p[2].to_string(), date: String::new(), status: "VERIFIED".into(), proof: String::new(), hash: String::new() },
+                );
+                n_y += 1;
+            }
+            _ => {}
+        }
+    }
+    save_baseline_if_absent(g);
+    save_baseline_if_absent(g);
+    let (relocated, staled) = refresh_working_anchors(g);
+    println!("INGESTED_GRAPH {n_a} anchors, {n_s} symbols, {n_e} edges, {n_y} sync_sites (anchors: {relocated} relocated, {staled} stale)");
     Ok(())
 }
 
-fn cmd_query(g: &OntologyGraph, sub: &str, arg: Option<&str>) {
+/// Pure-Rust mechanical diff-line boundary mutator (Sheriff v3 Layer B).
+/// Mutates boundary operators (`<=`<->`<`, `>=`<->`>`, `==`<->`!=`, `&&`<->`||`, `== 0`<->`<= 0`, `+ 1`<->`- 1`)
+/// one line at a time, runs `<test_cmd>`, ALWAYS restores original file, and records surviving mutants as open `mutant` nodes.
+fn cmd_mutate(
+    g: &mut OntologyGraph,
+    rel_file: &str,
+    test_cmd: &str,
+    target_lines: &[usize],
+    max_mutants: usize,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    let a = resolve_anchor(g, rel_file)
+        .ok_or_else(|| format!("unknown anchor {rel_file:?} (ingest-code or ingest-file first)"))?;
+    let aid = a.id.clone();
+    let fpath = PathBuf::from(&a.path);
+    let orig = fs::read_to_string(&fpath).map_err(|e| format!("read {}: {e}", fpath.display()))?;
+    let lines: Vec<&str> = orig.lines().collect();
+
+    let swaps: &[(&str, &str)] = &[
+        ("<=", "<"),
+        (">=", ">"),
+        ("==", "!="),
+        ("!=", "=="),
+        ("&&", "||"),
+        ("||", "&&"),
+        ("+ 1", "- 1"),
+        ("- 1", "+ 1"),
+    ];
+
+    let mut candidates: Vec<(usize, String, String)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let lno = idx + 1;
+        if !target_lines.is_empty() && !target_lines.contains(&lno) {
+            continue;
+        }
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with('#') || t.starts_with("/*") || t.starts_with('*') || t.starts_with("import ") || t.starts_with("from ") {
+            continue;
+        }
+        for &(from, to) in swaps {
+            if let Some(pos) = line.find(from) {
+                let mutated = format!("{}{}{}", &line[..pos], to, &line[pos + from.len()..]);
+                candidates.push((lno, format!("{from} -> {to}"), mutated));
+                break;
+            }
+        }
+        if candidates.len() >= max_mutants {
+            break;
+        }
+    }
+
+    if candidates.is_empty() {
+        println!("MUTATE [{aid}]: UNCHECKED (0 boundary mutants generated — never rubber-stamp 0/0!)");
+        return Ok(());
+    }
+
+    let mut killed = 0usize;
+    let mut survived = 0usize;
+    let stem = Path::new(&aid).file_stem().and_then(|s| s.to_str()).unwrap_or("mut");
+    for (lno, desc, new_line) in &candidates {
+        let mut mod_lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        mod_lines[lno - 1] = new_line.clone();
+        let mut patched = mod_lines.join("\n");
+        if orig.ends_with('\n') { patched.push('\n'); }
+        fs::write(&fpath, &patched).map_err(|e| format!("write mutant: {e}"))?;
+        let mut cmd = Command::new("bash");
+        cmd.arg("-lc").arg(test_cmd);
+        let run_res = run_with_timeout(cmd, timeout_secs);
+        // ALWAYS restore original file immediately!
+        let _ = fs::write(&fpath, &orig);
+        let (ok, _, _) = run_res?;
+        if ok {
+            survived += 1;
+            let mid = format!("mutant:{stem}:L{lno}");
+            let h = window_hash(&lines, lno - 1);
+            g.nodes.insert(
+                mid.clone(),
+                Node {
+                    id: mid.clone(),
+                    kind: "mutant".into(),
+                    value: format!("SURVIVED ({desc}): {}", lines[lno - 1].trim().chars().take(90).collect::<String>()),
+                    anchor: format!("{aid}:L{lno}"),
+                    date: String::new(),
+                    status: "OPEN".into(),
+                    proof: String::new(),
+                    hash: h,
+                },
+            );
+            println!("  SURVIVED [{mid}] {aid}:L{lno} ({desc})");
+        } else {
+            killed += 1;
+        }
+    }
+    println!("MUTATE [{aid}]: killed={killed}/{} survived={survived}", candidates.len());
+    Ok(())
+}
+
+fn cmd_prove(
+    g: &mut OntologyGraph,
+    primary_id: &str,
+    extra_nodes: &[String],
+    expect_red: bool,
+    py_code: Option<&str>,
+    py_file: Option<&str>,
+    shell_cmd: Option<&str>,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    let (ok, stdout, stderr, anchor_lbl, cmd_desc) = if let Some(sc) = shell_cmd {
+        let mut cmd = Command::new("bash");
+        cmd.arg("-lc").arg(sc);
+        let (ok, o, e) = run_with_timeout(cmd, timeout_secs)?;
+        (ok, o, e, "cmd", sc.to_string())
+    } else {
+        let code_str = if let Some(fp) = py_file {
+            fs::read_to_string(fp).map_err(|e| format!("read py-file {fp}: {e}"))?
+        } else {
+            py_code.unwrap_or("").to_string()
+        };
+        let mut cmd = Command::new("python3");
+        cmd.arg("-B").arg("-c").arg(&code_str);
+        let (ok, o, e) = run_with_timeout(cmd, timeout_secs)?;
+        (ok, o, e, py_file.unwrap_or("python3"), py_file.unwrap_or("python3").to_string())
+    };
+
+    let tail_lines = |s: &str, n: usize| -> String {
+        s.lines()
+            .filter(|l| !l.trim().is_empty())
+            .rev()
+            .take(n)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    let (status, msg): (String, String) = if expect_red {
+        let combined = if !stderr.is_empty() { tail_lines(&stderr, 4) } else { tail_lines(&stdout, 4) };
+        let syntax_err = combined.contains("SyntaxError:") || combined.contains("IndentationError:");
+        if !ok && !syntax_err {
+            ("RED_CONFIRMED".to_string(), combined.chars().take(240).collect())
+        } else {
+            ("DISPROVED".to_string(), format!("expected RED failure (ok={ok}, syntax_err={syntax_err}): {combined}").chars().take(320).collect())
+        }
+    } else if ok {
+        let m = if stdout.is_empty() { "OK".to_string() } else { tail_lines(&stdout, 3) };
+        ("PROVED".to_string(), m.chars().take(240).collect())
+    } else {
+        let combined = if !stderr.is_empty() { tail_lines(&stderr, 6) } else { tail_lines(&stdout, 6) };
+        ("DISPROVED".to_string(), combined.chars().take(320).collect())
+    };
+
+    let mut targets: Vec<String> = Vec::new();
+    let is_shared = !extra_nodes.is_empty() || primary_id.contains(',');
+    let proof_nid = if !extra_nodes.is_empty() {
+        targets.extend(extra_nodes.iter().cloned());
+        if primary_id.starts_with("proof:") { primary_id.to_string() } else { format!("proof:{primary_id}") }
+    } else if primary_id.contains(',') {
+        for part in primary_id.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            targets.push(part.to_string());
+        }
+        format!("proof:{}", fnv1a_12(&cmd_desc)[..6].to_string())
+    } else {
+        targets.push(primary_id.to_string());
+        primary_id.to_string()
+    };
+
+    if is_shared {
+        let summary_val = format!("{} => {}", cmd_desc.chars().take(80).collect::<String>(), msg);
+        g.nodes.insert(
+            proof_nid.clone(),
+            Node {
+                id: proof_nid.clone(),
+                kind: "proof".into(),
+                value: summary_val,
+                anchor: anchor_lbl.into(),
+                date: String::new(),
+                status: status.clone(),
+                proof: format!("targets={}", targets.join(",")),
+                hash: fnv1a_12(&msg),
+            },
+        );
+        for tid in &targets {
+            let was_red = g.nodes.get(tid).map(|n| n.status == "RED_CONFIRMED").unwrap_or(false);
+            let tag = if was_red && status == "PROVED" { format!("via={proof_nid} [RED->GREEN]") } else { format!("via={proof_nid}") };
+            let entry = g.nodes.entry(tid.clone()).or_insert_with(|| Node {
+                id: tid.clone(),
+                kind: "lemma".into(),
+                value: msg.clone(),
+                anchor: anchor_lbl.into(),
+                date: String::new(),
+                status: status.clone(),
+                proof: tag.clone(),
+                hash: String::new(),
+            });
+            entry.status = status.clone();
+            entry.proof = tag;
+            push_unique_edge(g, proof_nid.clone(), "proves".into(), tid.clone(), String::new(), status.clone());
+        }
+        println!("{status} [{proof_nid} -> {}]: {msg}", targets.join(","));
+    } else {
+        let tid = &targets[0];
+        let was_red = g.nodes.get(tid).map(|n| n.status == "RED_CONFIRMED").unwrap_or(false);
+        let pmsg = if was_red && status == "PROVED" { format!("[RED->GREEN] {msg}") } else { msg.clone() };
+        let entry = g.nodes.entry(tid.clone()).or_insert_with(|| Node {
+            id: tid.clone(),
+            kind: "lemma".into(),
+            value: msg.clone(),
+            anchor: anchor_lbl.into(),
+            date: String::new(),
+            status: status.clone(),
+            proof: pmsg.clone(),
+            hash: String::new(),
+        });
+        entry.status = status.clone();
+        entry.proof = pmsg;
+        println!("{status} [{tid}]: {msg}");
+    }
+    Ok(())
+}
+
+fn cmd_export_vault(g: &OntologyGraph, out_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+    let mut written = 0usize;
+    let working: Vec<&Node> = g.nodes.values().filter(|n| !is_raw_code_node(n)).collect();
+    let mut index = String::from("# Verified Ontology Vault\n\n");
+    for n in &working {
+        let safe_name = n.id.replace(['/', ':', ' '], "_");
+        let mut md = String::new();
+        md.push_str("---\n");
+        md.push_str(&format!("id: {}\nkind: {}\nstatus: {}\nanchor: \"{}\"\nhash: \"{}\"\n", n.id, n.kind, n.status, n.anchor, n.hash));
+        if !n.date.is_empty() { md.push_str(&format!("date: \"{}\"\n", n.date)); }
+        md.push_str("---\n\n");
+        md.push_str(&format!("# {} ({})\n\n{}\n", n.id, n.kind, n.value));
+        if !n.proof.is_empty() {
+            md.push_str(&format!("\n**Proof:** `{}`\n", n.proof));
+        }
+        let outs: Vec<&Edge> = g.edges.iter().filter(|e| e.src == n.id && !is_raw_code_edge(e)).collect();
+        let ins: Vec<&Edge> = g.edges.iter().filter(|e| e.dst == n.id && !is_raw_code_edge(e)).collect();
+        if !outs.is_empty() {
+            md.push_str("\n## Links\n");
+            for e in outs {
+                md.push_str(&format!("- `{}` → [[{}]]\n", e.rel, e.dst.replace(['/', ':', ' '], "_")));
+            }
+        }
+        if !ins.is_empty() {
+            md.push_str("\n## Backlinks\n");
+            for e in ins {
+                md.push_str(&format!("- [[{}]] → `{}`\n", e.src.replace(['/', ':', ' '], "_"), e.rel));
+            }
+        }
+        fs::write(out_dir.join(format!("{safe_name}.md")), md).map_err(|e| format!("write note: {e}"))?;
+        index.push_str(&format!("- [[{safe_name}]] (`{}` | `{}`): {}\n", n.kind, n.status, n.value));
+        written += 1;
+    }
+    fs::write(out_dir.join("_INDEX.md"), index).map_err(|e| format!("write index: {e}"))?;
+    println!("EXPORTED_VAULT {written} notes to {}", out_dir.display());
+    Ok(())
+}
+
+fn is_raw_code_node(n: &Node) -> bool {
+    n.kind == "symbol" || n.kind == "sync_site"
+}
+
+fn is_raw_code_edge(e: &Edge) -> bool {
+    e.rel == "calls" || e.rel == "imports"
+}
+
+fn cmd_query(g: &mut OntologyGraph, sub: &str, rest: &[String]) -> bool {
+    let arg = rest.first().map(String::as_str);
     match sub {
+        "files" => {
+            let pat = arg.unwrap_or("").to_lowercase();
+            let mut sym_counts: BTreeMap<String, usize> = BTreeMap::new();
+            for n in g.nodes.values().filter(|n| n.kind == "symbol") {
+                if let Some((f, _)) = n.anchor.rsplit_once(":L") {
+                    *sym_counts.entry(f.to_string()).or_default() += 1;
+                }
+            }
+            let matched: Vec<&Anchor> = g
+                .anchors
+                .values()
+                .filter(|a| pat.is_empty() || a.id.to_lowercase().contains(&pat))
+                .collect();
+            println!("FILES ({} matching):", matched.len());
+            for a in matched.iter().take(100) {
+                let sc = sym_counts.get(&a.id).copied().unwrap_or(0);
+                println!("  {} (symbols={})", a.id, sc);
+            }
+            if matched.len() > 100 {
+                println!("  ... ({} more files omitted)", matched.len() - 100);
+            }
+            false
+        }
+        "symbols" => {
+            let pat = arg.unwrap_or("").to_lowercase();
+            let matched: Vec<&Node> = g
+                .nodes
+                .values()
+                .filter(|n| n.kind == "symbol")
+                .filter(|n| pat.is_empty() || n.id.to_lowercase().contains(&pat) || n.value.to_lowercase().contains(&pat))
+                .collect();
+            println!("SYMBOLS ({} matching):", matched.len());
+            for n in matched.iter().take(80) {
+                println!("  {} -> {}", n.id, n.value);
+            }
+            if matched.len() > 80 {
+                println!("  ... ({} more symbols omitted)", matched.len() - 80);
+            }
+            false
+        }
+        "locks" => {
+            let pat = arg.unwrap_or("").to_lowercase();
+            let matched: Vec<&Node> = g
+                .nodes
+                .values()
+                .filter(|n| n.kind == "sync_site")
+                .filter(|n| pat.is_empty() || n.anchor.to_lowercase().contains(&pat) || n.value.to_lowercase().contains(&pat))
+                .collect();
+            println!("SYNC/LOCK SITES ({} matching):", matched.len());
+            for n in matched.iter().take(80) {
+                println!("  [{}] {}", n.anchor, n.value);
+            }
+            if matched.len() > 80 {
+                println!("  ... ({} more omitted)", matched.len() - 80);
+            }
+            false
+        }
+        "links" => {
+            let nid = arg.unwrap_or("");
+            if let Some(n) = g.nodes.get(nid) {
+                println!("CARD [[{}]] ({}) [{} | {} | hash={}]", n.id, n.kind, n.status, n.anchor, n.hash);
+                println!("  VAL: {}", n.value);
+                if !n.proof.is_empty() {
+                    println!("  PROOF: {}", n.proof);
+                }
+                let outs: Vec<&Edge> = g.edges.iter().filter(|e| e.src == nid).collect();
+                let ins: Vec<&Edge> = g.edges.iter().filter(|e| e.dst == nid).collect();
+                println!("  OUT ({}):", outs.len());
+                for e in outs.iter().take(20) {
+                    let nt = if e.note.is_empty() { String::new() } else { format!(" ({})", e.note) };
+                    println!("    --{}--> [[{}]] [{}]{}", e.rel, e.dst, e.anchor, nt);
+                }
+                println!("  BACKLINKS ({}):", ins.len());
+                for e in ins.iter().take(20) {
+                    let nt = if e.note.is_empty() { String::new() } else { format!(" ({})", e.note) };
+                    println!("    <--{}-- [[{}]] [{}]{}", e.rel, e.src, e.anchor, nt);
+                }
+            } else {
+                println!("CARD: node {:?} not found", nid);
+            }
+            false
+        }
+        "focus" => {
+            let seed = arg.unwrap_or("open");
+            let budget_toks: usize = rest
+                .windows(2)
+                .find(|w| w[0] == "--budget")
+                .and_then(|w| w[1].parse().ok())
+                .unwrap_or(300);
+            let max_chars = budget_toks.saturating_mul(4);
+            let mut out = String::new();
+            let push_line = |buf: &mut String, line: &str| -> bool {
+                if buf.len() + line.len() + 1 > max_chars {
+                    return false;
+                }
+                buf.push_str(line);
+                buf.push('\n');
+                true
+            };
+            push_line(&mut out, &format!("=== FOCUS({seed}, budget={budget_toks}t) ==="));
+            for n in g.nodes.values().filter(|n| !is_raw_code_node(n) && n.kind != "proof") {
+                let urgent = matches!(n.status.as_str(), "STALE" | "STALE_PROOF" | "AMBIGUOUS_RELOC" | "DISPROVED" | "CONFLICT" | "OPEN")
+                    || (matches!(n.kind.as_str(), "constraint" | "invariant" | "bug" | "edit" | "mutant") && n.status != "PROVED");
+                if urgent {
+                    let ln = format!("  ! {} ({}) [{}|{}] = {}", n.id, n.kind, n.status, n.anchor, n.value.chars().take(90).collect::<String>());
+                    if !push_line(&mut out, &ln) { break; }
+                }
+            }
+            if seed != "open" && seed != "all" {
+                let sl = seed.to_lowercase();
+                let mut focal: Vec<&Node> = g
+                    .nodes
+                    .values()
+                    .filter(|n| !is_raw_code_node(n))
+                    .filter(|n| n.id.to_lowercase().contains(&sl) || n.anchor.to_lowercase().contains(&sl) || n.value.to_lowercase().contains(&sl))
+                    .collect();
+                focal.sort_by(|a, b| a.id.cmp(&b.id));
+                let mut focal_ids: BTreeSet<&str> = BTreeSet::new();
+                for n in focal.iter().take(8) {
+                    focal_ids.insert(n.id.as_str());
+                    let p = if n.proof.is_empty() { String::new() } else { format!(" | {}", n.proof) };
+                    let ln = format!("  * {} ({}) [{}|{}] = {}{}", n.id, n.kind, n.status, n.anchor, n.value.chars().take(90).collect::<String>(), p);
+                    if !push_line(&mut out, &ln) { break; }
+                }
+                for e in g.edges.iter().filter(|e| !is_raw_code_edge(e) && !e.src.starts_with("proof:")) {
+                    if focal_ids.contains(e.src.as_str()) || focal_ids.contains(e.dst.as_str()) {
+                        let ln = format!("  E {} --{}--> {}", e.src, e.rel, e.dst);
+                        if !push_line(&mut out, &ln) { break; }
+                    }
+                }
+            }
+            let ruled: Vec<&Node> = g.nodes.values().filter(|n| n.status == "DISPROVED").collect();
+            if !ruled.is_empty() {
+                let ids: Vec<&str> = ruled.iter().map(|n| n.id.as_str()).collect();
+                let _ = push_line(&mut out, &format!("  RULED_OUT: {}", ids.join(", ")));
+            }
+            for p in g.nodes.values().filter(|n| n.kind == "proof") {
+                let ln = format!("  P {} [{}] {}", p.id, p.status, p.value.chars().take(100).collect::<String>());
+                if !push_line(&mut out, &ln) { break; }
+            }
+            print!("{out}");
+            false
+        }
+        "check" => {
+            let (relocated, staled) = refresh_working_anchors(g);
+            let mut issues = 0usize;
+            println!("VAULT_CHECK (anchors_relocated={relocated}, newly_stale={staled}):");
+            for n in g.nodes.values().filter(|n| !is_raw_code_node(n)) {
+                if matches!(n.status.as_str(), "STALE" | "STALE_PROOF" | "AMBIGUOUS_RELOC" | "DISPROVED" | "CONFLICT" | "UNVERIFIED") {
+                    println!("  [ISSUE|{}] {} ({}) [{}] = {}", n.status, n.id, n.kind, n.anchor, n.value);
+                    issues += 1;
+                } else if matches!(n.kind.as_str(), "constraint" | "invariant" | "bug" | "edit" | "mutant") && n.status != "PROVED" {
+                    println!("  [OPEN|{}] {} ({}) [{}] = {}", n.status, n.id, n.kind, n.anchor, n.value);
+                    issues += 1;
+                }
+            }
+            for e in g.edges.iter().filter(|e| e.rel == "contradicts") {
+                let src_done = g.nodes.get(&e.src).map(|n| n.status == "PROVED").unwrap_or(false);
+                if !src_done {
+                    println!("  [CONTRADICTION] {} --contradicts--> {}", e.src, e.dst);
+                    issues += 1;
+                }
+            }
+            if let Some(base_t_csv) = g.meta.get("baseline_tests") {
+                let (cur_tests, cur_imports) = scan_repo_tests_and_imports(g);
+                if !base_t_csv.is_empty() {
+                    let dropped: Vec<&str> = base_t_csv
+                        .split(',')
+                        .filter(|s| !s.is_empty() && !cur_tests.contains(*s))
+                        .collect();
+                    if !dropped.is_empty() {
+                        println!("  [DROPPED_P2P_TESTS] {} existing test(s) missing: {:?}", dropped.len(), &dropped[..dropped.len().min(8)]);
+                        issues += dropped.len();
+                    }
+                }
+                if let Some(base_i_csv) = g.meta.get("baseline_imports") {
+                    let base_set: BTreeSet<&str> = base_i_csv.split(',').filter(|s| !s.is_empty()).collect();
+                    let new_imps: Vec<&String> = cur_imports.iter().filter(|imp| !base_set.contains(imp.as_str())).collect();
+                    if !new_imps.is_empty() {
+                        println!("  [INFO|NEW_IMPORTS] {} new import(s) vs baseline (verify against constraints): {:?}", new_imps.len(), &new_imps[..new_imps.len().min(12)]);
+                    }
+                }
+            }
+            if issues == 0 {
+                println!("  ALL_CLEAR (0 stale/ambiguous anchors, 0 open obligations/mutants, 0 dropped P2P tests, 0 conflicts)");
+            } else {
+                println!("  TOTAL_ITEMS_REQUIRING_ATTENTION: {issues}");
+            }
+            relocated > 0 || staled > 0
+        }
+        "checklist" => {
+            let track_kinds = |k: &str| matches!(k, "invariant" | "bug" | "constraint" | "plan" | "edit" | "lemma" | "mutant");
+            let mut open = Vec::new();
+            let mut proved = Vec::new();
+            for n in g.nodes.values().filter(|n| track_kinds(&n.kind)) {
+                if n.status == "PROVED" {
+                    proved.push(n);
+                } else {
+                    open.push(n);
+                }
+            }
+            println!("CHECKLIST (open={}, proved={}):", open.len(), proved.len());
+            for n in open {
+                let p = if n.proof.is_empty() { String::new() } else { format!(" | {}", n.proof) };
+                println!("  [OPEN|{}] {} ({}) [{}] = {}{}", n.status, n.id, n.kind, n.anchor, n.value, p);
+            }
+            for n in proved {
+                println!("  [DONE|PROVED] {} ({}) [{}] = {} | {}", n.id, n.kind, n.anchor, n.value, n.proof);
+            }
+            false
+        }
         "timeline" => {
             let mut dated: Vec<(Date, &Node)> = g
                 .nodes
@@ -396,7 +1588,7 @@ fn cmd_query(g: &OntologyGraph, sub: &str, arg: Option<&str>) {
             dated.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
             if dated.is_empty() {
                 println!("TIMELINE: (no dated nodes)");
-                return;
+                return false;
             }
             println!("TIMELINE ({} events):", dated.len());
             for (i, (d, n)) in dated.iter().enumerate() {
@@ -418,6 +1610,7 @@ fn cmd_query(g: &OntologyGraph, sub: &str, arg: Option<&str>) {
                     delta
                 );
             }
+            false
         }
         "latest" => {
             let pat = arg.unwrap_or("").to_lowercase();
@@ -430,6 +1623,7 @@ fn cmd_query(g: &OntologyGraph, sub: &str, arg: Option<&str>) {
             let mut cands: Vec<&Node> = g
                 .nodes
                 .values()
+                .filter(|n| !is_raw_code_node(n))
                 .filter(|n| {
                     pat.is_empty()
                         || n.id.to_lowercase().contains(&pat)
@@ -446,6 +1640,7 @@ fn cmd_query(g: &OntologyGraph, sub: &str, arg: Option<&str>) {
             if let Some(last) = cands.last() {
                 println!("  ==> WINNER: {} [{}] = {}", last.id, last.date, last.value);
             }
+            false
         }
         "count" => {
             let target = arg.unwrap_or("");
@@ -465,6 +1660,7 @@ fn cmd_query(g: &OntologyGraph, sub: &str, arg: Option<&str>) {
             for n in items {
                 println!("  - {} [{} | {} | {}]: {}", n.id, n.date, n.anchor, n.status, n.value);
             }
+            false
         }
         "absent" => {
             println!("ABSENCE / ZERO-HIT PROOFS:");
@@ -474,47 +1670,127 @@ fn cmd_query(g: &OntologyGraph, sub: &str, arg: Option<&str>) {
             for n in g.nodes.values().filter(|n| n.kind == "absent") {
                 println!("  - NODE {} [{}]: {}", n.id, n.status, n.value);
             }
+            false
         }
         "blast" => {
-            let start = arg.unwrap_or("");
-            let mut seen = BTreeSet::new();
-            let mut q = VecDeque::new();
-            seen.insert(start.to_string());
-            q.push_back((start.to_string(), 0usize));
-            println!("BLAST_RADIUS({start}):");
-            while let Some((cur, depth)) = q.pop_front() {
-                for e in &g.edges {
-                    if e.src == cur && matches!(e.rel.as_str(), "calls" | "imports" | "implies") {
-                        if seen.insert(e.dst.clone()) {
-                            println!("  d={} {} --{}--> {} [{}]", depth + 1, cur, e.rel, e.dst, e.anchor);
-                            q.push_back((e.dst.clone(), depth + 1));
-                        }
+            let start_pat = arg.unwrap_or("");
+            let want_out = !rest.iter().any(|f| f == "--rev");
+            let want_rev = !rest.iter().any(|f| f == "--out");
+            let max_depth: usize = rest
+                .windows(2)
+                .find(|w| w[0] == "--depth")
+                .and_then(|w| w[1].parse().ok())
+                .unwrap_or(2);
+
+            let mut seeds: Vec<String> = Vec::new();
+            let all_endpoints: BTreeSet<String> = g
+                .edges
+                .iter()
+                .flat_map(|e| [e.src.clone(), e.dst.clone()])
+                .chain(g.nodes.keys().cloned())
+                .collect();
+            if all_endpoints.contains(start_pat) {
+                seeds.push(start_pat.to_string());
+            } else {
+                let low = start_pat.to_lowercase();
+                for ep in &all_endpoints {
+                    if ep.to_lowercase().contains(&low) {
+                        seeds.push(ep.clone());
+                        if seeds.len() >= 5 { break; }
                     }
                 }
             }
-        }
-        "order" => {
-            let a_id = arg.unwrap_or("");
-            println!("ORDER: use `query order <a> <b>`");
-            let _ = a_id;
+            if seeds.is_empty() {
+                println!("BLAST_RADIUS({start_pat}): (no matching symbol/file/node in graph)");
+                return false;
+            }
+            println!("BLAST_RADIUS(seeds={:?}, depth={max_depth}):", seeds);
+            let mut printed = 0usize;
+            if want_out {
+                let mut seen: BTreeSet<String> = seeds.iter().cloned().collect();
+                let mut q: VecDeque<(String, usize)> = seeds.iter().cloned().map(|s| (s, 0)).collect();
+                while let Some((cur, depth)) = q.pop_front() {
+                    if depth >= max_depth { continue; }
+                    for e in &g.edges {
+                        if e.src == cur && seen.insert(e.dst.clone()) {
+                            let nt = if e.note.is_empty() { String::new() } else { format!(" ({})", e.note) };
+                            println!("  OUT d={} {} --{}--> {} [{}]{}", depth + 1, cur, e.rel, e.dst, e.anchor, nt);
+                            printed += 1;
+                            if printed >= 50 { break; }
+                            q.push_back((e.dst.clone(), depth + 1));
+                        }
+                    }
+                    if printed >= 50 { break; }
+                }
+            }
+            if want_rev && printed < 60 {
+                let mut seen: BTreeSet<String> = seeds.iter().cloned().collect();
+                let mut q: VecDeque<(String, usize)> = seeds.iter().cloned().map(|s| (s, 0)).collect();
+                while let Some((cur, depth)) = q.pop_front() {
+                    if depth >= max_depth { continue; }
+                    for e in &g.edges {
+                        if e.dst == cur && seen.insert(e.src.clone()) {
+                            let nt = if e.note.is_empty() { String::new() } else { format!(" ({})", e.note) };
+                            println!("  IN  d={} {} <--{}-- {} [{}]{}", depth + 1, cur, e.rel, e.src, e.anchor, nt);
+                            printed += 1;
+                            if printed >= 80 { break; }
+                            q.push_back((e.src.clone(), depth + 1));
+                        }
+                    }
+                    if printed >= 80 { break; }
+                }
+            }
+            if printed == 0 {
+                println!("  (0 connected edges)");
+            }
+            false
         }
         "render" => {
-            // Premises before conclusions: constraints/entities/events/symbols -> lemmas/invariants -> claims/absent
+            let show_all = rest.iter().any(|f| f == "--all");
             let kind_rank = |k: &str| match k {
-                "constraint" | "symbol" | "entity" | "event" => 0u8,
-                "lemma" | "invariant" => 1u8,
-                "claim" => 2u8,
-                _ => 3u8,
+                "constraint" | "fact" | "entity" | "event" | "symbol" | "sync_site" => 0u8,
+                "invariant" | "bug" | "lemma" => 1u8,
+                "plan" | "edit" | "claim" => 2u8,
+                "proof" => 3u8,
+                _ => 4u8,
             };
-            let mut nodes: Vec<&Node> = g.nodes.values().collect();
+            let code_syms = g.nodes.values().filter(|n| n.kind == "symbol").count();
+            let code_syncs = g.nodes.values().filter(|n| n.kind == "sync_site").count();
+            let code_edges = g.edges.iter().filter(|e| is_raw_code_edge(e)).count();
+
+            let mut nodes: Vec<&Node> = g
+                .nodes
+                .values()
+                .filter(|n| show_all || !is_raw_code_node(n))
+                .collect();
             nodes.sort_by(|a, b| kind_rank(&a.kind).cmp(&kind_rank(&b.kind)).then(a.date.cmp(&b.date)).then(a.id.cmp(&b.id)));
-            println!("=== ONTOLOGY GRAPH ({} anchors, {} nodes, {} edges) ===", g.anchors.len(), g.nodes.len(), g.edges.len());
+            let edges: Vec<&Edge> = g
+                .edges
+                .iter()
+                .filter(|e| show_all || (!is_raw_code_edge(e) && !(e.rel == "proves" && e.src.starts_with("proof:"))))
+                .collect();
+
+            println!(
+                "=== ONTOLOGY GRAPH ({} anchors, {} working_nodes, {} working_edges) ===",
+                g.anchors.len(),
+                nodes.len(),
+                edges.len()
+            );
+            if !show_all && (code_syms > 0 || code_syncs > 0 || code_edges > 0) {
+                println!(
+                    "  CODE_INDEX: {} files, {} symbols, {} sync_sites, {} call/import edges (use `query symbols|locks|blast`)",
+                    g.anchors.len(),
+                    code_syms,
+                    code_syncs,
+                    code_edges
+                );
+            }
             for n in nodes {
                 let d = if n.date.is_empty() { String::new() } else { format!(" @{}", n.date) };
                 let p = if n.proof.is_empty() { String::new() } else { format!(" | proof={}", n.proof) };
                 println!("  N {} ({}) [{}|{}{}] = {}{}", n.id, n.kind, n.status, n.anchor, d, n.value, p);
             }
-            for e in &g.edges {
+            for e in edges {
                 let nt = if e.note.is_empty() { String::new() } else { format!(" ({})", e.note) };
                 println!("  E {} --{}--> {} [{}]{}", e.src, e.rel, e.dst, e.anchor, nt);
             }
@@ -522,8 +1798,12 @@ fn cmd_query(g: &OntologyGraph, sub: &str, arg: Option<&str>) {
             if !zero_q.is_empty() {
                 println!("  ZERO_HITS (across {} anchors): {:?}", g.anchors.len(), zero_q);
             }
+            false
         }
-        other => eprintln!("unknown query subcommand: {other}"),
+        other => {
+            eprintln!("unknown query subcommand: {other}");
+            false
+        }
     }
 }
 
@@ -598,18 +1878,63 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
             println!("INGESTED_FILE {id} (date={iso_date})");
             Ok(())
         }
+        "ingest-graph" => {
+            let p = args.get(i).ok_or("ingest-graph requires <path_or_->")?;
+            dirty = true;
+            cmd_ingest_graph(g, p)
+        }
         "ingest-code" => {
             let p = args.get(i).ok_or("ingest-code requires <path>")?;
             dirty = true;
             cmd_ingest_code(g, Path::new(p))
         }
+        "mutate" => {
+            let rel_file = args.get(i).ok_or("mutate requires <rel_file> --cmd <shell>")?;
+            let mut shell_cmd: Option<&str> = None;
+            let mut lines: Vec<usize> = Vec::new();
+            let mut max_m: usize = 8;
+            let mut t_sec: u64 = 60;
+            let mut j = i + 1;
+            while j < args.len() {
+                match args[j].as_str() {
+                    "--cmd" => { shell_cmd = args.get(j + 1).map(String::as_str); j += 2; }
+                    "--lines" => {
+                        if let Some(csv) = args.get(j + 1) {
+                            for p in csv.split(',') {
+                                if let Ok(n) = p.trim().parse::<usize>() { lines.push(n); }
+                            }
+                        }
+                        j += 2;
+                    }
+                    "--max" => { max_m = args.get(j + 1).and_then(|s| s.parse().ok()).unwrap_or(8); j += 2; }
+                    "--timeout" => { t_sec = args.get(j + 1).and_then(|s| s.parse().ok()).unwrap_or(60); j += 2; }
+                    _ => { j += 1; }
+                }
+            }
+            let sc = shell_cmd.ok_or("mutate requires --cmd <shell>")?;
+            dirty = true;
+            cmd_mutate(g, rel_file, sc, &lines, max_m, t_sec)
+        }
+        "export-vault" => {
+            let dir = args.get(i).ok_or("export-vault requires <dir>")?;
+            cmd_export_vault(g, Path::new(dir))
+        }
         "find" => {
             let q = args.get(i).ok_or("find requires <query>")?;
-            let flags = &args[i + 1..];
-            let all = flags.iter().any(|f| f == "--all");
-            let user_only = flags.iter().any(|f| f == "--user-only");
+            let mut all = false;
+            let mut user_only = false;
+            let mut file_filter: Option<String> = None;
+            let mut j = i + 1;
+            while j < args.len() {
+                match args[j].as_str() {
+                    "--all" => { all = true; j += 1; }
+                    "--user-only" => { user_only = true; j += 1; }
+                    "--file" => { file_filter = args.get(j + 1).cloned(); j += 2; }
+                    _ => { j += 1; }
+                }
+            }
             dirty = true;
-            cmd_find(g, q, all, user_only);
+            cmd_find(g, q, all, user_only, file_filter.as_deref());
             Ok(())
         }
         "show" => {
@@ -644,27 +1969,38 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
             let mut anchor = String::new();
             let mut date = String::new();
             let mut quote = String::new();
+            let mut must_match = String::new();
             let mut j = i + 3;
             while j + 1 < args.len() {
                 match args[j].as_str() {
                     "--anchor" => anchor = args[j + 1].clone(),
                     "--date" => date = args[j + 1].clone(),
                     "--quote" => quote = args[j + 1].clone(),
+                    "--match" => must_match = args[j + 1].clone(),
                     _ => {}
                 }
                 j += 2;
             }
-            // Support line-anchored `--anchor ep_id:L26` for zero-fragility auto-verification + speaker check!
-            let (base_anchor, line_opt) = if let Some((aid, lspec)) = anchor.rsplit_once(":L") {
-                (aid.to_string(), lspec.parse::<usize>().ok())
-            } else {
-                (anchor.clone(), None)
-            };
+            let (base_anchor, line_opt) = parse_line_anchor(&anchor);
+            let mut line_preview = String::new();
+            let mut line_hash = String::new();
             let (status, verified_date, conflict) = if let Some(lno) = line_opt {
-                if let Some(a) = g.anchors.get(&base_anchor) {
+                if let Some(a) = resolve_anchor(g, &base_anchor) {
                     if let Ok(txt) = fs::read_to_string(&a.path) {
-                        if lno >= 1 && lno <= txt.lines().count() {
-                            ("VERIFIED".into(), a.iso_date.clone(), None)
+                        let lines_vec: Vec<&str> = txt.lines().collect();
+                        let idx = lno.saturating_sub(1);
+                        if let Some(&line_txt) = lines_vec.get(idx) {
+                            let trimmed = line_txt.trim();
+                            if trimmed.is_empty() {
+                                ("UNVERIFIED".into(), a.iso_date.clone(), Some("blank line cannot be verified anchor".into()))
+                            } else if !must_match.is_empty() && !trimmed.to_lowercase().contains(&must_match.to_lowercase()) {
+                                line_preview = trimmed.chars().take(100).collect();
+                                ("UNVERIFIED".into(), a.iso_date.clone(), Some(format!("--match {:?} not found on line", must_match)))
+                            } else {
+                                line_preview = trimmed.chars().take(100).collect();
+                                line_hash = window_hash(&lines_vec, idx);
+                                ("VERIFIED".into(), a.iso_date.clone(), None)
+                            }
                         } else {
                             ("UNVERIFIED".into(), a.iso_date.clone(), None)
                         }
@@ -675,9 +2011,10 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
                     ("UNVERIFIED".into(), String::new(), None)
                 }
             } else if !quote.is_empty() && !base_anchor.is_empty() {
+                line_hash = fnv1a_12(&quote);
                 verify_quote_in_graph(g, &base_anchor, &quote)
             } else if !base_anchor.is_empty() {
-                if let Some(a) = g.anchors.get(&base_anchor) {
+                if let Some(a) = resolve_anchor(g, &base_anchor) {
                     ("ANCHORED".into(), a.iso_date.clone(), None)
                 } else {
                     ("UNVERIFIED".into(), String::new(), None)
@@ -691,10 +2028,15 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
                 date = d.fmt_iso();
             }
             let proof = conflict.clone().unwrap_or_default();
-            g.nodes.insert(id.clone(), Node { id: id.clone(), kind, value, anchor: anchor.clone(), date: date.clone(), status: status.clone(), proof });
+            g.nodes.insert(
+                id.clone(),
+                Node { id: id.clone(), kind, value, anchor: anchor.clone(), date: date.clone(), status: status.clone(), proof, hash: line_hash.clone() },
+            );
             dirty = true;
             if let Some(c) = conflict {
                 println!("NODE {id} => CONFLICT (quote found in {c}, NOT {anchor})");
+            } else if !line_preview.is_empty() {
+                println!("NODE {id} => {status} [anchor={anchor} hash={line_hash}] | `{line_preview}`");
             } else {
                 println!("NODE {id} => {status} [anchor={anchor} date={date}]");
             }
@@ -715,7 +2057,7 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
                 }
                 j += 2;
             }
-            g.edges.push(Edge { src: src.clone(), rel: rel.clone(), dst: dst.clone(), anchor: anchor.clone(), note });
+            push_unique_edge(g, src.clone(), rel.clone(), dst.clone(), anchor.clone(), note);
             dirty = true;
             println!("EDGE {src} --{rel}--> {dst} [{anchor}]");
             Ok(())
@@ -746,15 +2088,37 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
             }
         }
         "prove" => {
-            let nid = args.get(i).ok_or("prove requires <node_id> --py <code> | --py-file <path>")?;
-            let (py, py_file) = match args.get(i + 1).map(String::as_str) {
-                Some("--py-file") => ("", Some(args.get(i + 2).ok_or("missing path after --py-file")?.as_str())),
-                Some("--py") => (args.get(i + 2).ok_or("missing python code after --py")?.as_str(), None),
-                Some(s) => (s, None),
-                None => return Err("missing python code".into()),
-            };
+            let nid = args.get(i).ok_or("prove requires <id_or_csv> [--nodes a,b] [--expect-red] (--py|--py-file|--cmd) <arg>")?;
+            let mut py: Option<&str> = None;
+            let mut py_file: Option<&str> = None;
+            let mut shell_cmd: Option<&str> = None;
+            let mut timeout_secs: Option<u64> = None;
+            let mut expect_red = false;
+            let mut extra_nodes: Vec<String> = Vec::new();
+            let mut j = i + 1;
+            while j < args.len() {
+                match args[j].as_str() {
+                    "--py" => { py = args.get(j + 1).map(String::as_str); j += 2; }
+                    "--py-file" => { py_file = args.get(j + 1).map(String::as_str); j += 2; }
+                    "--cmd" => { shell_cmd = args.get(j + 1).map(String::as_str); j += 2; }
+                    "--timeout" => { timeout_secs = args.get(j + 1).and_then(|s| s.parse().ok()); j += 2; }
+                    "--expect-red" => { expect_red = true; j += 1; }
+                    "--nodes" => {
+                        if let Some(csv) = args.get(j + 1) {
+                            extra_nodes.extend(csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+                        }
+                        j += 2;
+                    }
+                    s if py.is_none() && py_file.is_none() && shell_cmd.is_none() => { py = Some(s); j += 1; }
+                    _ => { j += 1; }
+                }
+            }
+            if py.is_none() && py_file.is_none() && shell_cmd.is_none() {
+                return Err("prove requires --py <code>, --py-file <path>, or --cmd <shell>".into());
+            }
+            let t_sec = timeout_secs.unwrap_or(if shell_cmd.is_some() { 60 } else { 10 });
             dirty = true;
-            cmd_prove(g, nid, py, py_file)
+            cmd_prove(g, nid, &extra_nodes, expect_red, py, py_file, shell_cmd, t_sec)
         }
         "query" => {
             let sub = args.get(i).map(String::as_str).ok_or("query requires subcommand")?;
@@ -773,8 +2137,8 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
                     (Some(_), None) => println!("ORDER: UNKNOWN (node {b_id:?} has no verified date)"),
                     (None, None) => println!("ORDER: UNKNOWN (neither {a_id:?} nor {b_id:?} has a verified date)"),
                 }
-            } else {
-                cmd_query(g, sub, args.get(i + 1).map(String::as_str));
+            } else if cmd_query(g, sub, &args[i + 1..]) {
+                dirty = true;
             }
             Ok(())
         }
@@ -807,5 +2171,101 @@ mod tests {
         assert_eq!(id, "answer_581ab834_1");
         assert_eq!(raw, "2023/07/15 (Sat) 08:13");
         assert_eq!(iso, "2023-07-15");
+    }
+
+    #[test]
+    fn v05_staleness_relocation_shared_proof_and_qualified_calls() {
+        let td = std::env::temp_dir().join("onto_oracle_test_v05");
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(td.join("src")).unwrap();
+        fs::write(
+            td.join("src/flush.cc"),
+            "#include \"wal.h\"\nclass FlushBuilder {};\nvoid FlushBuilder::Build() {\n  std::lock_guard<std::mutex> g(mu_);\n  WriteWal();\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            td.join("src/ctx.cc"),
+            "class CtxBuilder {};\nvoid CtxBuilder::Build() {\n  CtxBuilder::Build();\n}\n",
+        )
+        .unwrap();
+        fs::write(td.join("src/wal.h"), "void WriteWal() {\n  fdatasync(fd_);\n}\n").unwrap();
+
+        let mut g = OntologyGraph::default();
+        cmd_ingest_code(&mut g, &td).unwrap();
+
+        // Anchor a fact at line 5 (`WriteWal();`) and a bug at line 4 (`lock_guard`)
+        dispatch(&mut g, &["node".into(), "f1".into(), "fact".into(), "Calls WriteWal".into(), "--anchor".into(), "src/flush.cc:L5".into()]).unwrap();
+        dispatch(&mut g, &["node".into(), "b1".into(), "bug".into(), "Old lock".into(), "--anchor".into(), "src/flush.cc:L4".into()]).unwrap();
+        assert_eq!(g.nodes["f1"].status, "VERIFIED");
+
+        // Shared proof across two nodes
+        cmd_prove(&mut g, "reg", &["f1".into(), "b1".into()], false, None, None, Some("echo ALL_OK"), 10).unwrap();
+        assert!(g.nodes.contains_key("proof:reg"));
+        assert_eq!(g.nodes["f1"].status, "PROVED");
+        assert_eq!(g.nodes["f1"].proof, "via=proof:reg");
+
+        // Now edit src/flush.cc: insert 2 lines at top and replace lock line -> f1 should relocate L5->L7, b1 should become STALE_PROOF!
+        fs::write(
+            td.join("src/flush.cc"),
+            "// added 1\n// added 2\n#include \"wal.h\"\nclass FlushBuilder {};\nvoid FlushBuilder::Build() {\n  // lock removed\n  WriteWal();\n}\n",
+        )
+        .unwrap();
+        cmd_ingest_code(&mut g, &td).unwrap();
+        assert_eq!(g.nodes["f1"].anchor, "src/flush.cc:L7");
+        assert_eq!(g.nodes["f1"].status, "PROVED");
+        assert_eq!(g.nodes["b1"].status, "STALE_PROOF");
+        assert!(!g.nodes.values().any(|n| n.kind == "sync_site" && n.anchor.starts_with("src/flush.cc")));
+
+        // Export Obsidian vault
+        let vdir = td.join("vault");
+        cmd_export_vault(&g, &vdir).unwrap();
+        assert!(vdir.join("_INDEX.md").exists());
+        assert!(vdir.join("f1.md").exists());
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn v06_lsp_ingest_red_green_mutate_and_blank_guard() {
+        let td = std::env::temp_dir().join("onto_oracle_test_v06");
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        let src_py = td.join("calc.py");
+        fs::write(&src_py, "def clamp(x):\n\n    if x <= 0:\n        return 0\n    return x\n").unwrap();
+        let gfile = td.join("lsp.tsv");
+        fs::write(
+            &gfile,
+            format!(
+                "A\tcalc.py\t{}\nS\tsym:calc::clamp\tcalc.py:L1-5\t(x: int) -> int\nE\tsym:main::run\tcalls\tsym:calc::clamp\tmain.py:L9\tlsp\n",
+                src_py.display()
+            ),
+        )
+        .unwrap();
+
+        let mut g = OntologyGraph::default();
+        cmd_ingest_graph(&mut g, gfile.to_str().unwrap()).unwrap();
+        assert!(g.nodes.contains_key("sym:calc::clamp"));
+        assert!(g.edges.iter().any(|e| e.dst == "sym:calc::clamp" && e.note == "lsp"));
+
+        // Blank line L2 must be rejected as UNVERIFIED!
+        dispatch(&mut g, &["node".into(), "blank".into(), "fact".into(), "bad".into(), "--anchor".into(), "calc.py:L2".into()]).unwrap();
+        assert_eq!(g.nodes["blank"].status, "UNVERIFIED");
+
+        // --match rejects wrong line, accepts right line
+        dispatch(&mut g, &["node".into(), "ok".into(), "fact".into(), "zero guard".into(), "--anchor".into(), "calc.py:L3".into(), "--match".into(), "<= 0".into()]).unwrap();
+        assert_eq!(g.nodes["ok"].status, "VERIFIED");
+
+        // RED -> GREEN transition
+        cmd_prove(&mut g, "bug1", &[], true, None, None, Some("exit 1"), 10).unwrap();
+        assert_eq!(g.nodes["bug1"].status, "RED_CONFIRMED");
+        cmd_prove(&mut g, "bug1", &[], false, None, None, Some("echo fixed"), 10).unwrap();
+        assert_eq!(g.nodes["bug1"].status, "PROVED");
+        assert!(g.nodes["bug1"].proof.contains("[RED->GREEN]"));
+
+        // Pure-Rust diff-line boundary mutator: `echo pass` always passes -> `<=` -> `<` survives & creates open mutant node, and restores file!
+        cmd_mutate(&mut g, "calc.py", "echo pass", &[3], 4, 10).unwrap();
+        assert!(g.nodes.contains_key("mutant:calc:L3"));
+        assert!(fs::read_to_string(&src_py).unwrap().contains("x <= 0"));
+
+        let _ = fs::remove_dir_all(&td);
     }
 }

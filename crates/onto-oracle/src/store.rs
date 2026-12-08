@@ -20,8 +20,9 @@ pub struct Node {
     pub value: String,
     pub anchor: String,
     pub date: String,
-    pub status: String, // VERIFIED | CONFLICT | UNVERIFIED | PROVED | DISPROVED
+    pub status: String, // VERIFIED | CONFLICT | UNVERIFIED | PROVED | DISPROVED | STALE | STALE_PROOF
     pub proof: String,
+    pub hash: String,   // 12-hex FNV-1a content fingerprint of anchored line/span for drift detection
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +46,7 @@ pub struct OntologyGraph {
     pub nodes: BTreeMap<String, Node>,
     pub edges: Vec<Edge>,
     pub searches: Vec<SearchLog>,
+    pub meta: BTreeMap<String, String>,
 }
 
 fn esc(s: &str) -> String {
@@ -104,6 +106,7 @@ impl OntologyGraph {
                         date: unesc(parts[5]),
                         status: unesc(parts[6]),
                         proof: unesc(parts[7]),
+                        hash: if parts.len() >= 9 { unesc(parts[8]) } else { String::new() },
                     };
                     g.nodes.insert(n.id.clone(), n);
                 }
@@ -121,6 +124,9 @@ impl OntologyGraph {
                         query: unesc(parts[1]),
                         hits: parts[2].parse().unwrap_or(0),
                     });
+                }
+                Some("M") if parts.len() >= 3 => {
+                    g.meta.insert(unesc(parts[1]), unesc(parts[2]));
                 }
                 _ => {}
             }
@@ -141,14 +147,15 @@ impl OntologyGraph {
         }
         for n in self.nodes.values() {
             out.push_str(&format!(
-                "N\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "N\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 esc(&n.id),
                 esc(&n.kind),
                 esc(&n.value),
                 esc(&n.anchor),
                 esc(&n.date),
                 esc(&n.status),
-                esc(&n.proof)
+                esc(&n.proof),
+                esc(&n.hash)
             ));
         }
         for e in &self.edges {
@@ -163,6 +170,9 @@ impl OntologyGraph {
         }
         for s in &self.searches {
             out.push_str(&format!("S\t{}\t{}\n", esc(&s.query), s.hits));
+        }
+        for (k, v) in &self.meta {
+            out.push_str(&format!("M\t{}\t{}\n", esc(k), esc(v)));
         }
         let tmp = path.with_extension("tmp");
         fs::write(&tmp, out).map_err(|e| format!("write tmp: {e}"))?;
