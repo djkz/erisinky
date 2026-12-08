@@ -263,3 +263,29 @@ Built, parity-verified, and smoke-tested a zero-cloud-cost PyTorch CUDA QLoRA tr
 4. **LongMemEval Haystack Disjointness Audit (`PASSED 100%`):**
    * Verified all **`450 / 450`** non-eval LongMemEval-S questions have **`0` gold-session overlap** and **`0` eval gold sessions in any haystack** against the 50 retrieval/answer holdout questions (`98` distinct eval gold session IDs).
 5. **Status:** **ARMED & WAITING (`*after the baseline`).** Hold Archivist `.ilora` training until tonight's clean overnight baselines complete; then train on the 450 disjoint LongMemEval rollouts + paired Base vs Archivist eval (`≥ 20` held-out Qs × `2+` seeds).
+
+
+---
+
+## 9. Multi-Seed LongMemEval-S / `agy` Baselines, NoPE Provenance Stamper 2×2 Ablation, `4L→2L` Pure-KL Distillation & On-Policy STaR `archivist_v2` (2026-12-07)
+
+Full integration-ready write-up saved in [`lab/HARNESS_INTEGRATION_BRIEF.md`](HARNESS_INTEGRATION_BRIEF.md).
+
+### Key Verified Receipts
+1. **Metal ↔ PyTorch `.ilora` Parity (624/624 tensors loaded):** `cos = 0.995245`, exact top-1 match (`37352`, PT `27.8998` vs MT `27.7243`). Zero export/kernel mismatch.
+2. **2×2 Ablation (`effort` × `stamp_provenance`, 4 LongMemEval temporal Qs × 2 seeds = 8 runs/cell, Base `4L wb_archivist`):**
+   - `(0.25, OFF)`: `1/8 (12.5%)` | `480` think tok/Q | `16.3s/Q`
+   - `(0.90, OFF)`: `3/8 (37.5%)` *(only `1/8` with true non-bled dates)* | `1,804` think tok/Q (`3.8×`) | `33.7s/Q`
+   - **`(0.25, ON)`**: **`6/8 (75.0%, +62.5 pp)`** | **`445` think tok/Q (`0.93×`)** | **`14.3s/Q`**
+   - **`(0.90, ON)`**: **`7/8 (87.5%, +75.0 pp)`** | `1,780` think tok/Q (`3.7×`) | `33.6s/Q`
+   - **Takeaway:** `<0.1 ms` CPU mechanical provenance stamping + date scrubbing carries `+62.5 pp` at zero latency/token cost; escalate effort adaptively only on empty-WB rounds or date conflicts. Next gate before prod: 20-Q unseen LongMemEval temporal holdout + regression check on previously-passing non-temporal Qs.
+3. **24-Q Holdout LongMemEval-S Base (`ids20.txt` + 4 `_abs`, 2 seeds, date-safe strict grader):**
+   - `base_4L single_pass`: `4/20 & 5/20` (`MntAll 17/20 = 85%`, `0/10` multi-session, `8/34 = 23.5%` mounted over-refusal).
+   - `base_4L wb_archivist`: `9/20 & 6/20` (`MntAll 20/20 = 100%` both seeds, `4/10` multi-session strict, `3/40 = 7.5%` mounted over-refusal).
+4. **`$0` Local RTX 4080 `4L → 2L` Pure-KL Distillation (`distill_4to2_v1.ilora`):**
+   - Held-out `val_kl`: **`0.2238 (ep0) → 0.1898 (s15) → 0.1556 (s30) → 0.1380 (ep1) → 0.1287 (s60) → 0.1237 (s75, -44.7%)`**, `peak=10.86 GiB`, `55°C`.
+   - Metal 24-doc held-out benchmark (`n=1,536`): `base_4L` `79.8 tok/s` (`NLL 1.4384`), `base_2L` `120.3 tok/s` (`NLL 1.4804`), **`2L + distill_4to2_v1_ep1`** **`112.8 tok/s` (`+41.4%` vs `4L`)**, **`NLL 1.4711`** (`-22.1%` gap closed at Ep 1; `s75` saved locally).
+   - `agy` M01–M15 (2 seeds): `base_4L` `4.5/15` (`27.5/67`), `base_2L` `5/15` (`26.5/67`), `2L + distill_ep1` `5/15` (`24/67` & `29/67` — beating `4L`'s best seed, zero repetition).
+5. **`archivist_v1` Diagnosis → On-Policy STaR/RFT `archivist_v2` Queued Overnight on `rig`:**
+   - Stopped `archivist_v1` at step 42 after step-30 early eval caught off-policy synthetic f-string repetition collapse (`agy 0.5/15`).
+   - Collected 546 clean Oracle on-policy Base traces (`examples/collect_star_traces.rs`), strictly rejection-sampled (`325 train / 33 val`), re-wrapped under noisy distractor mounts (`lora_start` deployment-matched), and queued `archivist_v2.ilora` (`--no-ctrl-lora`, `scale=1.0`, `lr=4e-5`) on `rig` (`QUEUE_PID=819226`) to run automatically right after `distill_4to2_v1` completes step 86.
