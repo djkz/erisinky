@@ -3916,7 +3916,9 @@ impl ZeroRopeKvCache {
         }
         let zrk2_env = std::env::var("ERISINKY_ZRK2").ok().unwrap_or_default();
         let use_zrk2 = !zrk2_env.is_empty() && zrk2_env != "0";
-        let tmp = dst.with_extension(format!("zrk.tmp.{}", std::process::id()));
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dst.with_extension(format!("zrk.tmp.{}.{seq}", std::process::id()));
         if use_zrk2 {
             let n = blk.toks.len();
             let pack_loops = key.2.max(1);
@@ -3976,7 +3978,9 @@ impl ZeroRopeKvCache {
                 buf.extend_from_slice(std::slice::from_raw_parts(taps_slice.as_ptr() as *const u8, taps_slice.len() * 2));
             }
             if write_file_nocache(&tmp, &buf).is_ok() {
-                let _ = std::fs::rename(&tmp, &dst);
+                if std::fs::rename(&tmp, &dst).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
             } else {
                 let _ = std::fs::remove_file(&tmp);
             }
@@ -3999,7 +4003,9 @@ impl ZeroRopeKvCache {
             buf.extend_from_slice(std::slice::from_raw_parts(blk.dspark_taps.as_ptr() as *const u8, blk.dspark_taps.len() * 2));
         }
         if write_file_nocache(&tmp, &buf).is_ok() {
-            let _ = std::fs::rename(&tmp, &dst);
+            if std::fs::rename(&tmp, &dst).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         } else {
             let _ = std::fs::remove_file(&tmp);
         }
