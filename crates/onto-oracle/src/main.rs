@@ -1,9 +1,9 @@
-//! `onto-oracle` v0.7 — Language-Agnostic Semantic-Ontology Graph, LSP Ingestion & Mechanical Proof Vault.
+//! `onto-oracle` v0.8 — Language-Agnostic Semantic-Ontology Graph, LSP Ingestion, Vault CRUD & Inline Thought-DSL.
 //! Unifies Memory (grounded provenance, calendar math, superseding updates, abstention),
 //! Multi-File SWE (universal `ingest-graph` for LSP/TS-7.1/gopls/clangd/pyright, 3-line context-hashed
-//! drift/staleness + ambiguous-relocation guard, shared multi-node proofs + RED->GREEN transitions,
-//! pure-Rust diff-line boundary mutator, P2P test-retention & import-diff audit, token-budgeted
-//! `query focus`, Obsidian `.md` vault export), and Math/Science.
+//! drift/staleness + ambiguous-relocation guard, `assumption` gate, shared multi-node proofs + `reprove` + RED->GREEN,
+//! pure-Rust diff-line boundary mutator + `mutate waive`, P2P test-retention & import-diff audit, token-budgeted
+//! `query focus`, vault CRUD (`status`/`rm`/`unlink`/`reanchor`/`reset`), inline `dsl` executor, Obsidian export).
 
 mod calendar;
 mod store;
@@ -18,11 +18,12 @@ use store::{Anchor, Edge, Node, OntologyGraph, SearchLog};
 
 fn usage() {
     eprintln!(
-        "onto-oracle v0.7 — Semantic-Ontology Graph, LSP Graph Ingestion & Verifiable Vault\n\n\
+        "onto-oracle v0.8 — Semantic-Ontology Graph, LSP Graph Ingestion, Vault CRUD & Inline DSL\n\n\
 USAGE:\n\
-  onto-oracle [--state <file>] <command> [args...]\n\n\
+  onto-oracle [--state|-s <file>] <command> [args...]   (or set ONTO_STATE=<file>)\n\n\
 COMMANDS:\n\
-  ingest-graph <path_or_->         Ingest compiler/LSP graph (TS 7.1, gopls, clangd, pyright, generic LSP) via TSV/JSONL\n\
+  status                           1-line vault dashboard (anchors, working, open, stale, assumptions, mutants, proofs)\n\
+  ingest-graph <path_or_->         Ingest compiler/LSP graph (TS 7.1, gopls, clangd, pyright, generic LSP) via TSV\n\
   ingest-bank <dir>                Parse `=== <ep_id> (<date>) ===` episodes into verified anchors\n\
   ingest-file <path> [id]          Anchor a single text/problem/source file directly\n\
   ingest-code <dir_or_file>        Fallback lightweight code index + baseline P2P-test & import snapshot + anchor refresh\n\
@@ -32,33 +33,35 @@ COMMANDS:\n\
                                    Show header + exact lines of a verified anchor (supports unique suffix match)\n\
   verify <anchor_id> <quote>       Check if verbatim quote exists in <anchor_id> (or report CONFLICT anchor)\n\
   node <id> <kind> <value> [--anchor <id[:L#]>] [--match <sub|>] [--date <YYYY-MM-DD>] [--quote <txt>]\n\
-                                   Add/update typed node (kinds: fact|invariant|bug|constraint|plan|edit|lemma|claim|event|entity)\n\
-                                   Rejects blank-line anchors; stores 3-line context hash for drift & ambiguous-reloc detection\n\
+                                   Add/update typed node (kinds: fact|assumption|invariant|bug|constraint|plan|edit|lemma|claim|event|entity)\n\
+  reanchor <id> <anchor[:L#]> [--match <sub|>]\n\
+                                   Update ONLY a node's anchor + 3-line hash while preserving kind, value & RED/PROVED provenance\n\
+  rm <id>                          Remove node <id> and all incident edges\n\
   edge <src> <rel> <dst> [--anchor <id>] [--note <txt>]\n\
                                    Add deduplicated typed link (implies|contradicts|proves|fixes|touches|blocks|depends_on|guards|supersedes|before|after|member_of|absent_in)\n\
+  unlink <src> <rel> <dst>         Remove exact edge <src> --<rel>--> <dst>\n\
   date delta <d1> <d2>             Exact Gregorian day delta, weeks+days, and inclusive count\n\
   date resolve <anchor> <expr>     Resolve 'last Thursday', '3 weeks ago', 'May 15', etc. against <anchor>\n\
   prove <id_or_csv> [--nodes <a,b,c>] [--expect-red] (--py <code> | --py-file <path> | --cmd <shell>) [--timeout <sec>]\n\
-                                   Run check ONCE, store compact shared proof record, track RED_CONFIRMED -> PROVED (RED->GREEN)\n\
-  mutate <rel_file> --cmd <shell> [--lines <a,b,c>] [--max <N>] [--timeout <sec>]\n\
-                                   Pure-Rust boundary mutator (<=|<, >=|>, ==|!=, &&|||, 0|1); surviving mutants become open `mutant` nodes\n\
-  batch                            Execute newline-separated commands from stdin in ONE invocation\n\
+                                   Run check ONCE, persist command for `reprove`, track RED_CONFIRMED -> PROVED [RED->GREEN]\n\
+  reprove <proof_id> [--timeout <sec>]\n\
+                                   Re-run the saved command for <proof_id> and refresh all its target nodes\n\
+  mutate <rel_file> --cmd <shell> [--lines <a,b>] [--max <N>] | mutate waive <mutant_id> --reason <txt>\n\
+                                   Pure-Rust boundary mutator; auto-closes killed mutants; waive equivalent mutants\n\
+  batch                            Execute newline-separated CLI commands from stdin in ONE invocation\n\
+  dsl [file]                       Execute native inline Graph-as-Thought DSL (`@id = kind(\"v\", anc)`, `@a -rel-> @b`, `?check`)\n\
+  reset [--working-only]           Clear working nodes/edges (keeping code index with --working-only) or wipe vault\n\
   export-vault <dir>               Export working ontology nodes + [[wikilinks]] as Obsidian Markdown notes with YAML frontmatter\n\
   query focus <seed_or_open> [--budget <toks>]\n\
-                                   Strict token-budgeted (default 300 tok) working card: open/stale/mutants + 1-hop links + proof\n\
-  query files [filter]             List indexed/anchored files with symbol counts\n\
-  query symbols [filter]           List code symbols (file:line) matching file or name substring\n\
-  query locks [filter]             List concurrency/sync/ordering/durability sites\n\
+                                   Strict token-budgeted (default 300 tok) working card: open/stale/assumptions/mutants + 1-hop + proof\n\
+  query files|symbols|locks [pat]  Inspect indexed files, symbols, and concurrency/sync/ordering sites\n\
   query blast <sym_or_file> [--out|--rev|--both] [--depth <N>]\n\
                                    Bidirectional BFS over calls/imports/references/semantic edges\n\
   query links <node_id>            Obsidian-style backlink card: status, anchor freshness, incoming & outgoing links\n\
-  query check                      Audit vault: STALE/AMBIGUOUS_RELOC/DISPROVED/mutants/open constraints/dropped P2P tests/new imports\n\
+  query check                      Audit vault: STALE/AMBIGUOUS_RELOC/UNGROUNDED_ASSUMPTION/DISPROVED/mutants/open/dropped P2P/new imports\n\
   query checklist                  Show open vs PROVED constraints, invariants, bugs, mutants, plans, and edits\n\
-  query timeline                   Chronologically sort dated nodes with exact pairwise day deltas\n\
-  query order <a> <b>              Compare verified dates of nodes <a> and <b> (returns UNKNOWN if undated)\n\
-  query latest <prefix_or_kind>    Resolve superseding edges & timestamps to pick latest active claim\n\
-  query count <kind_or_target>     Deduplicated count of nodes of <kind> or with `member_of -> <target>`\n\
-  query absent                     Show zero-hit searches and absent_in proofs\n\
+  query timeline|order|latest|count|absent\n\
+                                   Temporal, superseding-update, deduplicated count & zero-hit absence queries\n\
   query render [--all]             Render compact (<300 tok) working-memory ontology graph (collapses proof:* edges unless --all)"
     );
 }
@@ -1318,6 +1321,13 @@ fn cmd_prove(
         primary_id.to_string()
     };
 
+    // Persist exact command + target list so `onto-oracle reprove <proof_id>` can replay after edits!
+    let saved_mode = if shell_cmd.is_some() { "cmd" } else if py_file.is_some() { "py-file" } else { "py" };
+    let saved_payload = shell_cmd.or(py_file).or(py_code).unwrap_or("");
+    g.meta.insert(format!("proof_mode:{proof_nid}"), saved_mode.to_string());
+    g.meta.insert(format!("proof_cmd:{proof_nid}"), saved_payload.to_string());
+    g.meta.insert(format!("proof_targets:{proof_nid}"), targets.join(","));
+
     if is_shared {
         let summary_val = format!("{} => {}", cmd_desc.chars().take(80).collect::<String>(), msg);
         g.nodes.insert(
@@ -1872,20 +1882,117 @@ fn main() {
     }
 }
 
+/// Execute native inline Graph-as-Thought DSL lines:
+///   @id = kind("value", anchor)   or   @id = kind("value")
+///   @src -rel-> @dst
+///   ?find("q") | ?blast("sym") | ?focus("seed") | ?check | ?order(a, b) | ?status | ?reprove(id)
+fn cmd_dsl(g: &mut OntologyGraph, input: &str) -> Result<bool, String> {
+    let mut dirty = false;
+    for raw in input.lines() {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with("<=") || t == "<think>" || t == "</think>" {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix('@') {
+            // Edge syntax: `@src -rel-> @dst`
+            if let Some((lhs, rhs)) = rest.split_once("->") {
+                if let Some((src_s, rel_s)) = lhs.rsplit_once('-') {
+                    let src = src_s.trim().trim_start_matches('@').to_string();
+                    let rel = rel_s.trim().trim_start_matches('-').to_string();
+                    let dst = rhs.trim().trim_start_matches('@').to_string();
+                    if !src.is_empty() && !rel.is_empty() && !dst.is_empty() {
+                        push_unique_edge(g, src.clone(), rel.clone(), dst.clone(), String::new(), String::new());
+                        dirty = true;
+                        println!("<= LINKED({src} -{rel}-> {dst})");
+                        continue;
+                    }
+                }
+            }
+            // Node syntax: `@id = kind("value"[, anchor])`
+            if let Some((id_s, rhs)) = rest.split_once('=') {
+                let id = id_s.trim().to_string();
+                let rhs = rhs.trim();
+                if let (Some(lp), Some(rp)) = (rhs.find('('), rhs.rfind(')')) {
+                    let kind = rhs[..lp].trim().to_string();
+                    let inside = rhs[lp + 1..rp].trim();
+                    // Split first quoted string `"..."` and optional `, anchor`
+                    let (val, anc) = if let Some(s) = inside.strip_prefix('"') {
+                        if let Some(endq) = s.find('"') {
+                            let v = s[..endq].to_string();
+                            let after = s[endq + 1..].trim().trim_start_matches(',').trim().to_string();
+                            (v, after)
+                        } else {
+                            (inside.trim_matches('"').to_string(), String::new())
+                        }
+                    } else if let Some((v, a)) = inside.rsplit_once(',') {
+                        (v.trim().to_string(), a.trim().to_string())
+                    } else {
+                        (inside.to_string(), String::new())
+                    };
+                    let mut argv = vec!["node".into(), id.clone(), kind, val];
+                    if !anc.is_empty() {
+                        argv.push("--anchor".into());
+                        argv.push(anc);
+                    }
+                    if dispatch(g, &argv)? { dirty = true; }
+                    continue;
+                }
+            }
+            return Err(format!("could not parse DSL statement: {t}"));
+        } else if let Some(q) = t.strip_prefix('?') {
+            let q = q.trim();
+            if q == "check" {
+                if dispatch(g, &["query".into(), "check".into()])? { dirty = true; }
+            } else if q == "status" {
+                let _ = dispatch(g, &["status".into()])?;
+            } else if q == "render" {
+                let _ = dispatch(g, &["query".into(), "render".into()])?;
+            } else if let (Some(lp), Some(rp)) = (q.find('('), q.rfind(')')) {
+                let op = q[..lp].trim();
+                let inner = q[lp + 1..rp].trim();
+                let arg_clean = inner.trim_matches(|c| c == '"' || c == '\'');
+                match op {
+                    "find" => { if dispatch(g, &["find".into(), arg_clean.into()])? { dirty = true; } }
+                    "blast" => { let _ = dispatch(g, &["query".into(), "blast".into(), arg_clean.into()])?; }
+                    "focus" => { let _ = dispatch(g, &["query".into(), "focus".into(), arg_clean.into(), "--budget".into(), "300".into()])?; }
+                    "links" => { let _ = dispatch(g, &["query".into(), "links".into(), arg_clean.into()])?; }
+                    "reprove" => { if dispatch(g, &["reprove".into(), arg_clean.into()])? { dirty = true; } }
+                    "order" => {
+                        let parts: Vec<&str> = inner.split(',').map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'' || c == '@')).collect();
+                        if parts.len() >= 2 {
+                            let _ = dispatch(g, &["query".into(), "order".into(), parts[0].into(), parts[1].into()])?;
+                        }
+                    }
+                    _ => return Err(format!("unknown DSL query: ?{op}")),
+                }
+            } else {
+                return Err(format!("could not parse DSL query: {t}"));
+            }
+        }
+    }
+    Ok(dirty)
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 || args[1] == "-h" || args[1] == "--help" {
         usage();
         return Ok(());
     }
-    let mut state_path = PathBuf::from("graph.onto");
+    let mut state_path = std::env::var("ONTO_STATE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("graph.onto"));
     let mut i = 1usize;
-    if args.get(i).map(String::as_str) == Some("--state") {
+    if matches!(args.get(i).map(String::as_str), Some("--state" | "-s")) {
         state_path = PathBuf::from(args.get(i + 1).ok_or("--state requires path")?);
         i += 2;
     }
     let mut g = OntologyGraph::load(&state_path);
+    g.meta.insert("_state_path".into(), state_path.to_string_lossy().to_string());
     let dirty = dispatch(&mut g, &args[i..])?;
+    g.meta.remove("_state_path");
     if dirty {
         g.save(&state_path)?;
     }
@@ -1904,6 +2011,109 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
     let mut dirty = false;
 
     match cmd {
+        "status" => {
+            let sp = g.meta.get("_state_path").map(String::as_str).unwrap_or("graph.onto");
+            let syms = g.nodes.values().filter(|n| n.kind == "symbol").count();
+            let syncs = g.nodes.values().filter(|n| n.kind == "sync_site").count();
+            let working: Vec<&Node> = g.nodes.values().filter(|n| !is_raw_code_node(n) && n.kind != "proof").collect();
+            let proofs = g.nodes.values().filter(|n| n.kind == "proof").count();
+            let proved = working.iter().filter(|n| n.status == "PROVED" || n.status == "WAIVED").count();
+            let stale = working.iter().filter(|n| matches!(n.status.as_str(), "STALE" | "STALE_PROOF" | "AMBIGUOUS_RELOC")).count();
+            let open_assump = working.iter().filter(|n| n.kind == "assumption" && !matches!(n.status.as_str(), "VERIFIED" | "PROVED" | "DISPROVED" | "WAIVED")).count();
+            let open_mut = working.iter().filter(|n| n.kind == "mutant" && !matches!(n.status.as_str(), "PROVED" | "WAIVED")).count();
+            let w_edges = g.edges.iter().filter(|e| !is_raw_code_edge(e) && !(e.rel == "proves" && e.src.starts_with("proof:"))).count();
+            println!(
+                "STATUS [{sp}] anchors={} code=(syms:{syms}, sync:{syncs}) working={} (proved={proved}, stale={stale}, open_assumptions={open_assump}, open_mutants={open_mut}) edges={w_edges} proofs={proofs}",
+                g.anchors.len(),
+                working.len()
+            );
+            Ok(())
+        }
+        "rm" => {
+            let nid = args.get(i).ok_or("rm requires <node_id>")?;
+            if g.nodes.remove(nid).is_none() {
+                return Err(format!("node not found: {nid}"));
+            }
+            let before = g.edges.len();
+            g.edges.retain(|e| e.src != *nid && e.dst != *nid);
+            let removed_e = before - g.edges.len();
+            dirty = true;
+            println!("REMOVED {nid} (cleaned {removed_e} incident edges)");
+            Ok(())
+        }
+        "unlink" => {
+            let src = args.get(i).ok_or("unlink requires <src> <rel> <dst>")?;
+            let rel = args.get(i + 1).ok_or("unlink requires <src> <rel> <dst>")?;
+            let dst = args.get(i + 2).ok_or("unlink requires <src> <rel> <dst>")?;
+            let before = g.edges.len();
+            g.edges.retain(|e| !(&e.src == src && &e.rel == rel && &e.dst == dst));
+            let n = before - g.edges.len();
+            dirty = n > 0;
+            println!("UNLINKED {n} edge(s): {src} --{rel}--> {dst}");
+            Ok(())
+        }
+        "reanchor" => {
+            let nid = args.get(i).ok_or("reanchor requires <node_id> <anchor[:L#]> [--match <sub|>]")?;
+            let new_anchor = args.get(i + 1).ok_or("reanchor requires <anchor[:L#]>")?;
+            let must_match = args.windows(2).find(|w| w[0] == "--match").map(|w| w[1].as_str()).unwrap_or("");
+            let existing = g.nodes.get(nid).cloned().ok_or_else(|| format!("node not found: {nid}"))?;
+            let mut argv = vec!["node".into(), existing.id, existing.kind, existing.value, "--anchor".into(), new_anchor.clone()];
+            if !existing.date.is_empty() { argv.push("--date".into()); argv.push(existing.date); }
+            if !must_match.is_empty() { argv.push("--match".into()); argv.push(must_match.into()); }
+            if dispatch(g, &argv)? { dirty = true; }
+            Ok(())
+        }
+        "reprove" => {
+            let raw_id = args.get(i).ok_or("reprove requires <proof_id>")?;
+            let pid = if g.meta.contains_key(&format!("proof_cmd:{raw_id}")) {
+                raw_id.clone()
+            } else if g.meta.contains_key(&format!("proof_cmd:proof:{raw_id}")) {
+                format!("proof:{raw_id}")
+            } else {
+                return Err(format!("no saved command for proof {raw_id:?} (run `prove` first)"));
+            };
+            let mode = g.meta.get(&format!("proof_mode:{pid}")).cloned().unwrap_or_else(|| "cmd".into());
+            let payload = g.meta.get(&format!("proof_cmd:{pid}")).cloned().unwrap_or_default();
+            let targets_csv = g.meta.get(&format!("proof_targets:{pid}")).cloned().unwrap_or_default();
+            let extra: Vec<String> = targets_csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+            let t_sec = args.windows(2).find(|w| w[0] == "--timeout").and_then(|w| w[1].parse().ok()).unwrap_or(60);
+            dirty = true;
+            match mode.as_str() {
+                "cmd" => cmd_prove(g, &pid, &extra, false, None, None, Some(&payload), t_sec),
+                "py-file" => cmd_prove(g, &pid, &extra, false, None, Some(&payload), None, t_sec),
+                _ => cmd_prove(g, &pid, &extra, false, Some(&payload), None, None, t_sec),
+            }
+        }
+        "reset" => {
+            let working_only = args.iter().any(|a| a == "--working-only");
+            if working_only {
+                g.nodes.retain(|_, n| is_raw_code_node(n));
+                g.edges.retain(|e| is_raw_code_edge(e));
+                g.searches.clear();
+                println!("RESET working nodes/edges cleared (code index preserved: {} anchors)", g.anchors.len());
+            } else {
+                g.anchors.clear();
+                g.nodes.clear();
+                g.edges.clear();
+                g.searches.clear();
+                g.meta.retain(|k, _| k == "_state_path");
+                println!("RESET entire vault cleared");
+            }
+            dirty = true;
+            Ok(())
+        }
+        "dsl" => {
+            let input = if let Some(fp) = args.get(i) {
+                fs::read_to_string(fp).map_err(|e| format!("read {fp}: {e}"))?
+            } else {
+                use std::io::Read;
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s).map_err(|e| format!("read stdin: {e}"))?;
+                s
+            };
+            if cmd_dsl(g, &input)? { dirty = true; }
+            Ok(())
+        }
         "batch" => {
             use std::io::Read;
             let mut input = String::new();
@@ -2375,6 +2585,16 @@ mod tests {
         // v0.7: ungrounded assumption node stays ASSERTED (blocks query check until grounded or disproved)
         dispatch(&mut g, &["node".into(), "a1".into(), "assumption".into(), "single writer only".into()]).unwrap();
         assert_eq!(g.nodes["a1"].status, "ASSERTED");
+
+        // v0.8: inline Graph-as-Thought DSL + rm + reanchor + reprove
+        let dsl_script = "@d1 = fact(\"clamp zero\", calc.py:L3)\n@d2 = inv(\"non-negative\")\n@d1 -implies-> @d2\n?status\n";
+        cmd_dsl(&mut g, dsl_script).unwrap();
+        assert_eq!(g.nodes["d1"].status, "VERIFIED");
+        assert!(g.edges.iter().any(|e| e.src == "d1" && e.rel == "implies" && e.dst == "d2"));
+        dispatch(&mut g, &["rm".into(), "a1".into()]).unwrap();
+        assert!(!g.nodes.contains_key("a1"));
+        dispatch(&mut g, &["reprove".into(), "bug1".into()]).unwrap();
+        assert_eq!(g.nodes["bug1"].status, "PROVED");
 
         let _ = fs::remove_dir_all(&td);
     }
