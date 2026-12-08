@@ -1,4 +1,4 @@
-//! `onto-oracle` v0.6 — Language-Agnostic Semantic-Ontology Graph, LSP Ingestion & Mechanical Proof Vault.
+//! `onto-oracle` v0.7 — Language-Agnostic Semantic-Ontology Graph, LSP Ingestion & Mechanical Proof Vault.
 //! Unifies Memory (grounded provenance, calendar math, superseding updates, abstention),
 //! Multi-File SWE (universal `ingest-graph` for LSP/TS-7.1/gopls/clangd/pyright, 3-line context-hashed
 //! drift/staleness + ambiguous-relocation guard, shared multi-node proofs + RED->GREEN transitions,
@@ -18,7 +18,7 @@ use store::{Anchor, Edge, Node, OntologyGraph, SearchLog};
 
 fn usage() {
     eprintln!(
-        "onto-oracle v0.6 — Semantic-Ontology Graph, LSP Graph Ingestion & Verifiable Vault\n\n\
+        "onto-oracle v0.7 — Semantic-Ontology Graph, LSP Graph Ingestion & Verifiable Vault\n\n\
 USAGE:\n\
   onto-oracle [--state <file>] <command> [args...]\n\n\
 COMMANDS:\n\
@@ -999,12 +999,30 @@ fn scan_repo_tests_and_imports(g: &OntologyGraph) -> (BTreeSet<String>, BTreeSet
     let mut imports = BTreeSet::new();
     for a in g.anchors.values() {
         let Ok(txt) = fs::read_to_string(&a.path) else { continue; };
+        let is_go = a.id.ends_with(".go");
+        let mut in_go_import_blk = false;
         for line in txt.lines() {
             let t = line.trim();
             if let Some(r) = t.strip_prefix("def test_").or_else(|| t.strip_prefix("async def test_")) {
                 if let Some(id) = first_ident(r) { tests.insert(format!("{}:test_{id}", a.id)); }
             } else if let Some(r) = t.strip_prefix("func Test") {
                 if let Some(id) = first_ident(r) { tests.insert(format!("{}:Test{id}", a.id)); }
+            }
+            if is_go {
+                if t.starts_with("import (") { in_go_import_blk = true; continue; }
+                if in_go_import_blk {
+                    if t == ")" { in_go_import_blk = false; continue; }
+                    if let (Some(q1), Some(q2)) = (t.find('"'), t.rfind('"')) {
+                        if q2 > q1 + 1 { imports.insert(t[q1 + 1..q2].to_string()); }
+                    }
+                    continue;
+                }
+                if t.starts_with("import ") {
+                    if let (Some(q1), Some(q2)) = (t.find('"'), t.rfind('"')) {
+                        if q2 > q1 + 1 { imports.insert(t[q1 + 1..q2].to_string()); }
+                    }
+                    continue;
+                }
             }
             if let Some(r) = t.strip_prefix("import ") {
                 if let Some(m) = r.split(|c: char| c.is_whitespace() || c == ',' || c == ';').next() {
@@ -1127,7 +1145,8 @@ fn cmd_mutate(
         ("- 1", "+ 1"),
     ];
 
-    let mut candidates: Vec<(usize, String, String)> = Vec::new();
+    let mut candidates: Vec<(usize, usize, String, String)> = Vec::new(); // (lno, op_idx, desc, mutated_line)
+    let mut total_found = 0usize;
     for (idx, line) in lines.iter().enumerate() {
         let lno = idx + 1;
         if !target_lines.is_empty() && !target_lines.contains(&lno) {
@@ -1137,15 +1156,16 @@ fn cmd_mutate(
         if t.is_empty() || t.starts_with("//") || t.starts_with('#') || t.starts_with("/*") || t.starts_with('*') || t.starts_with("import ") || t.starts_with("from ") {
             continue;
         }
+        let mut op_idx = 0usize;
         for &(from, to) in swaps {
             if let Some(pos) = line.find(from) {
-                let mutated = format!("{}{}{}", &line[..pos], to, &line[pos + from.len()..]);
-                candidates.push((lno, format!("{from} -> {to}"), mutated));
-                break;
+                total_found += 1;
+                if candidates.len() < max_mutants {
+                    let mutated = format!("{}{}{}", &line[..pos], to, &line[pos + from.len()..]);
+                    candidates.push((lno, op_idx, format!("{from} -> {to}"), mutated));
+                }
+                op_idx += 1;
             }
-        }
-        if candidates.len() >= max_mutants {
-            break;
         }
     }
 
@@ -1156,8 +1176,10 @@ fn cmd_mutate(
 
     let mut killed = 0usize;
     let mut survived = 0usize;
+    let mut killed_lines: BTreeSet<usize> = BTreeSet::new();
+    let mut survived_lines: BTreeSet<usize> = BTreeSet::new();
     let stem = Path::new(&aid).file_stem().and_then(|s| s.to_str()).unwrap_or("mut");
-    for (lno, desc, new_line) in &candidates {
+    for (lno, op_idx, desc, new_line) in &candidates {
         let mut mod_lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
         mod_lines[lno - 1] = new_line.clone();
         let mut patched = mod_lines.join("\n");
@@ -1166,32 +1188,58 @@ fn cmd_mutate(
         let mut cmd = Command::new("bash");
         cmd.arg("-lc").arg(test_cmd);
         let run_res = run_with_timeout(cmd, timeout_secs);
-        // ALWAYS restore original file immediately!
         let _ = fs::write(&fpath, &orig);
         let (ok, _, _) = run_res?;
         if ok {
             survived += 1;
-            let mid = format!("mutant:{stem}:L{lno}");
+            survived_lines.insert(*lno);
+            let mid = if *op_idx == 0 { format!("mutant:{stem}:L{lno}") } else { format!("mutant:{stem}:L{lno}_{op_idx}") };
             let h = window_hash(&lines, lno - 1);
-            g.nodes.insert(
-                mid.clone(),
-                Node {
-                    id: mid.clone(),
-                    kind: "mutant".into(),
-                    value: format!("SURVIVED ({desc}): {}", lines[lno - 1].trim().chars().take(90).collect::<String>()),
-                    anchor: format!("{aid}:L{lno}"),
-                    date: String::new(),
-                    status: "OPEN".into(),
-                    proof: String::new(),
-                    hash: h,
-                },
-            );
-            println!("  SURVIVED [{mid}] {aid}:L{lno} ({desc})");
+            // Respect previously WAIVED equivalent mutants!
+            let is_waived = g.nodes.get(&mid).map(|n| n.status == "WAIVED").unwrap_or(false);
+            if !is_waived {
+                g.nodes.insert(
+                    mid.clone(),
+                    Node {
+                        id: mid.clone(),
+                        kind: "mutant".into(),
+                        value: format!("SURVIVED ({desc}): {}", lines[lno - 1].trim().chars().take(90).collect::<String>()),
+                        anchor: format!("{aid}:L{lno}"),
+                        date: String::new(),
+                        status: "OPEN".into(),
+                        proof: String::new(),
+                        hash: h,
+                    },
+                );
+                println!("  SURVIVED [{mid}] {aid}:L{lno} ({desc})");
+            } else {
+                println!("  WAIVED   [{mid}] {aid}:L{lno} ({desc})");
+            }
         } else {
             killed += 1;
+            killed_lines.insert(*lno);
         }
     }
-    println!("MUTATE [{aid}]: killed={killed}/{} survived={survived}", candidates.len());
+    // Auto-close previously recorded open `mutant:*` nodes for this file if they are now killed (or survived == 0)!
+    let mut auto_closed = 0usize;
+    let file_prefix = format!("{aid}:L");
+    for n in g.nodes.values_mut() {
+        if n.kind == "mutant" && n.status != "PROVED" && n.status != "WAIVED" && n.anchor.starts_with(&file_prefix) {
+            let lno_opt = parse_line_anchor(&n.anchor).1;
+            let should_close = survived == 0 || lno_opt.map(|l| killed_lines.contains(&l) && !survived_lines.contains(&l)).unwrap_or(false);
+            if should_close {
+                n.status = "PROVED".into();
+                n.proof = format!("killed by mutate({aid})");
+                auto_closed += 1;
+            }
+        }
+    }
+    let skipped = total_found.saturating_sub(candidates.len());
+    println!(
+        "MUTATE [{aid}]: killed={killed}/{} survived={survived} auto_closed={auto_closed}{}",
+        candidates.len(),
+        if skipped > 0 { format!(" (capped: {skipped} more operators skipped; raise --max or pass --lines)") } else { String::new() }
+    );
     Ok(())
 }
 
@@ -1252,6 +1300,12 @@ fn cmd_prove(
     let mut targets: Vec<String> = Vec::new();
     let is_shared = !extra_nodes.is_empty() || primary_id.contains(',');
     let proof_nid = if !extra_nodes.is_empty() {
+        // Prevent positional-ID footgun: if `primary_id` matches an existing working node not in `--nodes`, auto-include it!
+        if g.nodes.get(primary_id).map(|n| !is_raw_code_node(n) && n.kind != "proof").unwrap_or(false)
+            && !extra_nodes.iter().any(|x| x == primary_id)
+        {
+            targets.push(primary_id.to_string());
+        }
         targets.extend(extra_nodes.iter().cloned());
         if primary_id.starts_with("proof:") { primary_id.to_string() } else { format!("proof:{primary_id}") }
     } else if primary_id.contains(',') {
@@ -1470,7 +1524,8 @@ fn cmd_query(g: &mut OntologyGraph, sub: &str, rest: &[String]) -> bool {
             push_line(&mut out, &format!("=== FOCUS({seed}, budget={budget_toks}t) ==="));
             for n in g.nodes.values().filter(|n| !is_raw_code_node(n) && n.kind != "proof") {
                 let urgent = matches!(n.status.as_str(), "STALE" | "STALE_PROOF" | "AMBIGUOUS_RELOC" | "DISPROVED" | "CONFLICT" | "OPEN")
-                    || (matches!(n.kind.as_str(), "constraint" | "invariant" | "bug" | "edit" | "mutant") && n.status != "PROVED");
+                    || (n.kind == "assumption" && !matches!(n.status.as_str(), "VERIFIED" | "PROVED" | "DISPROVED" | "WAIVED"))
+                    || (matches!(n.kind.as_str(), "constraint" | "invariant" | "bug" | "edit" | "mutant") && !matches!(n.status.as_str(), "PROVED" | "WAIVED"));
                 if urgent {
                     let ln = format!("  ! {} ({}) [{}|{}] = {}", n.id, n.kind, n.status, n.anchor, n.value.chars().take(90).collect::<String>());
                     if !push_line(&mut out, &ln) { break; }
@@ -1519,7 +1574,10 @@ fn cmd_query(g: &mut OntologyGraph, sub: &str, rest: &[String]) -> bool {
                 if matches!(n.status.as_str(), "STALE" | "STALE_PROOF" | "AMBIGUOUS_RELOC" | "DISPROVED" | "CONFLICT" | "UNVERIFIED") {
                     println!("  [ISSUE|{}] {} ({}) [{}] = {}", n.status, n.id, n.kind, n.anchor, n.value);
                     issues += 1;
-                } else if matches!(n.kind.as_str(), "constraint" | "invariant" | "bug" | "edit" | "mutant") && n.status != "PROVED" {
+                } else if n.kind == "assumption" && !matches!(n.status.as_str(), "VERIFIED" | "PROVED" | "DISPROVED" | "WAIVED") {
+                    println!("  [UNGROUNDED_ASSUMPTION|{}] {} [{}] = {} (anchor to code/spec guard or disprove!)", n.status, n.id, n.anchor, n.value);
+                    issues += 1;
+                } else if matches!(n.kind.as_str(), "constraint" | "invariant" | "bug" | "edit" | "mutant") && !matches!(n.status.as_str(), "PROVED" | "WAIVED") {
                     println!("  [OPEN|{}] {} ({}) [{}] = {}", n.status, n.id, n.kind, n.anchor, n.value);
                     issues += 1;
                 }
@@ -1889,31 +1947,51 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
             cmd_ingest_code(g, Path::new(p))
         }
         "mutate" => {
-            let rel_file = args.get(i).ok_or("mutate requires <rel_file> --cmd <shell>")?;
-            let mut shell_cmd: Option<&str> = None;
-            let mut lines: Vec<usize> = Vec::new();
-            let mut max_m: usize = 8;
-            let mut t_sec: u64 = 60;
-            let mut j = i + 1;
-            while j < args.len() {
-                match args[j].as_str() {
-                    "--cmd" => { shell_cmd = args.get(j + 1).map(String::as_str); j += 2; }
-                    "--lines" => {
-                        if let Some(csv) = args.get(j + 1) {
-                            for p in csv.split(',') {
-                                if let Ok(n) = p.trim().parse::<usize>() { lines.push(n); }
-                            }
-                        }
-                        j += 2;
-                    }
-                    "--max" => { max_m = args.get(j + 1).and_then(|s| s.parse().ok()).unwrap_or(8); j += 2; }
-                    "--timeout" => { t_sec = args.get(j + 1).and_then(|s| s.parse().ok()).unwrap_or(60); j += 2; }
-                    _ => { j += 1; }
+            let first = args.get(i).ok_or("mutate requires <rel_file> --cmd <shell> | waive <mutant_id> --reason <txt>")?;
+            if first == "waive" {
+                let mid = args.get(i + 1).ok_or("mutate waive requires <mutant_id> --reason <txt>")?;
+                let mut reason = String::new();
+                let mut j = i + 2;
+                while j + 1 < args.len() {
+                    if args[j] == "--reason" { reason = args[j + 1].clone(); }
+                    j += 2;
                 }
+                if reason.is_empty() {
+                    return Err("mutate waive requires --reason \"<proof of equivalence>\"".into());
+                }
+                let entry = g.nodes.get_mut(mid).ok_or_else(|| format!("unknown mutant node: {mid}"))?;
+                entry.status = "WAIVED".into();
+                entry.proof = format!("waived: {reason}");
+                dirty = true;
+                println!("WAIVED [{mid}]: {reason}");
+                Ok(())
+            } else {
+                let rel_file = first;
+                let mut shell_cmd: Option<&str> = None;
+                let mut lines: Vec<usize> = Vec::new();
+                let mut max_m: usize = 12;
+                let mut t_sec: u64 = 60;
+                let mut j = i + 1;
+                while j < args.len() {
+                    match args[j].as_str() {
+                        "--cmd" => { shell_cmd = args.get(j + 1).map(String::as_str); j += 2; }
+                        "--lines" => {
+                            if let Some(csv) = args.get(j + 1) {
+                                for p in csv.split(',') {
+                                    if let Ok(n) = p.trim().parse::<usize>() { lines.push(n); }
+                                }
+                            }
+                            j += 2;
+                        }
+                        "--max" => { max_m = args.get(j + 1).and_then(|s| s.parse().ok()).unwrap_or(12); j += 2; }
+                        "--timeout" => { t_sec = args.get(j + 1).and_then(|s| s.parse().ok()).unwrap_or(60); j += 2; }
+                        _ => { j += 1; }
+                    }
+                }
+                let sc = shell_cmd.ok_or("mutate requires --cmd <shell>")?;
+                dirty = true;
+                cmd_mutate(g, rel_file, sc, &lines, max_m, t_sec)
             }
-            let sc = shell_cmd.ok_or("mutate requires --cmd <shell>")?;
-            dirty = true;
-            cmd_mutate(g, rel_file, sc, &lines, max_m, t_sec)
         }
         "export-vault" => {
             let dir = args.get(i).ok_or("export-vault requires <dir>")?;
@@ -1995,7 +2073,14 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
                                 ("UNVERIFIED".into(), a.iso_date.clone(), Some("blank line cannot be verified anchor".into()))
                             } else if !must_match.is_empty() && !trimmed.to_lowercase().contains(&must_match.to_lowercase()) {
                                 line_preview = trimmed.chars().take(100).collect();
-                                ("UNVERIFIED".into(), a.iso_date.clone(), Some(format!("--match {:?} not found on line", must_match)))
+                                let low_m = must_match.to_lowercase();
+                                let lo = idx.saturating_sub(8);
+                                let hi = (idx + 8).min(lines_vec.len().saturating_sub(1));
+                                let hint = (lo..=hi)
+                                    .find(|&k| lines_vec[k].to_lowercase().contains(&low_m))
+                                    .map(|k| format!(" (hint: matched at L{})", k + 1))
+                                    .unwrap_or_default();
+                                ("UNVERIFIED".into(), a.iso_date.clone(), Some(format!("--match {:?} not found on L{}{hint}", must_match, lno)))
                             } else {
                                 line_preview = trimmed.chars().take(100).collect();
                                 line_hash = window_hash(&lines_vec, idx);
@@ -2027,10 +2112,22 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
             } else if let Some(d) = Date::parse(&date) {
                 date = d.fmt_iso();
             }
-            let proof = conflict.clone().unwrap_or_default();
+            // Preserve prior RED_CONFIRMED status when re-anchoring a verified bug node after editing!
+            let final_status = if status == "VERIFIED" && g.nodes.get(&id).map(|n| n.status == "RED_CONFIRMED").unwrap_or(false) {
+                "RED_CONFIRMED".to_string()
+            } else {
+                status.clone()
+            };
+            let proof = conflict.clone().unwrap_or_else(|| {
+                if final_status == "RED_CONFIRMED" {
+                    g.nodes.get(&id).map(|n| n.proof.clone()).unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            });
             g.nodes.insert(
                 id.clone(),
-                Node { id: id.clone(), kind, value, anchor: anchor.clone(), date: date.clone(), status: status.clone(), proof, hash: line_hash.clone() },
+                Node { id: id.clone(), kind, value, anchor: anchor.clone(), date: date.clone(), status: final_status.clone(), proof, hash: line_hash.clone() },
             );
             dirty = true;
             if let Some(c) = conflict {
@@ -2265,6 +2362,19 @@ mod tests {
         cmd_mutate(&mut g, "calc.py", "echo pass", &[3], 4, 10).unwrap();
         assert!(g.nodes.contains_key("mutant:calc:L3"));
         assert!(fs::read_to_string(&src_py).unwrap().contains("x <= 0"));
+
+        // v0.7: mutate waive marks equivalent mutant WAIVED; re-running mutate auto-closes killed mutants!
+        dispatch(&mut g, &["mutate".into(), "waive".into(), "mutant:calc:L3".into(), "--reason".into(), "equivalent guard".into()]).unwrap();
+        assert_eq!(g.nodes["mutant:calc:L3"].status, "WAIVED");
+
+        // Re-create an open mutant and kill it on re-run -> auto-closed!
+        g.nodes.get_mut("mutant:calc:L3").unwrap().status = "OPEN".into();
+        cmd_mutate(&mut g, "calc.py", "exit 1", &[3], 4, 10).unwrap();
+        assert_eq!(g.nodes["mutant:calc:L3"].status, "PROVED");
+
+        // v0.7: ungrounded assumption node stays ASSERTED (blocks query check until grounded or disproved)
+        dispatch(&mut g, &["node".into(), "a1".into(), "assumption".into(), "single writer only".into()]).unwrap();
+        assert_eq!(g.nodes["a1"].status, "ASSERTED");
 
         let _ = fs::remove_dir_all(&td);
     }
