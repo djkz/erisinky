@@ -1,0 +1,171 @@
+//! Zero-dependency persistent Semantic Ontology Graph store (anchors, nodes, edges, proofs, searches).
+//! Saved atomically as clean escaped line records (`.onto` / `.json`-extension friendly, human-inspectable).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+#[derive(Clone, Debug)]
+pub struct Anchor {
+    pub id: String,
+    pub raw_date: String,
+    pub iso_date: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub id: String,
+    pub kind: String,
+    pub value: String,
+    pub anchor: String,
+    pub date: String,
+    pub status: String, // VERIFIED | CONFLICT | UNVERIFIED | PROVED | DISPROVED
+    pub proof: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Edge {
+    pub src: String,
+    pub rel: String,
+    pub dst: String,
+    pub anchor: String,
+    pub note: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchLog {
+    pub query: String,
+    pub hits: usize,
+}
+
+#[derive(Default, Debug)]
+pub struct OntologyGraph {
+    pub anchors: BTreeMap<String, Anchor>,
+    pub nodes: BTreeMap<String, Node>,
+    pub edges: Vec<Edge>,
+    pub searches: Vec<SearchLog>,
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn unesc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(x) => {
+                    out.push('\\');
+                    out.push(x);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+impl OntologyGraph {
+    pub fn load(path: &Path) -> Self {
+        let mut g = Self::default();
+        let Ok(txt) = fs::read_to_string(path) else {
+            return g;
+        };
+        for line in txt.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            match parts.first().copied() {
+                Some("A") if parts.len() >= 5 => {
+                    let a = Anchor {
+                        id: unesc(parts[1]),
+                        raw_date: unesc(parts[2]),
+                        iso_date: unesc(parts[3]),
+                        path: unesc(parts[4]),
+                    };
+                    g.anchors.insert(a.id.clone(), a);
+                }
+                Some("N") if parts.len() >= 8 => {
+                    let n = Node {
+                        id: unesc(parts[1]),
+                        kind: unesc(parts[2]),
+                        value: unesc(parts[3]),
+                        anchor: unesc(parts[4]),
+                        date: unesc(parts[5]),
+                        status: unesc(parts[6]),
+                        proof: unesc(parts[7]),
+                    };
+                    g.nodes.insert(n.id.clone(), n);
+                }
+                Some("E") if parts.len() >= 6 => {
+                    g.edges.push(Edge {
+                        src: unesc(parts[1]),
+                        rel: unesc(parts[2]),
+                        dst: unesc(parts[3]),
+                        anchor: unesc(parts[4]),
+                        note: unesc(parts[5]),
+                    });
+                }
+                Some("S") if parts.len() >= 3 => {
+                    g.searches.push(SearchLog {
+                        query: unesc(parts[1]),
+                        hits: parts[2].parse().unwrap_or(0),
+                    });
+                }
+                _ => {}
+            }
+        }
+        g
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let mut out = String::new();
+        for a in self.anchors.values() {
+            out.push_str(&format!(
+                "A\t{}\t{}\t{}\t{}\n",
+                esc(&a.id),
+                esc(&a.raw_date),
+                esc(&a.iso_date),
+                esc(&a.path)
+            ));
+        }
+        for n in self.nodes.values() {
+            out.push_str(&format!(
+                "N\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                esc(&n.id),
+                esc(&n.kind),
+                esc(&n.value),
+                esc(&n.anchor),
+                esc(&n.date),
+                esc(&n.status),
+                esc(&n.proof)
+            ));
+        }
+        for e in &self.edges {
+            out.push_str(&format!(
+                "E\t{}\t{}\t{}\t{}\t{}\n",
+                esc(&e.src),
+                esc(&e.rel),
+                esc(&e.dst),
+                esc(&e.anchor),
+                esc(&e.note)
+            ));
+        }
+        for s in &self.searches {
+            out.push_str(&format!("S\t{}\t{}\n", esc(&s.query), s.hits));
+        }
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, out).map_err(|e| format!("write tmp: {e}"))?;
+        fs::rename(&tmp, path).map_err(|e| format!("rename state: {e}"))
+    }
+}
