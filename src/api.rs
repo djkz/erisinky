@@ -9,7 +9,7 @@
 //! are in DSpark). `generate` takes an anchor token that sits, unfed, at `fed()`; it emits the anchor first through
 //! `on_token` and returns the token it stopped on as `pending` (emitted, not yet fed), exactly like `SpecStats`.
 
-pub use crate::bank::{BankKeys, BlockRef, PAGE as BANK_PAGE};
+pub use crate::bank::{BankIndexMode, BankKeys, BlockRef, PAGE as BANK_PAGE};
 use crate::dspark::{self, DSpark, DsSeq, DynThink, L17CtrlCfg, L17CtrlState, L17Event};
 use crate::engine::{slot_of, Engine, SeqState, ThinkSteerCfg, VerifyMoeOpt, E, EXT, HD, LOOP_END, LOOP_START, NKV, N_PHYS};
 use crate::kv_share::{self, ZeroRopeKvCache};
@@ -1609,6 +1609,10 @@ impl Inkling {
         self.zrk = cache;
     }
 
+    pub fn gpu_buf(&self, bytes: usize) -> crate::metal::Buf {
+        self.eng.gpu.buffer(bytes)
+    }
+
     // ----------------------------------------------------------------------------------------------- memory banks
 
     /// Capture the queries of the next `n` positions fed (every full-attention slot), for `score_last`. Tail trimming
@@ -1657,6 +1661,18 @@ impl Inkling {
             }
         });
         self.capture_free();
+        res
+    }
+
+    /// `score_last` with an explicit `BankIndexMode` (exact fp16 or MSA2 compressed exp-free index), without freeing
+    /// the capture if `keep_capture` is true so callers can A/B multiple modes on the identical query capture!
+    pub fn score_last_mode(&mut self, n_last: usize, keys: &BankKeys, mode: BankIndexMode, keep_capture: bool) -> Result<Vec<f32>, String> {
+        let res = self.captured(n_last).and_then(|(buf, ncap, row0)| {
+            keys.score_gpu_mode(&self.eng, &buf, ncap, row0, n_last, mode)
+        });
+        if !keep_capture {
+            self.capture_free();
+        }
         res
     }
 
@@ -1791,7 +1807,18 @@ impl Inkling {
         let mut reads: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
         for ((b, r), ops) in ranges.iter().zip(&plan) {
             let rd = reads.entry(b.0).or_default();
-            rd.extend(ops.iter().filter_map(|op| op.src.map(|s| (s, s + op.len))));
+            for op in ops {
+                if let Some(s) = op.src {
+                    if let Some(sc_off) = op.q8_scale_off {
+                        let q_bytes = op.len / 2;
+                        let rows = q_bytes / HD;
+                        rd.push((s, s + q_bytes));
+                        rd.push((sc_off, sc_off + rows * 2));
+                    } else {
+                        rd.push((s, s + op.len));
+                    }
+                }
+            }
             let (blk, _) = keys.block(*b)?;
             if ds_on && !blk.dspark_taps.is_empty() {
                 assert_eq!(blk.dspark_taps.len(), 4 * blk.toks.len() * E, "paste_ranges: taps are [4][n_toks][E]");
