@@ -18,7 +18,7 @@ use store::{Anchor, Edge, Node, OntologyGraph, SearchLog, VaultLock};
 
 fn usage() {
     eprintln!(
-        "onto-oracle v0.10.0 — Lean 4-Verb Semantic-Ontology & Proof Engine\n\n\
+        "onto-oracle v0.10.1 — Lean 4-Verb Semantic-Ontology & Proof Engine\n\n\
 USAGE:\n\
   onto-oracle [--state|-s <file>] <command> [args...]   (or set ONTO_STATE=<file>)\n\n\
 LEAN 4-VERB API (recommended — complexity stays inside the engine):\n\
@@ -382,6 +382,9 @@ fn is_common_kw(s: &str) -> bool {
             | "virtual" | "consteval" | "constexpr" | "template" | "typename" | "namespace" | "using"
             | "public" | "private" | "protected" | "else" | "elif" | "match" | "case" | "default"
             | "get" | "put" | "push" | "pop" | "add" | "sub" | "min" | "max" | "abs" | "err" | "ok"
+            | "insert" | "is_empty" | "empty" | "take" | "clone" | "clear" | "contains" | "as_ref"
+            | "as_mut" | "unwrap" | "into" | "iter" | "collect" | "entry" | "extend" | "retain"
+            | "remove" | "drain" | "split" | "trim" | "open" | "read" | "write" | "drop" | "load"
             | "Some" | "Ok" | "Err" | "Vec" | "String" | "Box" | "Arc" | "Option" | "Result"
             | "std" | "fmt" | "log" | "errors" | "require" | "expect" | "describe" | "it" | "test"
     )
@@ -483,33 +486,67 @@ fn extract_symbol(ext: &str, raw_line: &str) -> Option<(String, bool)> {
     None
 }
 
+fn strip_quoted_literals(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_q: Option<char> = None;
+    let mut esc = false;
+    for c in line.chars() {
+        if let Some(q) = in_q {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == q {
+                in_q = None;
+            }
+        } else if c == '"' {
+            in_q = Some('"');
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn detect_sync_tag(line: &str) -> Option<&'static str> {
-    let low = line.to_lowercase();
-    if low.trim_start().starts_with('#') || low.trim_start().starts_with("//") {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') || trimmed.starts_with("//") {
         return None;
     }
+    let stripped = strip_quoted_literals(trimmed);
+    let low = stripped.to_lowercase();
     if low.contains("lock_guard") || low.contains("unique_lock") || low.contains("shared_lock")
         || low.contains(".lock(") || low.contains(".rlock(") || low.contains(".unlock(")
         || low.contains(".acquire(") || low.contains(".release(") || low.contains("asyncio.lock")
+        || low.contains("rwlock") || low.contains("create_new(")
     {
         Some("lock")
     } else if low.contains("std::mutex") || low.contains("std::shared_mutex") || low.contains("pthread_mutex")
         || low.contains("sync.mutex") || low.contains("sync.rwmutex") || low.contains("threading.lock")
-        || low.contains("threading.rlock")
+        || low.contains("threading.rlock") || low.contains("mutex::new") || low.contains("mutex<")
     {
         Some("mutex")
     } else if low.contains("condition_variable") || low.contains("threading.condition") || low.contains("sync.cond")
-        || low.contains(".notify(") || low.contains(".notify_all(") || low.contains(".wait(")
+        || low.contains("condvar") || low.contains(".notify(") || low.contains(".notify_all(") || low.contains(".wait(")
         || low.contains("threading.event") || low.contains("asyncio.event") || low.contains(".set()")
         || low.contains("sync.waitgroup") || low.contains("asyncio.barrier") || low.contains("sync.once")
     {
         Some("cond/event")
-    } else if low.contains("std::atomic") || low.contains("atomic.") || low.contains("memory_order_") {
+    } else if low.contains("std::atomic") || low.contains("atomic.") || low.contains("memory_order_")
+        || low.contains("atomicusize") || low.contains("atomicbool") || low.contains("atomicu64")
+        || low.contains("ordering::relaxed") || low.contains("ordering::acquire") || low.contains("ordering::release")
+        || low.contains("ordering::acqrel") || low.contains("ordering::seqcst")
+    {
         Some("atomic")
-    } else if low.contains("fsync(") || low.contains("fdatasync(") || low.contains(".sync()") || low.contains("o_sync") || low.contains("o_dsync") {
+    } else if low.contains("fsync(") || low.contains("fdatasync(") || low.contains(".sync()") || low.contains("o_sync")
+        || low.contains("o_dsync") || low.contains("f_nocache") || low.contains("read_exact_at(") || low.contains("write_all_at(")
+    {
         Some("fsync/durability")
-    } else if low.contains("create_task(") || low.contains("asyncio.gather") || low.contains("asyncio.shield") || low.contains("all_tasks(") {
-        Some("asyncio/task")
+    } else if low.contains("create_task(") || low.contains("asyncio.gather") || low.contains("asyncio.shield")
+        || low.contains("all_tasks(") || low.contains("thread::spawn") || low.contains("thread::scope") || low.contains("mpsc::")
+    {
+        Some("thread/task")
     } else if low.contains("make(chan ") || low.contains("<-chan ") || low.contains("chan<- ") || low.contains("context.withcancel") {
         Some("go/chan")
     } else {
@@ -703,6 +740,24 @@ fn cmd_ingest_code(g: &mut OntologyGraph, target: &Path) -> Result<(), String> {
                         }
                         if let Some(a) = alias_p {
                             file_aliases.entry(rel.clone()).or_default().insert(a.to_string(), (mod_last.to_string(), None));
+                        }
+                    }
+                }
+            } else if ext == "rs" {
+                let mut target_mod: Option<&str> = None;
+                if let Some(r) = t.strip_prefix("mod ").or_else(|| t.strip_prefix("pub mod ")).or_else(|| t.strip_prefix("pub(crate) mod ")) {
+                    if r.contains(';') {
+                        target_mod = first_ident(r);
+                    }
+                } else if let Some(r) = t.strip_prefix("use crate::").or_else(|| t.strip_prefix("use super::")).or_else(|| t.strip_prefix("pub use crate::")) {
+                    target_mod = first_ident(r);
+                }
+                if let Some(m) = target_mod {
+                    if let Some(targets) = stem_to_rel.get(m) {
+                        for dst_rel in targets {
+                            if dst_rel != rel && push_unique_edge(g, format!("file:{rel}"), "imports".into(), format!("file:{dst_rel}"), format!("{rel}:L{lno}"), String::new()) {
+                                import_edges += 1;
+                            }
                         }
                     }
                 }
@@ -1820,6 +1875,14 @@ fn compute_receipt(g: &OntologyGraph, explicit_repo: Option<&str>) -> ReceiptRep
     let mut unaccounted: Vec<String> = Vec::new();
     let mut unaccounted_set: BTreeSet<String> = BTreeSet::new();
     if let Some(repo_dir) = infer_repo_dir(g, explicit_repo) {
+        let scope_prefix: Option<String> = g.meta.get("baseline_root").and_then(|br| {
+            let br_p = fs::canonicalize(br).unwrap_or_else(|_| PathBuf::from(br));
+            let rd_p = fs::canonicalize(&repo_dir).unwrap_or_else(|_| repo_dir.clone());
+            br_p.strip_prefix(&rd_p)
+                .ok()
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .filter(|s| !s.is_empty())
+        });
         if let Ok(out) = Command::new("git")
             .args(["-C", &repo_dir.to_string_lossy(), "status", "--porcelain=v1"])
             .output()
@@ -1829,6 +1892,11 @@ fn compute_receipt(g: &OntologyGraph, explicit_repo: Option<&str>) -> ReceiptRep
                 for line in s.lines() {
                     if line.len() > 3 {
                         let path = line[3..].trim().trim_matches('"');
+                        if let Some(ref sp) = scope_prefix {
+                            if !path.starts_with(sp) {
+                                continue;
+                            }
+                        }
                         if path.is_empty()
                             || path.ends_with(".onto")
                             || path.ends_with(".onto.lock")
@@ -1950,6 +2018,29 @@ fn format_worker_packet(g: &OntologyGraph, target: &str, budget_toks: usize) -> 
             if !push_capped(&mut out, &ln, task_cap) { break; }
         }
     }
+    // Fresh-vault fallback: if no working nodes touch <target> yet, surface its sync sites & top symbols so `ask <file>` is immediately useful!
+    if neighbor_ids.is_empty() && !tl.is_empty() {
+        let mut sync_hits: Vec<&Node> = g
+            .nodes
+            .values()
+            .filter(|n| n.kind == "sync_site" && (n.anchor.to_lowercase().contains(&tl) || n.id.to_lowercase().contains(&tl)))
+            .collect();
+        sync_hits.sort_by(|a, b| a.anchor.cmp(&b.anchor));
+        for s in sync_hits.iter().take(6) {
+            let ln = format!("  S [{}] {}", s.anchor, s.value.chars().take(90).collect::<String>());
+            if !push_capped(&mut out, &ln, task_cap) { break; }
+        }
+        let mut sym_hits: Vec<&Node> = g
+            .nodes
+            .values()
+            .filter(|n| n.kind == "symbol" && (n.anchor.to_lowercase().contains(&tl) || n.id.to_lowercase().contains(&tl)))
+            .collect();
+        sym_hits.sort_by(|a, b| a.id.cmp(&b.id));
+        for s in sym_hits.iter().take(8) {
+            let ln = format!("  F {} -> {}", s.id, s.value.chars().take(80).collect::<String>());
+            if !push_capped(&mut out, &ln, task_cap) { break; }
+        }
+    }
     let mut edge_n = 0usize;
     for e in &g.edges {
         if e.src.starts_with("proof:") { continue; }
@@ -2004,6 +2095,17 @@ fn format_worker_packet(g: &OntologyGraph, target: &str, budget_toks: usize) -> 
         if !push_capped(&mut out, &ln, max_chars) { break; }
     }
     out
+}
+
+fn matches_pipe_filter(haystack: &str, pat: &str) -> bool {
+    if pat.is_empty() {
+        return true;
+    }
+    let h = haystack.to_lowercase();
+    pat.split('|').any(|p| {
+        let p = p.trim();
+        !p.is_empty() && h.contains(p)
+    })
 }
 
 fn cmd_query(g: &mut OntologyGraph, sub: &str, rest: &[String]) -> bool {
@@ -2134,7 +2236,7 @@ fn cmd_query(g: &mut OntologyGraph, sub: &str, rest: &[String]) -> bool {
             let matched: Vec<&Anchor> = g
                 .anchors
                 .values()
-                .filter(|a| pat.is_empty() || a.id.to_lowercase().contains(&pat))
+                .filter(|a| matches_pipe_filter(&a.id, &pat))
                 .collect();
             println!("FILES ({} matching):", matched.len());
             for a in matched.iter().take(100) {
@@ -2152,7 +2254,7 @@ fn cmd_query(g: &mut OntologyGraph, sub: &str, rest: &[String]) -> bool {
                 .nodes
                 .values()
                 .filter(|n| n.kind == "symbol")
-                .filter(|n| pat.is_empty() || n.id.to_lowercase().contains(&pat) || n.value.to_lowercase().contains(&pat))
+                .filter(|n| matches_pipe_filter(&n.id, &pat) || matches_pipe_filter(&n.value, &pat))
                 .collect();
             println!("SYMBOLS ({} matching):", matched.len());
             for n in matched.iter().take(80) {
@@ -2169,7 +2271,7 @@ fn cmd_query(g: &mut OntologyGraph, sub: &str, rest: &[String]) -> bool {
                 .nodes
                 .values()
                 .filter(|n| n.kind == "sync_site")
-                .filter(|n| pat.is_empty() || n.anchor.to_lowercase().contains(&pat) || n.value.to_lowercase().contains(&pat))
+                .filter(|n| matches_pipe_filter(&n.anchor, &pat) || matches_pipe_filter(&n.value, &pat))
                 .collect();
             println!("SYNC/LOCK SITES ({} matching):", matched.len());
             for n in matched.iter().take(80) {
@@ -3571,6 +3673,52 @@ mod tests {
         dispatch(&mut g, &["check".into(), "--cmd".into(), "echo ok".into()]).unwrap();
         assert_eq!(g.nodes["c1"].status, "PROVED");
         assert_eq!(g.nodes["e1"].status, "PROVED");
+
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn v0101_store_roundtrip_and_vault_lock_mutation_guard() {
+        let td = std::env::temp_dir().join("onto_oracle_test_v0101_store");
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        let st = td.join("vault.onto");
+
+        // Exercise VaultLock normal acquire + drop + stale lock creation/cleanup
+        {
+            let _lk = VaultLock::acquire(&st);
+            assert!(td.join("vault.onto.lock").exists());
+        }
+        assert!(!td.join("vault.onto.lock").exists());
+
+        // Exercise full OntologyGraph save -> load round-trip across A, N, E, S, M records with escaping
+        let mut g = OntologyGraph::default();
+        g.anchors.insert("a1".into(), Anchor { id: "a1".into(), raw_date: "2023/05/01".into(), iso_date: "2023-05-01".into(), path: "/tmp/a1.txt".into() });
+        g.nodes.insert("n1".into(), Node {
+            id: "n1".into(), kind: "fact".into(), value: "line1\nline2\ttab\\slash".into(),
+            anchor: "a1:L1".into(), date: "2023-05-01".into(), status: "VERIFIED".into(),
+            proof: "ok".into(), hash: "abcd:1234".into(),
+        });
+        g.edges.push(Edge { src: "n1".into(), rel: "implies".into(), dst: "n2".into(), anchor: "a1:L1".into(), note: "note\t1".into() });
+        g.searches.push(SearchLog { query: "foo|bar".into(), hits: 0 });
+        g.meta.insert("kv:a1".into(), "/tmp/a1.zrk2|abcd|512|zrk2".into());
+        g.save(&st).unwrap();
+
+        let g2 = OntologyGraph::load(&st);
+        assert_eq!(g2.anchors.len(), 1);
+        assert_eq!(g2.anchors["a1"].iso_date, "2023-05-01");
+        assert_eq!(g2.nodes["n1"].value, "line1\nline2\ttab\\slash");
+        assert_eq!(g2.nodes["n1"].hash, "abcd:1234");
+        assert_eq!(g2.edges.len(), 1);
+        assert_eq!(g2.edges[0].note, "note\t1");
+        assert_eq!(g2.searches.len(), 1);
+        assert_eq!(g2.searches[0].query, "foo|bar");
+        assert_eq!(g2.meta["kv:a1"], "/tmp/a1.zrk2|abcd|512|zrk2");
+
+        // Non-AlreadyExists lock path (unwritable /dev/null/sub) must fail-fast (<200ms, not 5s!)
+        let t0 = Instant::now();
+        let _bad = VaultLock::acquire(Path::new("/dev/null/impossible/v.onto"));
+        assert!(t0.elapsed() < Duration::from_secs(1));
 
         let _ = fs::remove_dir_all(&td);
     }

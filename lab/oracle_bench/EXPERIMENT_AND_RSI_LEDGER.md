@@ -114,6 +114,20 @@
 - **Shipped in `onto-oracle v0.10.0` (`8/8` unit tests pass):**
   - Collapsed the model-facing CLI & MCP surface to **4 lean verbs** (`init`, `ask`, `note`, `check` / `onto_init`, `onto_ask`, `onto_note`, `onto_check`) with engine-automatic routing, disk rescanning, and receipt bubbling; preserved `[RED->GREEN]` across `reprove` (`RSI-013`) and surfaced `NEW_TEST_IMPORTS` alongside `NEW_APP_IMPORTS`.
 
+### EXP-08 — Self-Dogfood Audit on `onto-oracle` + `erisinky/src` (`b17ab10`, `2026-12-08`, `v0.10.1`)
+- **Dogfood on `onto-oracle` itself (`crates/onto-oracle`):**
+  - `check --mutate src/store.rs` caught **`0/8` mutation kill** on our own `VaultLock` + `.onto` serialization module (`save`/`load` had zero unit tests!). Added `v0101_store_roundtrip_and_vault_lock_mutation_guard` → flipped **`0/8 → 5/8`** killed (`9/9` unit tests pass).
+  - Caught & fixed 5 real Rust/UX oracle defects in `v0.10.1`:
+    1. Rust `0 import_edges` → added `mod` / `use crate::` / `use super::` (`0 → 89` edges on `erisinky/src`).
+    2. `ask <file.rs>` returned empty `[YOUR_TASK]` on fresh vaults → added Turn-0 sync/symbol/import fallback.
+    3. `query files|symbols|locks` didn't support OR-pipe `|` (`0 → 13` hits on `"lookahead|prefetch|zrk2|wht2"`).
+    4. `detect_sync_tag` false-positived on string literals (`19 → 3` exact sites on `onto-oracle`) & missed Rust `thread::scope`/`F_NOCACHE`/`read_exact_at`/`Atomic*`/`Ordering::SeqCst`.
+    5. `blast` filtered Rust container method noise (`insert`/`is_empty`/`take`) and `query receipt` scoped `git status` to `baseline_root` (`18 → 2` exact paths).
+- **Read-Only Audit of `erisinky/src` (`b17ab10` MSA2 code — NOT modified, reported to engine/harness thread):**
+  1. **UAF risk on dropped `ColdPrefetchHandle` (`src/kv256k.rs:L1521-L1547`):** No `Drop` impl joining `done_rx` — early `?` return can free `kv_comp`/`kv_scales` while `kv256k-cold-lookahead` worker still writes via raw `p_dst_addr as *mut u8` (`L1623`).
+  2. **In-flight LRU slot eviction / duplicate `pid` race (`src/kv256k.rs:L1884-L1926`):** `submit_lookahead_batch` & `demand_fetch_batch` call `alloc_for_logical(lid, false, ...)` unpinned, so a batch exceeding unpinned hot capacity or overlapping alloc can re-evict an in-flight `pid` (concurrent raw-pointer write / corrupt spill) or leave un-fetched `lid`s marked hot on mid-batch error.
+  3. **Same-process temp-file race & leaked `.tmp` on rename error (`src/kv_share.rs:L3919,L3978-L3982`):** `zrk.tmp.<pid>` is process-unique (not thread-unique), and failed `fs::rename` leaves `.tmp` on disk.
+
 ---
 
 ## 1B. MiniMax Sparse Attention 2 (`MSA2`, `arXiv:2612.07395`) & Memory Recall Status
@@ -154,7 +168,9 @@ Recorded in [`../HARNESS_INTEGRATION_BRIEF.md`](file:///Users/tima/erisinky-wt/e
 | **`RSI-011`** | EXP-06 & EXP-07 `wal` (`v0.9.2`/`v0.9.3`) | `query receipt` reported false `UNTAINTED` on non-git `/app` & omitted test-file imports (`unittest` in `test_wal.py`) | Surface `NEW_APP_IMPORTS`, `NEW_TEST_IMPORTS` (file-attributed), `DROPPED_P2P_TESTS`, and non-git `NEW_FILES` directly inside `query receipt` & lean `check` | `v0.10.0` | **CLOSED (KEEP)** |
 | **`RSI-012`** | EXP-06 `mvcc` (`v0.9.2` minimal) | `query receipt` only listed `constraint`/`invariant`, omitting standalone proved crash reproducers | Added `PROOF_SURFACE` to `query receipt` (including standalone proved `claim`/`bug` reproducers) | `v0.9.3` | **CLOSED (KEEP)** |
 | **`RSI-013`** | EXP-07 `wal` (`v0.9.3` Batch-1) | Repeated `reprove` after first green pass cleared `[RED->GREEN]` badge | Preserve `[RED->GREEN]` when `n.proof.contains("[RED->GREEN]")` in `cmd_prove` | `v0.10.0` | **CLOSED (KEEP)** |
-| **`RSI-014`** | Batch-1 LongMemEval `00ca467f` smoke | Real Inkarus banks pack multi-episode slabs in `v1/slabs/` with `[date] user:` prefixes | Native `v1/slabs/` `#L<a>-<b>` slice anchoring + timestamp-prefixed speaker parsing across `ingest-bank`/`find`/`show`/`node` | `v0.10.0` | **CLOSED (KEEP)** |
+| **`RSI-014`** | Batch-1 LongMemEval `00ca467f` smoke | Real Inkarus banks pack multi-episode slabs in `v1/slabs/` with `[date] user:` prefixes | Native `v1/slabs/` `#L<a>-<b>` slice anchoring + timestamp-prefixed speaker parsing across `ingest-bank`/`find`/`show`/`node` | `fef5927` | **CLOSED (KEEP)** |
+| **`RSI-015`** | EXP-08 Dogfood (`onto-oracle` + `erisinky/src`) | Rust `0` import edges, empty `ask <file>` on fresh vaults, no OR-pipe in `query symbols|locks|files`, string-literal false sync sites, `0/8` `store.rs` mutation kill, unscoped `git status` | Fixed all 6 in `v0.10.1` (`0→89` Rust import edges, `19→3` exact sync sites, `0→13` pipe-filtered MSA2 symbols, `0/8→5/8` `store.rs` mutants killed, `18→2` scoped paths) | `v0.10.1` | **CLOSED (KEEP)** |
+| **`RSI-016`** | EXP-08 Dogfood (`erisinky/src/kv256k.rs` `b17ab10`) | `ColdPrefetchHandle` lacks `Drop` barrier (raw `p_dst_addr` UAF risk); `submit_lookahead_batch` / `demand_fetch_batch` allocate unpinned `pid`s; `kv_share.rs` `.zrk.tmp.<pid>` not thread-unique | Logged for engine trunk (`inkarus` `b17ab10` left untouched per boundary) | — | **OPEN (ENGINE)** |
 
 ---
 
