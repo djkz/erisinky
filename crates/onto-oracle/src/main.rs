@@ -18,7 +18,7 @@ use store::{Anchor, Edge, Node, OntologyGraph, SearchLog, VaultLock};
 
 fn usage() {
     eprintln!(
-        "onto-oracle v0.10.2 — Lean 4-Verb Semantic-Ontology & Proof Engine\n\n\
+        "onto-oracle v0.10.3 — Lean 4-Verb Semantic-Ontology & Proof Engine\n\n\
 USAGE:\n\
   onto-oracle [--state|-s <file>] <command> [args...]   (or set ONTO_STATE=<file>)\n\n\
 LEAN 4-VERB API (recommended — complexity stays inside the engine):\n\
@@ -390,6 +390,9 @@ fn is_common_kw(s: &str) -> bool {
             | "store" | "fetch_add" | "fetch_sub" | "swap" | "send" | "recv" | "join" | "wait" | "notify_one" | "notify_all"
             | "Some" | "Ok" | "Err" | "Vec" | "String" | "Box" | "Arc" | "Option" | "Result"
             | "std" | "fmt" | "log" | "errors" | "require" | "expect" | "describe" | "it" | "test"
+            | "dot" | "exp" | "exp2" | "log2" | "sqrt" | "rsqrt" | "fma" | "clamp" | "fabs" | "ctz"
+            | "simd_sum" | "simd_max" | "simd_min" | "simd_shuffle" | "simd_shuffle_xor" | "simd_ballot"
+            | "threadgroup_barrier" | "half" | "half4" | "float4" | "char4" | "uchar4" | "uint4" | "ushort4" | "as_type"
     )
 }
 
@@ -577,9 +580,33 @@ fn push_unique_edge(g: &mut OntologyGraph, src: String, rel: String, dst: String
 }
 
 /// Extract `(optional_qualifier, ident)` for each call site `...ident(` on a line.
+fn strip_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_q: Option<u8> = None;
+    let mut esc = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_q {
+            if esc { esc = false; }
+            else if b == b'\\' { esc = true; }
+            else if b == q { in_q = None; }
+        } else if b == b'"' || b == b'\'' {
+            in_q = Some(b);
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &line[..i];
+        } else if b == b'#' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
 /// E.g., `SnapshotContextBuilder::Build(` -> `(Some("SnapshotContextBuilder"), "Build")`
 ///       `self.mgr.snapshot(` -> `(Some("mgr"), "snapshot")`
-fn extract_called_sites(line: &str) -> Vec<(Option<&str>, &str)> {
+fn extract_called_sites(raw_line: &str) -> Vec<(Option<&str>, &str)> {
+    let line = strip_line_comment(raw_line);
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -883,6 +910,28 @@ fn cmd_ingest_code(g: &mut OntologyGraph, target: &Path) -> Result<(), String> {
                 }
             }
             if let Some(ref src) = cur_fn {
+                // Rust/host -> GPU shader PSO dispatch edge extraction (`pso("k_...")`, `go(..., "k_...", ...)`)
+                if ext == "rs" {
+                    let code_part = strip_line_comment(line);
+                    if code_part.contains("pso(\"") || code_part.contains(".go(") || code_part.contains(".go_rows(") {
+                        let mut rest = code_part;
+                        while let Some(q1) = rest.find('"') {
+                            let after = &rest[q1 + 1..];
+                            let Some(q2) = after.find('"') else { break; };
+                            let lit = &after[..q2];
+                            if !lit.is_empty() && lit.chars().all(is_ident_char) {
+                                if let Some(targets) = bare_to_nids.get(lit) {
+                                    for dst in targets {
+                                        if dst != src && push_unique_edge(g, src.clone(), "calls".into(), dst.clone(), format!("{rel}:L{}", li + 1), "gpu_dispatch".into()) {
+                                            call_edges += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            rest = &after[q2 + 1..];
+                        }
+                    }
+                }
                 for (qual_opt, ident) in extract_called_sites(line) {
                     // Check Python alias expansion (`_step_a(...)` -> `_stage_a::_run`)
                     let (lookup_qual, lookup_ident): (Option<String>, String) = if let Some(amap) = aliases {
@@ -1647,6 +1696,10 @@ fn cmd_prove(
         }
     } else if ok {
         let m = if stdout.is_empty() { "OK".to_string() } else { tail_lines(&stdout, 3) };
+        if stdout.lines().count() > 3 {
+            let preview: Vec<&str> = stdout.lines().take(36).collect();
+            println!("PROOF_STDOUT ({} lines):\n{}", stdout.lines().count(), preview.join("\n"));
+        }
         ("PROVED".to_string(), m.chars().take(240).collect())
     } else {
         let combined = fail_summary(&stdout, &stderr);
@@ -1888,8 +1941,21 @@ fn compute_receipt(g: &OntologyGraph, explicit_repo: Option<&str>) -> ReceiptRep
     let mut taints: Vec<String> = Vec::new();
     for n in g.nodes.values().filter(|n| !is_raw_code_node(n) && n.kind != "proof") {
         if n.kind == "assumption" {
-            trust_items.push(format!("ASSUMPTION [{}|{}] {} = {}", n.status, n.anchor, n.id, n.value));
-            if !matches!(n.status.as_str(), "VERIFIED" | "PROVED" | "DISPROVED" | "WAIVED") {
+            let resolved_by_edge = g.edges.iter().any(|e| {
+                e.dst == n.id
+                    && matches!(e.rel.as_str(), "proves" | "contradicts")
+                    && g.nodes
+                        .get(&e.src)
+                        .map(|s| s.kind == "fact" || matches!(s.status.as_str(), "PROVED" | "VERIFIED"))
+                        .unwrap_or(false)
+            });
+            let eff_status = if resolved_by_edge && !matches!(n.status.as_str(), "VERIFIED" | "PROVED" | "DISPROVED" | "WAIVED") {
+                "RESOLVED_BY_EDGE"
+            } else {
+                n.status.as_str()
+            };
+            trust_items.push(format!("ASSUMPTION [{}|{}] {} = {}", eff_status, n.anchor, n.id, n.value));
+            if !resolved_by_edge && !matches!(n.status.as_str(), "VERIFIED" | "PROVED" | "DISPROVED" | "WAIVED") {
                 taints.push(format!("ungrounded_assumption:{}", n.id));
             }
         } else if n.status == "WAIVED" {
@@ -2724,17 +2790,21 @@ fn cmd_dsl(g: &mut OntologyGraph, input: &str) -> Result<bool, String> {
             continue;
         }
         if let Some(rest) = t.strip_prefix('@') {
-            // Edge syntax: `@src -rel-> @dst`
-            if let Some((lhs, rhs)) = rest.split_once("->") {
-                if let Some((src_s, rel_s)) = lhs.rsplit_once('-') {
-                    let src = src_s.trim().trim_start_matches('@').to_string();
-                    let rel = rel_s.trim().trim_start_matches('-').to_string();
-                    let dst = rhs.trim().trim_start_matches('@').to_string();
-                    if !src.is_empty() && !rel.is_empty() && !dst.is_empty() {
-                        push_unique_edge(g, src.clone(), rel.clone(), dst.clone(), String::new(), String::new());
-                        dirty = true;
-                        println!("<= LINKED({src} -{rel}-> {dst})");
-                        continue;
+            // Edge syntax: `@src -rel-> @dst` (ONLY when `->` occurs outside quotes and not after `=` node assignment!)
+            let unquoted = strip_quoted_literals(rest);
+            let is_node_assign = unquoted.find('=').map(|eq_i| unquoted.find("->").map(|ar_i| eq_i < ar_i).unwrap_or(true)).unwrap_or(false);
+            if !is_node_assign {
+                if let Some((lhs, rhs)) = rest.split_once("->") {
+                    if let Some((src_s, rel_s)) = lhs.rsplit_once('-') {
+                        let src = src_s.trim().trim_start_matches('@').to_string();
+                        let rel = rel_s.trim().trim_start_matches('-').to_string();
+                        let dst = rhs.trim().trim_start_matches('@').to_string();
+                        if !src.is_empty() && !rel.is_empty() && !dst.is_empty() {
+                            push_unique_edge(g, src.clone(), rel.clone(), dst.clone(), String::new(), String::new());
+                            dirty = true;
+                            println!("<= LINKED({src} -{rel}-> {dst})");
+                            continue;
+                        }
                     }
                 }
             }
@@ -3779,6 +3849,42 @@ mod tests {
         let t0 = Instant::now();
         let _bad = VaultLock::acquire(Path::new("/dev/null/impossible/v.onto"));
         assert!(t0.elapsed() < Duration::from_secs(1));
+
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn v0103_metal_pso_dispatch_comment_strip_quoted_dsl_and_assumption_resolve() {
+        let td = std::env::temp_dir().join("onto_oracle_test_v0103");
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        fs::write(
+            td.join("engine.rs"),
+            "fn run_step() {\n    // comment mentions fake_kernel(123)\n    e.pso(\"k_my_attn\");\n}\nfn fake_kernel() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            td.join("kernels.metal"),
+            "kernel void k_my_attn() {\n    float x = dot(a, b);\n}\n",
+        )
+        .unwrap();
+        fs::write(td.join("bank.rs"), "fn dot() {}\n").unwrap();
+
+        let mut g = OntologyGraph::default();
+        dispatch(&mut g, &["init".into(), td.to_string_lossy().to_string()]).unwrap();
+        // 1. Rust pso("k_my_attn") -> .metal kernel dispatch edge exists
+        assert!(g.edges.iter().any(|e| e.src == "sym:engine::run_step" && e.dst == "sym:kernels::k_my_attn" && e.note == "gpu_dispatch"));
+        // 2. Commented call `// comment mentions fake_kernel(123)` must NOT produce a call edge
+        assert!(!g.edges.iter().any(|e| e.src == "sym:engine::run_step" && e.dst == "sym:engine::fake_kernel"));
+        // 3. Metal intrinsic `dot(...)` must NOT link to Rust `bank::dot`
+        assert!(!g.edges.iter().any(|e| e.src == "sym:kernels::k_my_attn" && e.dst == "sym:bank::dot"));
+        // 4. Quoted `->` inside `note` value must parse as a node, NOT an edge
+        dispatch(&mut g, &["note".into(), "@cw = fact(\"cycles c->9->e->8->c\")\n@h1 = assumption(\"portal guess\")\n@cw -contradicts-> @h1".into()]).unwrap();
+        assert_eq!(g.nodes["cw"].kind, "fact");
+        assert_eq!(g.nodes["cw"].value, "cycles c->9->e->8->c");
+        // 5. Assumption resolved by `fact -contradicts-> assumption` clears ungrounded_assumption taint!
+        let r = compute_receipt(&g, None);
+        assert_eq!(r.verdict, "UNTAINTED", "expected UNTAINTED, got taints={:?}", r.taints);
 
         let _ = fs::remove_dir_all(&td);
     }

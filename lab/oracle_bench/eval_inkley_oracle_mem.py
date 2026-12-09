@@ -31,14 +31,14 @@ SYSTEM_PROMPT = """You answer questions from a user's past chat memory bank usin
 At each turn, output EITHER:
 - One or more tool lines starting with `ORACLE:` (they will be executed and results returned):
     ORACLE: ask "<synonym1|synonym2|synonym3>"
-    ORACLE: show <episode_id> --user-only
+    ORACLE: show <episode_id> [--user-only]   (omit --user-only when the answer is in an assistant reply!)
     ORACLE: date delta <YYYY-MM-DD> <YYYY-MM-DD>
     ORACLE: date resolve <YYYY-MM-DD> "<expr>"
     ORACLE: note @e1 = event("...", ep:L#)
     ORACLE: check
 - OR your final concise answer starting with `ANSWER:`.
 
-Tips: Use OR-pipe synonyms in `ask` so you don't miss paraphrases (e.g. `doctor|physician|appointment|clinic|Dr.`). Distinguish completed user events from future/planned/hypothetical ones, deduplicate multiple mentions of the same event across sessions, and if 0 hits exist after synonym search, say the history does not contain that information."""
+Tips: Output PLAIN TEXT lines only (no JSON, no tool-call tags). Use simple literal OR-pipe keywords in `ask` (no regex `.*`), e.g. `doctor|physician|appointment|Dr.`. Distinguish completed user events from future/planned/hypothetical ones, deduplicate multiple mentions of the same event across sessions, and if 0 hits exist after synonym search, say the history does not contain that information. Once you have the verified facts from `show`, emit `ANSWER:` immediately."""
 
 
 def run_oracle(state: str, cmd_line: str) -> str:
@@ -104,16 +104,25 @@ def eval_bank(bank_id: str, effort: str, seed: int, max_turns: int, max_tokens: 
             print(f"  [turn {turn} | {dt}s] {reply.replace(chr(10), ' | ')[:240]}", flush=True)
 
             # Parse BOTH plain `ORACLE: ...` lines AND Inkling native `<|content_invoke_tool_json|>` tool emissions
-            clean_reply = re.sub(r"^\(thinking…\)\s*", "", reply).strip()
-            ans_m = re.search(r"(?im)^ANSWER:\s*(.+)", clean_reply, re.S)
-            oracle_lines = [m.group(1).strip() for m in re.finditer(r"(?im)^ORACLE:\s*(.+)$", clean_reply)]
-            if not oracle_lines and "ORACLE:" in clean_reply:
-                for m in re.finditer(r'ORACLE:\s*([^}\n]+)', clean_reply):
+            clean_reply = re.sub(r"\x1b\[[0-9;]*m", "", reply)
+            clean_reply = re.sub(r"^\(thinking…\)\s*", "", clean_reply).strip()
+            norm_reply = clean_reply.replace("\\n", "\n").replace('\\"', '"').replace("\\'", "'")
+            ans_m = re.search(r"(?im)^ANSWER:\s*(.+)", norm_reply, re.S)
+            oracle_lines = [m.group(1).strip().rstrip('}"\' ') for m in re.finditer(r"(?im)^ORACLE:\s*(.+)$", norm_reply)]
+            if not oracle_lines:
+                for m in re.finditer(r'"(?:cmd|command|query|args)"\s*:\s*"((?:\\.|[^"\\])+)"', clean_reply):
+                    raw_c = m.group(1).replace("\\n", "\n").replace('\\"', '"').replace("\\'", "'")
+                    for sub in raw_c.splitlines():
+                        cmd_s = re.sub(r'^(?:onto-oracle|ORACLE:)\s*', '', sub.strip()).strip()
+                        if cmd_s:
+                            oracle_lines.append(cmd_s)
+            if not oracle_lines and "ORACLE:" in norm_reply:
+                for m in re.finditer(r'ORACLE:\s*([^}\n]+)', norm_reply):
                     cmd_s = m.group(1).strip().rstrip('}"\' ')
-                    # Balance quotes if Inkling dropped the closing quote before `}}`
                     if cmd_s.count('"') % 2 == 1:
                         cmd_s += '"'
-                    oracle_lines.append(cmd_s)
+                    if cmd_s:
+                        oracle_lines.append(cmd_s)
 
             if oracle_lines and not ans_m:
                 obs_chunks = []
@@ -128,6 +137,16 @@ def eval_bank(bank_id: str, effort: str, seed: int, max_turns: int, max_tokens: 
             else:
                 final_answer = ans_m.group(1).strip() if ans_m else reply.strip()
                 break
+
+        if not final_answer:
+            transcript.append("Tool budget exhausted. Do NOT call ORACLE. Based strictly on the verified tool outputs above, write your final concise answer starting with `ANSWER:`.")
+            reply, dt = run_inkling_turn("\n\n".join(transcript), effort, seed + max_turns + 1, max_tokens)
+            turns_log.append({"turn": max_turns + 1, "wall_s": dt, "reply": reply})
+            clean_reply = re.sub(r"\x1b\[[0-9;]*m", "", reply)
+            clean_reply = re.sub(r"^\(thinking…\)\s*", "", clean_reply).strip()
+            ans_m = re.search(r"(?im)^ANSWER:\s*(.+)", clean_reply, re.S)
+            final_answer = ans_m.group(1).strip() if ans_m else clean_reply
+            print(f"  [final | {dt}s] {final_answer.replace(chr(10), ' | ')[:240]}", flush=True)
 
         total_s = round(time.time() - t_start, 1)
         return {
