@@ -682,6 +682,7 @@ struct DenseVerifyAttnArgs {
     uint v_base, window, qp_off, rp_off;
     uint sink_off, gate_off, part_off, out_off;
     uint relbias_w, nsplit, kps; int kpos0;
+    uint first_key, key_end, vs_mode; float vs_tau;
 };
 
 template <int MAX_T>
@@ -702,18 +703,26 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
     const uint sp = tgp.x, H = tgp.y, t0 = tgp.z * (uint) MAX_T, g = H / 3u;
     if (t0 >= a.T) return;
     const uint T = min(a.T - t0, (uint) MAX_T);
+    const bool vskip_loc = (a.vs_mode == 1u);
+    const bool vskip_far = (a.vs_mode == 2u || a.vs_mode == 4u);
+    const bool vskip_renorm = (a.vs_mode == 4u);
+    const uint sp_dst = vskip_loc ? (a.nsplit - 1u) : sp;
 
-    // Keys visible to ANY query in [p0 .. p0 + a.T - 1]: [first_pos .. p0 + a.T - 1]
+    // Keys visible to ANY query in [p0 .. p0 + a.T - 1]: [first_pos .. max_pos]
     const uint max_pos = a.p0 + a.T - 1u;
-    const uint first_pos = (a.window > 0u && a.p0 + 1u > a.window) ? (a.p0 + 1u - a.window) : 0u;
-    const uint nkeys = max_pos + 1u - first_pos;
+    const uint first_pos = (vskip_loc || vskip_far)
+        ? a.first_key
+        : ((a.window > 0u && a.p0 + 1u > a.window) ? (a.p0 + 1u - a.window) : 0u);
+    const uint nkeys = (vskip_loc || vskip_far)
+        ? (a.key_end - a.first_key)
+        : (max_pos + 1u - first_pos);
     const uint j0 = sp * a.kps;
     const uint j1 = min(nkeys, j0 + a.kps);
 
     if (j0 >= nkeys) {
         device float * P = A + a.part_off;
         for (uint t = 0u; t < T; t++) {
-            device float * Ph = P + ((ulong) ((t0 + t) * NH + H) * a.nsplit + sp) * (HD + 2u);
+            device float * Ph = P + ((ulong) ((t0 + t) * NH + H) * a.nsplit + sp_dst) * (HD + 2u);
             if (tid == 0) { Ph[0] = SPARSE_NEG_INF; Ph[1] = 0.0f; }
             Ph[2u + tid] = 0.0f;
         }
@@ -737,13 +746,24 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
     device const half * swa_v_ver = SWA_VER + (((ulong) swa_idx * 2ul + 1ul) * NKV + g) * VER_MAX_T * HD;
 
     const ushort kk = lane / 4, pp = lane % 4;
-    float m[MAX_T], l[MAX_T];
+    float m[MAX_T], l[MAX_T], l_ref[MAX_T];
     float4 o[MAX_T];
     #pragma unroll
     for (uint t = 0u; t < (uint) MAX_T; t++) {
         m[t] = SPARSE_NEG_INF;
         l[t] = 0.0f;
+        l_ref[t] = 0.0f;
         o[t] = 0.0f;
+    }
+    if (vskip_far) {
+        device const float * P = A + a.part_off;
+        for (uint t = 0u; t < T; t++) {
+            device const float * Pl = P + ((ulong) ((t0 + t) * NH + H) * a.nsplit + (a.nsplit - 1u)) * (HD + 2u);
+            const float ml = Pl[0], ll = Pl[1];
+            const float m0 = (ml > SPARSE_NEG_THR) ? max(0.0f, ml) : 0.0f;
+            m[t] = m0;
+            l_ref[t] = exp(-m0) + ((ml > SPARSE_NEG_THR) ? (ll * exp(ml - m0)) : 0.0f);
+        }
     }
 
     for (uint jb = j0 + sg * 8u; jb < j1; jb += 32u) {
@@ -770,15 +790,17 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
                     if (t < T) acc[t] += dot(float4(qs4[t][pp * 8 + c]), kf);
                 }
             }
-            #pragma unroll
-            for (uint t = 0u; t < (uint) MAX_T; t++) {
-                if (t < T) {
-                    const uint qp_pos = a.p0 + t0 + t;
-                    if (p <= qp_pos) {
-                        const uint d = qp_pos - p;
-                        if (d < EXT) {
-                            const float4 bb = *(device const float4 *) (relb + d * NREL + pp * 4u);
-                            acc[t] += dot(*(threadgroup const float4 *) (&rs[t][pp * 4]), bb);
+            if (!vskip_far) {
+                #pragma unroll
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    if (t < T) {
+                        const uint qp_pos = a.p0 + t0 + t;
+                        if (p <= qp_pos) {
+                            const uint d = qp_pos - p;
+                            if (d < EXT) {
+                                const float4 bb = *(device const float4 *) (relb + d * NREL + pp * 4u);
+                                acc[t] += dot(*(threadgroup const float4 *) (&rs[t][pp * 4]), bb);
+                            }
                         }
                     }
                 }
@@ -803,25 +825,57 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
                     l[t] = l[t] * sc + simd_sum(pr[t]) * 0.25f;
                     m[t] = mx;
                     o[t] *= sc;
+                    if (vskip_far) l_ref[t] *= sc;
                 }
             }
         }
 
-        for (ushort q2 = 0; q2 < 8; q2++) {
-            const uint jq = jb + q2;
-            if (jq >= j1) break;
-            const uint pq = first_pos + jq;
-            float4 v;
-            if (a.window > 0u) {
-                v = (pq < a.p0)
-                    ? float4(*(device const half4 *) (vbase + (ulong) (pq % a.cap) * HD + lane * 4u))
-                    : float4(*(device const half4 *) (swa_v_ver + (ulong) (pq - a.p0) * HD + lane * 4u));
-            } else {
-                v = float4(*(device const half4 *) (vbase + (ulong) pq * HD + lane * 4u));
-            }
+        if (vskip_far) {
+            const float tau = a.vs_tau;
+            bool keep_k = false;
             #pragma unroll
             for (uint t = 0u; t < (uint) MAX_T; t++) {
-                if (t < T) o[t] += simd_shuffle(pr[t], q2 * 4) * v;
+                if (t < T && jvalid && pr[t] > tau * (l[t] + l_ref[t])) keep_k = true;
+            }
+            if (vskip_renorm) {
+                #pragma unroll
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    if (t < T) {
+                        const float dropped = (jvalid && !keep_k) ? pr[t] : 0.0f;
+                        l[t] = max(0.0f, l[t] - simd_sum(dropped) * 0.25f);
+                    }
+                }
+            }
+            uint kmask = (uint) (simd_vote::vote_t) simd_ballot(pp == 0u && keep_k);
+            while (kmask != 0u) {
+                const ushort bit = ctz(kmask);
+                kmask &= kmask - 1u;
+                const ushort q2 = bit >> 2;
+                const uint jq = jb + q2;
+                const uint pq = first_pos + jq;
+                const float4 v = float4(*(device const half4 *) (vbase + (ulong) pq * HD + lane * 4u));
+                #pragma unroll
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    if (t < T) o[t] += simd_shuffle(pr[t], q2 * 4) * v;
+                }
+            }
+        } else {
+            for (ushort q2 = 0; q2 < 8; q2++) {
+                const uint jq = jb + q2;
+                if (jq >= j1) break;
+                const uint pq = first_pos + jq;
+                float4 v;
+                if (a.window > 0u) {
+                    v = (pq < a.p0)
+                        ? float4(*(device const half4 *) (vbase + (ulong) (pq % a.cap) * HD + lane * 4u))
+                        : float4(*(device const half4 *) (swa_v_ver + (ulong) (pq - a.p0) * HD + lane * 4u));
+                } else {
+                    v = float4(*(device const half4 *) (vbase + (ulong) pq * HD + lane * 4u));
+                }
+                #pragma unroll
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    if (t < T) o[t] += simd_shuffle(pr[t], q2 * 4) * v;
+                }
             }
         }
     }
@@ -881,7 +935,7 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
                     }
                 }
             }
-            device float * Ph = P + ((ulong) ((t0 + t) * NH + H) * a.nsplit + sp) * (HD + 2u);
+            device float * Ph = P + ((ulong) ((t0 + t) * NH + H) * a.nsplit + sp_dst) * (HD + 2u);
             if (tid == 0) { Ph[0] = M; Ph[1] = L; }
             Ph[2u + tid] = O;
         }

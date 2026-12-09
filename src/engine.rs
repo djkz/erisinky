@@ -252,6 +252,7 @@ struct DenseVerifyAttnArgs {
     v_base: u32, window: u32, qp_off: u32, rp_off: u32,
     sink_off: u32, gate_off: u32, part_off: u32, out_off: u32,
     relbias_w: u32, nsplit: u32, kps: u32, kpos0: i32,
+    first_key: u32, key_end: u32, vs_mode: u32, vs_tau: f32,
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct TopkMergeArgs { pub slice_off: u32, pub vstart: u32, pub vcount: u32, pub topk_off: u32, pub top_k: u32, pub first_slice: u32, pub pad0: u32, pub pad1: u32 }
@@ -4815,30 +4816,76 @@ impl Engine {
         // 4. Query-tiled Split-K causal attention reading SWA history directly from kv_swa + verify keys from SWA_VER!
         //    Fixed kps=256 (SWA, max 5 splits) / kps=128 (Full, up to 32 splits) guarantees bit-exact T=1..8 invariance!
         //    Per sequence; its split-K partials start at its first row's place for the most splits (32).
+        static VER_VSKIP_RENORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ver_vskip_renorm = *VER_VSKIP_RENORM.get_or_init(|| std::env::var("INK_VSKIP_RENORM").is_ok());
+        let ver_vskip_tau = self.vskip_tau.get();
+        let use_ver_vskip = |r: &VerRow| !is_swa && ver_vskip_tau > 0.0 && r.p0 > EXT + 1024;
         let attn_args = |r: &VerRow| {
             let (kb, vb_kv, kcap) = self.kv_slot_of(r.st, slot);
             let (p0, t) = (r.p0, r.t);
+            let o = r.off as u32;
+            if use_ver_vskip(r) {
+                let n_far = p0 - EXT;
+                let nsp_f = n_far.div_ceil(128).clamp(1, 31);
+                let kps_f = if nsp_f < 31 { 128 } else { n_far.div_ceil(nsp_f).div_ceil(32) * 32 };
+                let nsplit = nsp_f + 1;
+                let da = DenseVerifyAttnArgs {
+                    t: t as u32, p0: p0 as u32, cap: kcap, k_base: kb, v_base: vb_kv,
+                    window: 0,
+                    qp_off: b.qp + o * hrow, rp_off: b.rp + o * (NH * NREL) as u32, sink_off: b.sink + o * NH as u32, gate_off: b.gate + o * hrow,
+                    part_off: b.ver_part + o * (NH * 32 * (HD + 2)) as u32, out_off: b.agh + o * hrow, relbias_w: l.rel_bias,
+                    nsplit: nsplit as u32, kps: kps_f as u32, kpos0: swa_idx as i32,
+                    first_key: 0, key_end: n_far as u32,
+                    vs_mode: if ver_vskip_renorm { 4u32 } else { 2u32 }, vs_tau: ver_vskip_tau,
+                };
+                return (da, nsplit);
+            }
             let first_pos = if is_swa { (p0 + 1).saturating_sub(EXT) } else { 0 };
             let nkeys = (p0 + t) - first_pos;
             let (max_sp, base_kps) = if is_swa { (6usize, 256usize) } else { (32usize, 128usize) };
             let nsplit = nkeys.div_ceil(base_kps).clamp(1, max_sp);
             let kps = if nsplit < max_sp { base_kps } else { nkeys.div_ceil(nsplit).div_ceil(32) * 32 };
-            let o = r.off as u32;
             let da = DenseVerifyAttnArgs {
                 t: t as u32, p0: p0 as u32, cap: kcap, k_base: kb, v_base: vb_kv,
                 window: if is_swa { EXT as u32 } else { 0 },
                 qp_off: b.qp + o * hrow, rp_off: b.rp + o * (NH * NREL) as u32, sink_off: b.sink + o * NH as u32, gate_off: b.gate + o * hrow,
                 part_off: b.ver_part + o * (NH * 32 * (HD + 2)) as u32, out_off: b.agh + o * hrow, relbias_w: l.rel_bias,
                 nsplit: nsplit as u32, kps: kps as u32, kpos0: swa_idx as i32,
+                first_key: 0, key_end: 0, vs_mode: 0, vs_tau: 0.0,
             };
             (da, nsplit)
         };
-        self.go_rows(e, C_ATTN, "k_attn_verify_dense_4", rows, 128, |r| {
-            self.bind_kv_of(e, r.st, is_swa);
-            e.buf(&r.vb.swa_ver, 0, 9);
-            let (da, nsplit) = attn_args(r);
-            Some((da, (nsplit, NH, r.t.div_ceil(4))))
-        });
+        if rows.iter().any(&use_ver_vskip) {
+            // Stage 1: Exact Local-(1024+T) pre-pass -> writes (M_loc, L_loc, O_loc) into split nsplit-1
+            self.go_rows(e, C_ATTN, "k_attn_verify_dense_4", rows, 128, |r| {
+                if !use_ver_vskip(r) { return None; }
+                self.bind_kv_of(e, r.st, false);
+                e.buf(&r.vb.swa_ver, 0, 9);
+                let (mut da, _nsplit) = attn_args(r);
+                let n_far = r.p0 - EXT;
+                let n_loc = EXT + r.t;
+                da.first_key = n_far as u32;
+                da.key_end = (r.p0 + r.t) as u32;
+                da.kps = n_loc as u32;
+                da.vs_mode = 1;
+                Some((da, (1, NH, r.t.div_ceil(4))))
+            });
+            // Stage 2: Far splits [0..n_far) seeded with (M_loc, L_loc) -> per-key simd_ballot V-skipping!
+            self.go_rows(e, C_ATTN, "k_attn_verify_dense_4", rows, 128, |r| {
+                self.bind_kv_of(e, r.st, is_swa);
+                e.buf(&r.vb.swa_ver, 0, 9);
+                let (da, nsplit) = attn_args(r);
+                let g_x = if use_ver_vskip(r) { nsplit - 1 } else { nsplit };
+                Some((da, (g_x, NH, r.t.div_ceil(4))))
+            });
+        } else {
+            self.go_rows(e, C_ATTN, "k_attn_verify_dense_4", rows, 128, |r| {
+                self.bind_kv_of(e, r.st, is_swa);
+                e.buf(&r.vb.swa_ver, 0, 9);
+                let (da, nsplit) = attn_args(r);
+                Some((da, (nsplit, NH, r.t.div_ceil(4))))
+            });
+        }
         self.go_rows(e, C_COMB, "k_attn_combine_verify", rows, 128, |r| {
             let (da, nsplit) = attn_args(r);
             if nsplit > 1 { Some((da, (r.t, NH, 1))) } else { None }
