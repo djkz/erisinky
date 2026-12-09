@@ -36,7 +36,8 @@ commands:
   check-verify      verify Dense & Sparse small-T (T <= 8) speculative verification parity
   bench-verify      measure Dense & Sparse 128K verification cost curve across T = 1..8
   check-spec        verify 100% lossless bit-exact DSpark speculative decoding on Dense & Sparse
-  bench-spec        benchmark DSpark speculative decoding across K = 2..7 & auto on Dense & Sparse 128K
+  harvest-dspark    DSpark training shards: each --prompts line generated under --policy (-n, --spec-k), one safetensors per sequence in --out DIR (--harvest-k 4; --stride 1; --dump-draft; --check: same tokens with the log off; --greedy default, --temp T)
+  bench-spec       benchmark DSpark speculative decoding across K = 2..7 & auto on Dense & Sparse 128K
   bench-turbo       ablate & benchmark Turbo speculative levers (#1,#2,#3,#4,#6) with True-Model RefPPL
   check-loopcd      verify LoopCD (Off/Hidden/Logits/Adaptive + APC) GPU parity on Dense, Sparse & Verify
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
@@ -127,6 +128,7 @@ struct Opts {
     moe_mass: Option<u8>, moe_renorm_k2: Option<u8>, moe_renorm_damp: Option<u8>, moe_sticky: Option<f32>, dn_q4: bool, dn_q4_wht: bool,
     ws_patch: String, n_pass: usize, n_pass_set: bool, ws5p: bool,
     loop_cd: String, loop_cd_omega: f32, loop_cd_alpha: f32, loop_cd_pass: usize, loop_cd_no_coda: bool,
+    harvest_k: usize, stride: usize, out: String, dump_draft: bool,
 }
 
 fn parse() -> (String, Opts) {
@@ -150,7 +152,8 @@ fn parse() -> (String, Opts) {
                        draft_temp: None, moe_topk: None, moe_budget: None, moe_pin_k: None,
                        moe_mass: None, moe_renorm_k2: None, moe_renorm_damp: None, moe_sticky: None, dn_q4: false, dn_q4_wht: false,
                        ws_patch: String::new(), n_pass: engine::N_PASS, n_pass_set: false, ws5p: false,
-                       loop_cd: "off".into(), loop_cd_omega: 0.5, loop_cd_alpha: 0.0, loop_cd_pass: 0, loop_cd_no_coda: false };
+                       loop_cd: "off".into(), loop_cd_omega: 0.5, loop_cd_alpha: 0.0, loop_cd_pass: 0, loop_cd_no_coda: false,
+                       harvest_k: 4, stride: 1, out: String::new(), dump_draft: false };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
@@ -198,6 +201,10 @@ fn parse() -> (String, Opts) {
             "--ws-patch" => { o.ws_patch = v(); o.spec_explicit = true; }
             "--n-pass" => { o.n_pass = v().parse().expect("n-pass"); o.n_pass_set = true; o.spec_explicit = true; }
             "--ws5p" => o.ws5p = true,
+            "--harvest-k" => o.harvest_k = v().parse().expect("harvest-k"),
+            "--stride" => o.stride = v().parse().expect("stride"),
+            "--out" => o.out = v(),
+            "--dump-draft" => o.dump_draft = true,
             "--loop-cd" | "--loopcd" => o.loop_cd = v(),
             "--loop-cd-omega" | "--loopcd-omega" => o.loop_cd_omega = v().parse().expect("loop-cd-omega"),
             "--loop-cd-alpha" | "--loopcd-alpha" => o.loop_cd_alpha = v().parse().expect("loop-cd-alpha"),
@@ -1371,6 +1378,11 @@ fn main() {
             ensure_dspark_if_enabled(&mut o);
             bench_fork(&o);
         }
+        "harvest-dspark" => {
+            o.dspark_on = true;
+            ensure_dspark_if_enabled(&mut o);
+            harvest_dspark(&o);
+        }
         "bench-persona" => {
             o.dspark_on = !o.no_spec;
             ensure_dspark_if_enabled(&mut o);
@@ -1924,6 +1936,204 @@ fn bench_multiseq(o: &Opts) {
             }
         }
     }
+}
+
+/// `harvest-dspark`: DSpark training shards (`inkling::harvest`). Each `--prompts` line (chat-wrapped unless `--raw`)
+/// runs in a fresh session: prefill, then `generate` of up to `-n` tokens (default 256) under `--policy` (default the
+/// inkarus one) at spec K `--spec-k` (default 3), greedy unless `--temp`, the drafter logging what it ingests and the
+/// verify rows it commits. One `shard_NNNNN.safetensors` per sequence in `--out`, `--harvest-k` draft steps per anchor
+/// (default 4), every `--stride`-th anchor (default 1). `--dump-draft`: also `shard_NNNNN.draft.safetensors`, the
+/// drafter's own drafts at every anchor from the shard's inputs (`DSpark::replay_drafts`); with `--dspark-bf16` from a
+/// second copy of the drafter loaded with BF16 linears instead of the policy's Q4. `--check`: each prompt first runs
+/// with the log off, and the tokens are compared.
+fn harvest_dspark(o: &Opts) {
+    use inkling::api::{Inkling, LoadCfg, Sampling};
+    use inkling::harvest::{le_bytes, safetensors_bytes, StTensor};
+    fn die(m: String) -> ! {
+        eprintln!("error: {m}");
+        std::process::exit(1)
+    }
+    if !o.dspark_on {
+        die("harvest-dspark needs a DSpark model (--dspark PATH)".into());
+    }
+    if o.out.is_empty() {
+        die("harvest-dspark needs --out DIR".into());
+    }
+    let k = o.harvest_k;
+    if !(1..=dspark::DS_MAX_SPEC).contains(&k) || o.stride == 0 {
+        die(format!("--harvest-k in 1..={}, --stride at least 1", dspark::DS_MAX_SPEC));
+    }
+    let policy = if o.policy != "sweep" { o.policy.clone() } else { "4L+ws5p+dspark+loopcd:0.25+dyn_think".into() };
+    let n = if o.n_set { o.n } else { 256 };
+    let spec_k = if o.spec_k > 0 { o.spec_k } else { 3 };
+    let path = if o.prompts_file.is_empty() { format!("{}/bench_prompts.txt", env!("CARGO_MANIFEST_DIR")) } else { o.prompts_file.clone() };
+    let lines: Vec<String> = std::fs::read_to_string(&path).unwrap_or_else(|e| die(format!("{path}: {e}")))
+        .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        die(format!("no prompts in {path}"));
+    }
+    let cfg = LoadCfg { model: o.model.clone(), dspark: Some(o.dspark.clone()), ctx: o.ctx, policy: policy.clone() };
+    let (mut ink, info) = Inkling::load(&cfg).unwrap_or_else(|e| die(e));
+    if !info.dspark {
+        die(format!("policy {policy} has no +dspark: nothing drafts"));
+    }
+    ink.set_spec_k(spec_k);
+    let s = Sampling { temp: if o.temp_set { o.temp } else { 0.0 }, top_p: o.top_p, top_k: o.top_k };
+    let mut bf16 = (o.dump_draft && o.dspark_bf16).then(|| {
+        dspark::DSpark::load_with_opts(&ink.eng, &o.dspark, ink.max_ctx(), false, true).unwrap_or_else(|e| die(e))
+    });
+    std::fs::create_dir_all(&o.out).unwrap_or_else(|e| die(format!("{}: {e}", o.out)));
+    let eos = ink.eos();
+    let home = ink.current();
+    println!("harvest-dspark: policy {policy} (loops {}, ignored {:?}), spec K {spec_k}, shard K {k}, stride {}, {} prompts x {n} tok, temp {} top_p {} top_k {} seed {}, out {}{}",
+             info.loops, info.ignored, o.stride, lines.len(), s.temp, s.top_p, s.top_k, o.seed, o.out,
+             if o.dump_draft { if bf16.is_some() { ", dump-draft (BF16 drafter)" } else { ", dump-draft (policy drafter)" } } else { "" });
+    let (mut tot_l, mut tot_n, mut tot_bytes) = (0usize, 0usize, 0usize);
+    for (i, line) in lines.iter().enumerate() {
+        let t0 = std::time::Instant::now();
+        let prompt = ink.encode(&if o.raw { line.clone() } else { first_turn(o, line) }, true);
+        // The prompt in a fresh session (left current), prefill then generate, with the drafter's log on when `capture`.
+        let run = |ink: &mut Inkling, capture: bool| {
+            let id = ink.new_session(prompt.len() + n + 256).unwrap_or_else(|e| die(e));
+            ink.switch(id).unwrap_or_else(|e| die(e));
+            ink.reseed(o.seed.wrapping_add(i as u64));
+            if capture {
+                ink.ds.as_mut().expect("dspark").harvest = Some(Box::default());
+            }
+            let fed = ink.prefill(&prompt).unwrap_or_else(|e| die(e));
+            let a = ink.first_token(&fed, &s);
+            let g = ink.generate(a, n, &s, &mut |t| t != eos).unwrap_or_else(|e| die(e));
+            (id, g, ink.ds.as_mut().expect("dspark").harvest.take())
+        };
+        let finish = |ink: &mut Inkling, id| {
+            ink.switch(home).unwrap_or_else(|e| die(e));
+            ink.drop_session(id).unwrap_or_else(|e| die(e));
+        };
+        // `--check`: the same run with the log off first, to compare tokens (the log adds no GPU command).
+        let plain = o.check.then(|| {
+            let (id0, g0, _) = run(&mut ink, false);
+            finish(&mut ink, id0);
+            g0.toks
+        });
+        let (id, g, h) = run(&mut ink, true);
+        let h = h.expect("harvest log");
+        if let Some(p) = plain {
+            let same = p == g.toks;
+            println!("[{i}] log off vs on: {}", if same { format!("same {} tokens", p.len()) } else { format!("DIFFERENT tokens ({} vs {})", p.len(), g.toks.len()) });
+        }
+        // Every known token from position 0: the fed ones, then the pending one or the prediction after the last fed.
+        let mut seq = prompt.clone();
+        seq.extend_from_slice(&g.toks);
+        if g.pending.is_none() {
+            seq.extend(g.next);
+        }
+        assert_eq!(g.end_pos, prompt.len() + g.toks.len() - g.pending.is_some() as usize, "generate's end_pos vs its tokens");
+        let gen_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let shard = match h.shard(&seq, k, o.stride) {
+            Ok(x) => x,
+            Err(e) => {
+                println!("[{i}] prompt {} tok, gen {} tok: {e}; no shard", prompt.len(), g.toks.len());
+                finish(&mut ink, id);
+                continue;
+            }
+        };
+        drop(h);
+        if shard.anchors.is_empty() {
+            println!("[{i}] prompt {} tok, gen {} tok: no anchor (L {}, positions with no row {}); no shard", prompt.len(), g.toks.len(), shard.l, shard.no_row);
+            finish(&mut ink, id);
+            continue;
+        }
+        let meta: Vec<(&str, String)> = vec![
+            ("format", "inkling harvest-dspark v1: taps [4,L,E] f16 at positions 0..L; tok_ids [L+K+1]; topk [N,K,64] = target rows at anchors+0..K-1, post-softcap".into()),
+            ("policy", policy.clone()),
+            ("spec_k", spec_k.to_string()),
+            ("k", k.to_string()),
+            ("stride", o.stride.to_string()),
+            ("temp", s.temp.to_string()),
+            ("top_p", s.top_p.to_string()),
+            ("top_k", s.top_k.to_string()),
+            ("seed", o.seed.to_string()),
+            ("softcap", ink.eng.effective_decode_softcap().to_string()),
+            ("prompt_len", prompt.len().to_string()),
+            ("gen_toks", g.toks.len().to_string()),
+            ("model", o.model.clone()),
+            ("dspark", o.dspark.clone()),
+            ("prompt", line.clone()),
+        ];
+        let bytes = safetensors_bytes(&shard.tensors(), &meta);
+        let file = format!("{}/shard_{i:05}.safetensors", o.out);
+        std::fs::write(&file, &bytes).unwrap_or_else(|e| die(format!("{file}: {e}")));
+        let mut depths = std::collections::BTreeMap::<u8, usize>::new();
+        for &d in &shard.depth {
+            *depths.entry(d).or_default() += 1;
+        }
+        let n_anc = shard.anchors.len();
+        println!("[{i}] prompt {} tok, gen {} tok in {} steps ({:.2} tok/step), {gen_ms:.0} ms; L {} anchors {n_anc} (positions with no row {}), \
+                  top-1 != next token at {} of {} anchor steps, depth {:?}; {file} {:.1} MiB (taps {:.1} MiB)",
+                 prompt.len(), g.toks.len(), g.steps, g.toks.len() as f64 / g.steps.max(1) as f64, shard.l, shard.no_row,
+                 shard.argmax_miss, n_anc * k, depths, bytes.len() as f64 / 1048576.0, (shard.taps.len() * 2) as f64 / 1048576.0);
+        tot_l += shard.l;
+        tot_n += n_anc;
+        tot_bytes += bytes.len();
+        if o.check {
+            // The drafter's context rings from the shard's taps alone (as the trainer's model gets them) against the
+            // ones the run left: the capture is what was ingested. Positions the run's later ones overwrote in the
+            // smallest ring are skipped.
+            let cap = ink.ds.as_ref().expect("dspark").ctx_caps().into_iter().min().unwrap_or(0);
+            let lo = g.end_pos.saturating_sub(cap);
+            if lo < shard.l {
+                let live = ink.dspark_ctx_hashes(lo..shard.l);
+                let ds = ink.ds.as_mut().expect("dspark");
+                ds.reset();
+                ds.ingest_context_kv_host(&ink.eng, &shard.taps, shard.l, 0);
+                let again = ink.dspark_ctx_hashes(lo..shard.l);
+                match (0..live.len().min(again.len())).find(|&j| live[j] != again[j]) {
+                    None if live.len() == again.len() => println!("[{i}] drafter context from the shard's taps vs the run's: identical at positions {lo}..{}", shard.l),
+                    None => println!("[{i}] drafter context: hash counts DIFFER ({} vs {})", live.len(), again.len()),
+                    Some(j) => println!("[{i}] drafter context from the shard's taps vs the run's: DIFFER, first at position {}", lo + j),
+                }
+            } else {
+                println!("[{i}] drafter context check skipped: the run overwrote every ring slot of positions < L");
+            }
+        }
+        if o.dump_draft {
+            let t1 = std::time::Instant::now();
+            let anchors: Vec<usize> = shard.anchors.iter().map(|&a| a as usize).collect();
+            let ds = match bf16.as_mut() {
+                Some(d) => d,
+                None => ink.ds.as_mut().expect("dspark"),
+            };
+            let d = ds.replay_drafts(&ink.eng, &shard.taps, shard.l, &seq, &anchors, k);
+            let mut ids = Vec::with_capacity(n_anc * k);
+            let (mut tids, mut tvals) = (Vec::with_capacity(n_anc * k * 64), Vec::with_capacity(n_anc * k * 64));
+            let (mut same_top1, mut first_ok) = (0usize, 0usize);
+            for (ni, (di, ti, tv)) in d.iter().enumerate() {
+                ids.extend(di.iter().map(|&x| x as i32));
+                tids.extend(ti.iter().map(|&x| x as i32));
+                tvals.extend_from_slice(tv);
+                same_top1 += di.iter().enumerate().filter(|&(j, &x)| x as i32 == shard.topk_ids[(ni * k + j) * 64]).count();
+                first_ok += (di[0] as i64 == shard.tok_ids[anchors[ni] + 1]) as usize;
+            }
+            let t = [
+                StTensor { name: "anchors", dtype: "I64", shape: vec![n_anc], data: le_bytes(&shard.anchors, i64::to_le_bytes) },
+                StTensor { name: "draft_ids", dtype: "I32", shape: vec![n_anc, k], data: le_bytes(&ids, i32::to_le_bytes) },
+                StTensor { name: "draft_topk_ids", dtype: "I32", shape: vec![n_anc, k, 64], data: le_bytes(&tids, i32::to_le_bytes) },
+                StTensor { name: "draft_topk_logits", dtype: "F32", shape: vec![n_anc, k, 64], data: le_bytes(&tvals, f32::to_le_bytes) },
+            ];
+            let dmeta: Vec<(&str, String)> = vec![
+                ("format", "inkling harvest-dspark draft dump v1: per anchor and step j, the drafted id (fed to step j+1) and its top 64 post-softcap (top 8 per group merged: compare by id)".into()),
+                ("shard", file.clone()),
+                ("drafter", if bf16.is_some() { "BF16 linears, Q8_32 Markov head".into() } else { "policy drafter: Q4_32 linears, Q8_32 Markov head".into() }),
+                ("k", k.to_string()),
+            ];
+            let dfile = format!("{}/shard_{i:05}.draft.safetensors", o.out);
+            std::fs::write(&dfile, safetensors_bytes(&t, &dmeta)).unwrap_or_else(|e| die(format!("{dfile}: {e}")));
+            println!("[{i}] draft dump {dfile}: draft = target top-1 at {same_top1} of {} steps, first step = next token at {first_ok} of {n_anc} anchors, {:.0} ms",
+                     n_anc * k, t1.elapsed().as_secs_f64() * 1e3);
+        }
+        finish(&mut ink, id);
+    }
+    println!("harvest-dspark: {} sequences, {tot_l} positions, {tot_n} anchors, {:.1} MiB in {}", lines.len(), tot_bytes as f64 / 1048576.0, o.out);
 }
 
 /// `bench-sessions`: B sessions (`-b`, default 3, 2..=8) on one engine through `inkling::api`, session b on prompt line
