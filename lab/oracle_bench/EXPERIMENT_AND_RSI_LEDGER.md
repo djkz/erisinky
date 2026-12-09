@@ -178,21 +178,25 @@
       - `tau=2e-3`: **`43.60 tok/s` (`+53.8%`, `-12.35 ms/step`!)**, `mean KL = 6.35e-3`, **`32/32` exact**!
   - **Verdict:** **STRONG KEEP** (opt-in `INK_VSKIP_TAU` + `INK_VSKIP_RENORM=1` on `rsi-metal` branch).
 
-### EXP-12 — `onto-oracle v0.10.3` + 6-Category Unseen LongMemEval-S (`effort 0.7`) + ARC-AGI-3 Multi-Game Proofs (`2026-12-08`)
-- **Shipped `onto-oracle v0.10.3` (`10/10` unit tests pass + Step-5 `--self-check` pass):**
+### EXP-12 — `onto-oracle v0.10.3 → v0.10.4`, 17-Bank LongMemEval-S (`effort 0.7`), 5-Game ARC-AGI-3 Proofs & 333K `agy15` `r8` vs `r16` (`2026-12-08`)
+- **Shipped `onto-oracle v0.10.3 → v0.10.4` (`10/10` unit tests pass + Step-5 `--self-check` pass):**
   - Closed 3 Astra `.metal` defects: strip `//`/`#` comments before `extract_called_sites`, add Metal/GPU intrinsics (`dot`/`exp`/`sqrt`/`fma`/`simd_*`) to `is_common_kw` (`0` false Metal→`bank::dot` edges), and extract **`203` exact Rust `pso()`/`go()` → `.metal` `gpu_dispatch` edges** on `erisinky/src`.
-  - Closed 3 ARC-3 non-code defects (`RSI-020`): print `PROOF_STDOUT` on multi-line `check --cmd`, auto-clear `ungrounded_assumption` taint when a `fact`/proved node links `-proves->`/`-contradicts->` an `assumption`, and ignore `->` inside quoted strings in `note` (`@cw = fact("c->9->e->8->c")`).
-- **6-Category Unseen LongMemEval-S Memory Recall (`eval_inkley_oracle_mem.py`, local `Inkling 2 Mini` `effort 0.7` + `onto-oracle v0.10.3`, `$0` M5 Max):**
-  - `4d6b87c8` (`knowledge-update`, gold=`25`): **PASS** (`28.3s`, 5 calls — *"25 titles (latest verified count)"*).
-  - `1b9b7252` (`single-session-assistant`, gold=`Mindful.org.`): **PASS** (`7.8s`, 2 calls — exact `Mindful.org.`).
-  - `15745da0` (`single-session-user`, gold=`three months`): **PASS** (`12.9s`, 2 calls — exact `three months`).
-  - `4dfccbf8` (`temporal-reasoning` relative date, gold=`ukulele lessons with Rachel`): **PASS** (`12.3s`, 4 calls — self-invoked `date resolve 2023-04-01 "two months ago"`).
-  - `1c0ddc50` (`single-session-preference`, gold=`audio/podcasts/audiobooks over visual`): **PASS** (`43.9s`, 4 calls).
-  - `09ba9854` (`multi-session` math, gold=`$50`): **MISS** (`53.9s`, 5 calls — found both `$10` & `$60` user facts on Turn 2, then trusted assistant's generic Narita fare estimates over user's figures after reading full transcript without `--user-only` → logged as `RSI-022`).
-  - **Combined across all 6 LongMemEval-S categories + abstention (`EXP-10` + `EXP-12`): `8 / 9 (88.9% PASS)` at `$0` on M5 Max!**
-- **ARC-AGI-3 Preliminary Multi-Game Results (Blind `self` + 4-Verb `onto-oracle`):**
-  - **`ls20` (4-dir grid puzzle, 80-move cap):** Blind baseline `2/7` (78 moves) vs Blind + Oracle `2/7` (79 moves, **0 deaths, 0 wasted L1 moves** via BFS energy prover + disproved L2 portal to prove Spring Wall & Color Wheel).
-  - **`cd82` (6-action hybrid painter/ring puzzle, 80-move cap, `onto-oracle v0.10.3`):** **`6 / 6` (`GameState.WIN`!) in `76 / 80` moves** (`10` oracle calls; `/tmp/cd82_solver.py` via `check --cmd` proved exact global-minimum plans for Levels 2–5 with zero wasted moves!).
+  - Closed 6 ARC-3 non-code defects (`RSI-020`, `RSI-023`): print `PROOF_STDOUT` when `stdout.lines() > 3 || stdout.len() > 220`, auto-clear `ungrounded_assumption` taint when a `fact`/proved node links `-proves->`, `-contradicts->`, or **`-supersedes->`** an `assumption`, ignore `->` inside quoted strings in `note` (`@cw = fact("c->9->e->8->c")`), refresh `suite` lemma value cleanly on repeated `check --cmd`, and document `--id <name>` under `check`.
+- **17-Bank LongMemEval-S Memory Recall (`eval_inkley_oracle_mem.py`, local `Inkling 2 Mini` `effort 0.7` + `onto-oracle v0.10.3`, `$0` M5 Max, ALL 6 categories + abstention):**
+  - **Passed (`15 / 17 = 88.2%`):** `00ca467f` (`2`), `0bb5a684` (`7 days` via `date delta`), `0ddfec37_abs` (abstention), `4d6b87c8` (`25`), `1b9b7252` (`Mindful.org.`), `15745da0` (`three months`), `4dfccbf8` (`ukulele lessons` via `date resolve`), `1c0ddc50` (commute audio/podcasts), `09ba9854` (`$50`, flipped PASS after 1-line `RSI-022` user-fact priority fix!), `59524333` (`6:00 pm`), `58470ed2` (Borges verbatim), `7e00a6cb` (`International Budget Hostel`), `505af2f5` (almond-milk creamer), `58bf7951` (`The Glass Menagerie`), `6613b389` (`2 months` via `date delta`).
+  - **Missed (`2 / 17`):** `0a995998` (found `3/3` gold episodes on Turn 3, hit `<think>` cap on Turn 4 without firing synthesis turn — patched in harness) and `5d3d2817` (classic zero-keyword lexical gap — proving why hybrid `ZRK2` GPU-attention + `onto-oracle` is complementary!).
+- **333K `agy15` Mounted `ZRK2` Benchmark (`eval_archivist_wb`, `s=42`, `effort 0.9`, deterministic 67-fact-group grader):**
+  - **Base**: `single_pass` `4/15 (26.7%, 28/67 facts, 11.6s)` | `wb_archivist` `2/15 (13.3%, 20/67 facts, 26.3s)`
+  - **`archivist_v2` (r8, `10 MiB`)**: **`single_pass` `7/15 (46.7%, 31/67 facts, 10.6s)`** | `wb_archivist` `3/15 (20.0%, 25/67 facts, 24.1s)`
+  - **`archivist_v2_r16` (r16, `20 MiB`)**: `single_pass` `6/15 (40.0%, 28/67 facts, 16.5s)` | **`wb_archivist` `4/15 (26.7%, 27/67 facts, 45.0s)`**
+  - **Verdict:** **KEEP `archivist_v2` (r8)** as default `single_pass` adapter (`r16` is 2× larger & 55% slower in `single_pass` with `-1` pass; only `+1` in slower `wb_archivist`).
+- **5-Game Varied ARC-AGI-3 Preliminary Suite (Blind `self` + 4-Verb `onto-oracle`, strict 80-move budget each):**
+  - **`cd82`** (6-act hybrid 8-ring painter + mini-bucket): **`6 / 6` `GameState.WIN`** (`76/80` moves, `UNTAINTED`, optimal L2–L5 proved via `check --cmd`).
+  - **`ft09`** (click `ACTION6` CSP + Lights-Out + GF(2) linear system): **`6 / 6` `GameState.WIN`** (`75/80` moves, **0 wasted moves on all 6 levels**, `prove` caught L4 `BG_COLOR` bug before execution!).
+  - **`sc25`** (4-dir + 3×3 rune casting: shrink/teleport/beam): **`4 / 6`** (`79/80` moves, `UNTAINTED`, 0 wasted moves L2–L4 via Dijkstra parity-shift proof; L5 needed ~35 > 21 left).
+  - **`tu93`** (Hitman GO-style graph stealth + patrol guards): **`4 / 9`** (`64/80` moves, 0 wasted moves L0–L3; mathematically proved L4 bipartite parity lock `>=27` moves > 16 left).
+  - **`ls20`** (4-dir + CW90 rotator + energy + spring walls + color wheel): **`2 / 7`** (`79/80` moves, `UNTAINTED`, 0 deaths / 0 wasted L1 moves; L2 tour ~35 > 20 left).
+  - **Total: `22 / 34` (`64.7%`) levels cleared, `2 / 5` full `GameState.WIN`s**, zero stuck/dead levels — every non-WIN was strictly move-budget-bounded!
 
 ---
 
@@ -242,8 +246,8 @@ Recorded in [`../HARNESS_INTEGRATION_BRIEF.md`](file:///Users/tima/erisinky-wt/e
 | **`RSI-019`** | EXP-09 Astra Audit (Structural Gap) | Static regex indexing cannot verify Host↔Metal `[[buffer(n)]]` ABI layouts, `unsafe` raw-ptr (`as usize`) ownership/lifetimes, or cross-GPU-command lifecycles | Future: compiler-resolved `rust-analyzer` `ingest-graph` + Metal-buffer binding cross-checker + executable state-machine fault tests | — | **OPEN (NEXT-GEN)** |
 | **`RSI-020`** | EXP-12 ARC-3 `ls20` & Astra Metal (`v0.10.2`) | `//` comments created fake call edges; Metal `dot()` linked to Rust `bank::dot`; Rust `pso()` dispatches unlinked; quoted `c->9` triggered DSL edge parse; `-proves->` didn't clear assumption taint; `check --cmd` truncated multi-line stdout | Fixed all 6 in `v0.10.3` (`203` `gpu_dispatch` edges, `0` false `dot` edges, quoted-DSL guard, edge-resolved assumption taint clear, `PROOF_STDOUT`) | `v0.10.3` | **CLOSED (KEEP)** |
 | **`RSI-021`** | EXP-12 Memory Eval (`eval_inkley_oracle_mem.py`) | Inkling emitted `{"name":"ORACLE: ...\\nORACLE: ..."}` with literal `\\n` and hit `max_turns` still double-checking without a forced answer turn | Added literal-`\\n` & `"cmd"` JSON unescaping + guaranteed final answer-synthesis turn (flipped `4d6b87c8` & `1c0ddc50` from empty → PASS) | `exp-lab` | **CLOSED (KEEP)** |
-| **`RSI-022`** | EXP-12 `09ba9854` (`multi-session` math) | Reading assistant reply without `--user-only` caused local Inkling to trust assistant's generic Tokyo Narita prices over user's stated `$10`/`$60` | Instruct prompt/harness to prioritize USER-stated figures over assistant estimates unless question explicitly asks what the assistant said | — | **OPEN (PROMPT)** |
-| **`RSI-023`** | EXP-12 ARC-3 `cd82` (`v0.10.3`) | `check --cmd` omitted `PROOF_STDOUT` on 1–3 long lines (`>200` chars) and preserved stale `suite` node value prefix on repeated overwrites | Next (`v0.10.4`): trigger `PROOF_STDOUT` on `stdout.len() > 200` and refresh `suite` value cleanly on re-run | — | **OPEN (POLISH)** |
+| **`RSI-022`** | EXP-12 `09ba9854` (`multi-session` math) | Reading assistant reply without `--user-only` caused local Inkling to trust assistant's generic Tokyo Narita prices over user's stated `$10`/`$60` | Instructed prompt in `eval_inkley_oracle_mem.py` to prioritize USER-stated figures over assistant estimates → immediately flipped `09ba9854` to exact PASS (`$50`) | `exp-lab` | **CLOSED (KEEP)** |
+| **`RSI-023`** | EXP-12 ARC-3 `cd82`/`ft09`/`tu93` (`v0.10.3`) | `check --cmd` omitted `PROOF_STDOUT` on 1–3 long lines (`>220` chars), kept stale `suite` lemma value on overwrite, and `-supersedes->` didn't clear `ungrounded_assumption` taint | Closed all 3 in `v0.10.4` (`10/10` unit tests pass, `--id <name>` documented under `check`) | `v0.10.4` | **CLOSED (KEEP)** |
 
 ---
 

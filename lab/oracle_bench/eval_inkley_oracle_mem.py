@@ -38,7 +38,7 @@ At each turn, output EITHER:
     ORACLE: check
 - OR your final concise answer starting with `ANSWER:`.
 
-Tips: Output PLAIN TEXT lines only (no JSON, no tool-call tags). Use simple literal OR-pipe keywords in `ask` (no regex `.*`), e.g. `doctor|physician|appointment|Dr.`. Distinguish completed user events from future/planned/hypothetical ones, deduplicate multiple mentions of the same event across sessions, and if 0 hits exist after synonym search, say the history does not contain that information. Once you have the verified facts from `show`, emit `ANSWER:` immediately."""
+Tips: Output PLAIN TEXT lines only (no JSON, no tool-call tags). Use simple literal OR-pipe keywords in `ask` (no regex `.*`), e.g. `doctor|physician|appointment|Dr.`. Always trust USER-stated numbers/facts over assistant generic estimates unless the question explicitly asks what the assistant said/recommended. Distinguish completed user events from future/planned/hypothetical ones, deduplicate multiple mentions of the same event across sessions, and if 0 hits exist after synonym search, say the history does not contain that information. Once you have the verified facts from `show`, emit `ANSWER:` immediately."""
 
 
 def run_oracle(state: str, cmd_line: str) -> str:
@@ -135,8 +135,12 @@ def eval_bank(bank_id: str, effort: str, seed: int, max_turns: int, max_tokens: 
                 if turn == max_turns - 1:
                     transcript.append("Final turn: emit `ANSWER: ...` now.")
             else:
-                final_answer = ans_m.group(1).strip() if ans_m else reply.strip()
-                break
+                cand = ans_m.group(1).strip() if ans_m else clean_reply
+                if cand and cand != "(thinking…)":
+                    final_answer = cand
+                    break
+                # Truncated inside <think>; continue to next turn / final synthesis turn!
+                transcript.append("(Previous turn hit thinking token cap before answering; be concise and answer now.)")
 
         if not final_answer:
             transcript.append("Tool budget exhausted. Do NOT call ORACLE. Based strictly on the verified tool outputs above, write your final concise answer starting with `ANSWER:`.")

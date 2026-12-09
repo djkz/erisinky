@@ -18,7 +18,7 @@ use store::{Anchor, Edge, Node, OntologyGraph, SearchLog, VaultLock};
 
 fn usage() {
     eprintln!(
-        "onto-oracle v0.10.3 — Lean 4-Verb Semantic-Ontology & Proof Engine\n\n\
+        "onto-oracle v0.10.4 — Lean 4-Verb Semantic-Ontology & Proof Engine\n\n\
 USAGE:\n\
   onto-oracle [--state|-s <file>] <command> [args...]   (or set ONTO_STATE=<file>)\n\n\
 LEAN 4-VERB API (recommended — complexity stays inside the engine):\n\
@@ -26,7 +26,7 @@ LEAN 4-VERB API (recommended — complexity stays inside the engine):\n\
   ask <query_or_target> [--budget N]\n\
                                    Auto-route: file/symbol -> <600t worker packet + blast + KV mount; memory -> `--user-only` search + ZERO_HITS proof; `locks`/`timeline`/`latest`\n\
   note <dsl_or_stdin>              Record grounded facts/constraints/assumptions/bugs/edits/edges via inline DSL (`@id = kind(\"v\", file:L#)`, `@a -rel-> @b`)\n\
-  check [--cmd \"<shell>\"] [--expect-red] [--mutate <file>] [--reprove] [--repo <dir>]\n\
+  check [--cmd \"<shell>\"] [--id <name>] [--expect-red] [--mutate <file>] [--reprove] [--repo <dir>]\n\
                                    Run/re-run proofs or boundary mutator, auto-rescan disk tree, and bubble full Verification Receipt (SPEC, PROOF, NEW_APP_IMPORTS, DROPPED_P2P, SYNC_DRIFT, TAINT)\n\n\
 ADVANCED / PLUMBING COMMANDS:\n\
   status                           1-line vault dashboard (anchors, working, open, stale, assumptions, mutants, proofs)\n\
@@ -1696,7 +1696,7 @@ fn cmd_prove(
         }
     } else if ok {
         let m = if stdout.is_empty() { "OK".to_string() } else { tail_lines(&stdout, 3) };
-        if stdout.lines().count() > 3 {
+        if stdout.lines().count() > 3 || stdout.len() > 220 {
             let preview: Vec<&str> = stdout.lines().take(36).collect();
             println!("PROOF_STDOUT ({} lines):\n{}", stdout.lines().count(), preview.join("\n"));
         }
@@ -1783,6 +1783,9 @@ fn cmd_prove(
         });
         entry.status = status.clone();
         entry.proof = pmsg;
+        if entry.kind == "lemma" {
+            entry.value = msg.clone();
+        }
         println!("{status} [{tid}]: {msg}");
     }
     Ok(())
@@ -1943,7 +1946,7 @@ fn compute_receipt(g: &OntologyGraph, explicit_repo: Option<&str>) -> ReceiptRep
         if n.kind == "assumption" {
             let resolved_by_edge = g.edges.iter().any(|e| {
                 e.dst == n.id
-                    && matches!(e.rel.as_str(), "proves" | "contradicts")
+                    && matches!(e.rel.as_str(), "proves" | "contradicts" | "supersedes")
                     && g.nodes
                         .get(&e.src)
                         .map(|s| s.kind == "fact" || matches!(s.status.as_str(), "PROVED" | "VERIFIED"))
