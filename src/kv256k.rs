@@ -521,6 +521,7 @@ struct OptArena {
     ver_topk_cand: u32,
     ver_fout: u32,
     ver_fout_h: u32,
+    ver_xsum: u32,
     // B=1 streaming matvec fast-path scratch (disjoint/phase-aliased with batched buffers)
     b1_cat: [u32; 4],
     b1_ctrlg: [u32; 4],
@@ -601,6 +602,7 @@ impl OptArena {
         d.xgh = take(&mut of, cap * TOPK * E / 2);
         d.yd = d.xgh; // xgh is dead before moe_down writes yd
         d.ffn_y = if need_chunk_y { take(&mut of, cap * E) } else { 0 };
+        d.ver_xsum = take(&mut of, 8 * (E / 32));
         d.gain_o[3] = ffn_gain_o;
         d.gh[3] = ffn_gh;
 
@@ -4964,7 +4966,7 @@ impl<'a> Kv256kPool<'a> {
                 aw_off: da.aw, ind_off: da.ind, tiles_off: da.tl[0],
                 gu_y: (FF / 8) as u32, dn_y: (E / 16) as u32,
                 ctr: 12, pad0: moe_eff.pack(), pad1: moe_eff.pack_renorm(),
-                wscale: self.eng.wscale, pad2: 0, pad3: 0, pad4: 0,
+                wscale: self.eng.wscale, pad2: da.ver_xsum, pad3: 0, pad4: 0,
             };
             e.buf(&self.eng.ctr, 0, 8);
             enc_go(self.eng, e, skip, C_TOPK, "k_router_topk_route_verify", &ra, (32, 1, 1), 128);
@@ -4975,7 +4977,7 @@ impl<'a> Kv256kPool<'a> {
                     wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es,
                     xh_off: da.fh, tiles_off: da.tl[0], ntiles_off: da.ind,
                     out_off: da.acth, ldo: da.perm,
-                    situ: 1, aw_off: da.aw, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
+                    situ: da.ver_xsum, aw_off: da.aw, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
                 };
                 e.pso(&self.eng.gpu.pso("k_moe_u_gu_p"));
                 e.bytes(&g, 5);

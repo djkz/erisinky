@@ -356,7 +356,7 @@ pub struct BArena {
     xh: [u32; 3], agh: u32, xgh: u32, acth: u32, cath: [u32; 4], gh: [u32; 4],
     tl: [u32; NTC], tl2: u32, ind: u32, aw: u32, fh: u32, sk: u32, sv: u32,
     wo_y: u32, ffn_y: u32, rlog: u32, sel: u32, perm: u32, inv: u32, tiles: u32, ntiles: u32, act: u32, yd: u32, plora_tmp: u32,
-    ver_part: u32, ver_lm_slice: u32, ver_topk: u32, ver_topk_cand: u32, ver_fout: u32, ver_fout_h: u32,
+    ver_part: u32, ver_lm_slice: u32, ver_topk: u32, ver_topk_cand: u32, ver_fout: u32, ver_fout_h: u32, ver_xsum: u32,
     end: u32,
     /// tokens this layout was sized for (0: no batch arena allocated)
     cap: usize,
@@ -401,6 +401,7 @@ impl BArena {
         b.ver_topk_cand = take(8 * 2048);
         b.ver_fout = take(8 * E);
         b.ver_fout_h = take(8 * E / 2);
+        b.ver_xsum = take(8 * (E / 32));
         b.end = o;
         b
     }
@@ -4954,7 +4955,7 @@ impl Engine {
             aw_off: b.aw, ind_off: b.ind, tiles_off: b.tl[0],
             gu_y: (FF / 8) as u32, dn_y: (E / 16) as u32,
             ctr: 12, pad0: moe_eff.pack(), pad1: moe_eff.pack_renorm() | ((self.moe_sticky_eps_u8.get() as u32) << 24),
-            wscale: self.wscale, pad2: 0, pad3: 0, pad4: 0,
+            wscale: self.wscale, pad2: b.ver_xsum, pad3: 0, pad4: 0,
         };
         e.buf(&self.ctr, 0, 8);
         self.go(e, C_TOPK, "k_router_topk_route_verify", &ra, (32, 1, 1), 128);
@@ -4965,7 +4966,7 @@ impl Engine {
                 wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es,
                 xh_off: b.fh, tiles_off: b.tl[0], ntiles_off: b.ind,
                 out_off: b.acth, ldo: b.perm,
-                situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                situ: b.ver_xsum, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
             };
             e.pso(&self.gpu.pso("k_moe_u_gu_p"));
             e.bytes(&g, 5);

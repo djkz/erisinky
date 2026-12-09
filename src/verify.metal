@@ -4501,6 +4501,15 @@ kernel void k_router_topk_route_verify(device const uchar * PB [[buffer(1)]], de
     device const ushort * wp = (device const ushort *) (PB + a.w_off) + (ulong) row * E;
     device const half * X = (device const half *) (A + a.xh_off);
 
+    // Precompute exact Q4_K 32-element FP16 activation block sums once per token (0 extra dispatches, 2,304 B).
+    // Uses identical pairwise tree order as UGUP_ACC so Q4_K gate/up stays 0.000000 bit-exact.
+    if (a.pad2 != 0u && tg < T && tid < E / 32u) {
+        device const half4 * x = (device const half4 *) (X + (ulong) tg * E + tid * 32u);
+        const float4 z = ((float4(x[0]) + float4(x[1])) + (float4(x[2]) + float4(x[3])))
+                       + ((float4(x[4]) + float4(x[5])) + (float4(x[6]) + float4(x[7])));
+        A[a.pad2 + tg * (E / 32u) + tid] = (z.x + z.y) + (z.z + z.w);
+    }
+
     float s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, s6 = 0, s7 = 0;
     const uint t1 = min(1u, T - 1u), t2 = min(2u, T - 1u), t3 = min(3u, T - 1u);
     const uint t4 = min(4u, T - 1u), t5 = min(5u, T - 1u), t6 = min(6u, T - 1u), t7 = min(7u, T - 1u);
@@ -4814,14 +4823,12 @@ kernel void k_router_topk_route_verify(device const uchar * PB [[buffer(1)]], de
     const float4 x4 = float4(xp[4]), x5 = float4(xp[5]), x6 = float4(xp[6]), x7 = float4(xp[7]); \
     const float slo = ((dot(x0, float4(l0)) + dot(x1, float4(l1))) + (dot(x2, float4(l2)) + dot(x3, float4(l3)))) \
                     + ((dot(x4, float4(l4)) + dot(x5, float4(l5))) + (dot(x6, float4(l6)) + dot(x7, float4(l7)))); \
-    const float4 s4lo = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7)); \
-    const float sxlo = (s4lo.x + s4lo.y) + (s4lo.z + s4lo.w); \
+    const float sxlo = xsum[tok_id[(ti)] * (E / 32u) + xoff / 32u]; \
     const float4 y0 = float4(xp[8]),  y1 = float4(xp[9]),  y2 = float4(xp[10]), y3 = float4(xp[11]); \
     const float4 y4 = float4(xp[12]), y5 = float4(xp[13]), y6 = float4(xp[14]), y7 = float4(xp[15]); \
     const float shi = ((dot(y0, float4(h0)) + dot(y1, float4(h1))) + (dot(y2, float4(h2)) + dot(y3, float4(h3)))) \
                     + ((dot(y4, float4(h4)) + dot(y5, float4(h5))) + (dot(y6, float4(h6)) + dot(y7, float4(h7)))); \
-    const float4 s4hi = ((y0 + y1) + (y2 + y3)) + ((y4 + y5) + (y6 + y7)); \
-    const float sxhi = (s4hi.x + s4hi.y) + (s4hi.z + s4hi.w); \
+    const float sxhi = xsum[tok_id[(ti)] * (E / 32u) + xoff / 32u + 1u]; \
     (acc_v) = precise::fma(1.0f, fma(slo, df0, -sxlo * mf0) + fma(shi, df1, -sxhi * mf1), (acc_v)); \
 } while (0)
 
@@ -4853,6 +4860,7 @@ kernel void k_moe_u_gu_p(device const uchar * W [[buffer(0)]], device float * A 
     const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
     device const block_q4_K * b = (device const block_q4_K *) (W + ebase + (ulong) wrow * a.row_bytes);
     device const half * X = (device const half *) (A + a.xh_off);
+    device const float * xsum = A + a.situ;
     device const uint * perm = (device const uint *) (A + a.ldo);
     device half * act = (device half *) (A + a.out_off);
 
@@ -4999,22 +5007,52 @@ kernel void k_moe_u_gu_p(device const uchar * W [[buffer(0)]], device float * A 
             }
             UGUP_STORE(0u, s0); UGUP_STORE(1u, s1); UGUP_STORE(2u, s2); UGUP_STORE(3u, s3);
         }
-    } else {
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
-        const uint t5 = min(5u, cnt - 1u), t6 = min(6u, cnt - 1u), t7 = min(7u, cnt - 1u);
+    } else if (cnt == 5u) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (uint ib = 0u; ib < nb; ib++, b++) {
+            float hd_c, hm_c; uint3 sc3_c; uint4 qa_c, qb_c;
+            UGUP_PRELOAD(b, hd_c, hm_c, sc3_c, qa_c, qb_c);
+            UGUP_UNPACK(hd_c, hm_c, sc3_c, qa_c, qb_c);
+            UGUP_ACC(0u, s0); UGUP_ACC(1u, s1); UGUP_ACC(2u, s2); UGUP_ACC(3u, s3); UGUP_ACC(4u, s4);
+        }
+        UGUP_STORE(0u, s0); UGUP_STORE(1u, s1); UGUP_STORE(2u, s2); UGUP_STORE(3u, s3); UGUP_STORE(4u, s4);
+    } else if (cnt == 6u) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f;
         #pragma clang loop unroll(disable)
         for (uint ib = 0u; ib < nb; ib++, b++) {
             float hd_c, hm_c; uint3 sc3_c; uint4 qa_c, qb_c;
             UGUP_PRELOAD(b, hd_c, hm_c, sc3_c, qa_c, qb_c);
             UGUP_UNPACK(hd_c, hm_c, sc3_c, qa_c, qb_c);
             UGUP_ACC(0u, s0); UGUP_ACC(1u, s1); UGUP_ACC(2u, s2); UGUP_ACC(3u, s3);
-            UGUP_ACC(4u, s4); UGUP_ACC(t5, s5); UGUP_ACC(t6, s6); UGUP_ACC(t7, s7);
+            UGUP_ACC(4u, s4); UGUP_ACC(5u, s5);
         }
         UGUP_STORE(0u, s0); UGUP_STORE(1u, s1); UGUP_STORE(2u, s2); UGUP_STORE(3u, s3);
-        UGUP_STORE(4u, s4);
-        if (cnt > 5u) UGUP_STORE(5u, s5);
-        if (cnt > 6u) UGUP_STORE(6u, s6);
-        if (cnt > 7u) UGUP_STORE(7u, s7);
+        UGUP_STORE(4u, s4); UGUP_STORE(5u, s5);
+    } else if (cnt == 7u) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (uint ib = 0u; ib < nb; ib++, b++) {
+            float hd_c, hm_c; uint3 sc3_c; uint4 qa_c, qb_c;
+            UGUP_PRELOAD(b, hd_c, hm_c, sc3_c, qa_c, qb_c);
+            UGUP_UNPACK(hd_c, hm_c, sc3_c, qa_c, qb_c);
+            UGUP_ACC(0u, s0); UGUP_ACC(1u, s1); UGUP_ACC(2u, s2); UGUP_ACC(3u, s3);
+            UGUP_ACC(4u, s4); UGUP_ACC(5u, s5); UGUP_ACC(6u, s6);
+        }
+        UGUP_STORE(0u, s0); UGUP_STORE(1u, s1); UGUP_STORE(2u, s2); UGUP_STORE(3u, s3);
+        UGUP_STORE(4u, s4); UGUP_STORE(5u, s5); UGUP_STORE(6u, s6);
+    } else {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (uint ib = 0u; ib < nb; ib++, b++) {
+            float hd_c, hm_c; uint3 sc3_c; uint4 qa_c, qb_c;
+            UGUP_PRELOAD(b, hd_c, hm_c, sc3_c, qa_c, qb_c);
+            UGUP_UNPACK(hd_c, hm_c, sc3_c, qa_c, qb_c);
+            UGUP_ACC(0u, s0); UGUP_ACC(1u, s1); UGUP_ACC(2u, s2); UGUP_ACC(3u, s3);
+            UGUP_ACC(4u, s4); UGUP_ACC(5u, s5); UGUP_ACC(6u, s6); UGUP_ACC(7u, s7);
+        }
+        UGUP_STORE(0u, s0); UGUP_STORE(1u, s1); UGUP_STORE(2u, s2); UGUP_STORE(3u, s3);
+        UGUP_STORE(4u, s4); UGUP_STORE(5u, s5); UGUP_STORE(6u, s6); UGUP_STORE(7u, s7);
     }
 }
 #undef UGUP_PRELOAD
