@@ -623,6 +623,21 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
     // ---- barrier-free per-simdgroup online softmax over 8-key blocks (4 lanes per key for the scores)
     const ushort kk = lane / 4, pp = lane % 4;
     float m[3] = {-INFINITY, -INFINITY, -INFINITY}, l[3] = {0, 0, 0};
+    float l_ref[3] = {0, 0, 0}, err_num[3] = {0, 0, 0};
+    const bool vskip_rel = (a.pad == 2u || a.pad == 4u);
+    const bool vskip_renorm = (a.pad == 4u);
+    const bool vskip_cert = (a.pad == 3u);
+    if (vskip_rel || vskip_cert) {
+        const float inv_s = vskip_cert ? (1.0f / float(4u * max(a.nsplit - 1u, 1u))) : 1.0f;
+        for (int h = 0; h < 3; h++) {
+            device const float * Pl = A + a.part_off + ((g * 3u + h) * a.nsplit + (a.nsplit - 1u)) * (HD + 2u);
+            const float ml = Pl[0], ll = Pl[1];
+            const float m0 = max(0.0f, ml);
+            m[h] = m0;
+            const float lloc = exp(-m0) + (ml == -INFINITY ? 0.0f : ll * exp(ml - m0));
+            l_ref[h] = lloc * inv_s;
+        }
+    }
     float4 o[3] = {0, 0, 0};
     float4 rl[3];
     for (int h = 0; h < 3; h++) rl[h] = *(threadgroup const float4 *) (&rs[h][pp * 4]);
@@ -660,7 +675,7 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
             const float4 bb = *(device const float4 *) (relb + d * NREL + pp * 4);
             for (int h = 0; h < 3; h++) acc[h] += dot(rl[h], bb);
         }
-        if (a.lastbias != 0.0f && j == a.nkeys - 1) for (int h = 0; h < 3; h++) acc[h] += a.lastbias * 0.25f;
+        if (!(vskip_rel || vskip_cert) && a.lastbias != 0.0f && j == a.nkeys - 1) for (int h = 0; h < 3; h++) acc[h] += a.lastbias * 0.25f;
         float pr[3], sc_[3];
         for (int h = 0; h < 3; h++) {
             float t = acc[h];
@@ -672,24 +687,84 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
             l[h] = l[h] * sc_[h] + simd_sum(pr[h]) * 0.25f;
             m[h] = mx;
             o[h] *= sc_[h];
+            if (vskip_rel || vskip_cert) l_ref[h] *= sc_[h];
+            if (vskip_cert) err_num[h] *= sc_[h];
         }
 #ifdef KV8
         // each stored value vector's scale goes into its key's probability (the token's own vector is already scaled)
         { const float vsc = (p == a.pos) ? 1.0f : kv_vscale(KV + a.v_base + KVROW(g, idx)); for (int h = 0; h < 3; h++) pr[h] *= vsc; }
 #endif
-        // V: lane owns dims [4*lane, 4*lane+4); 8 keys of this block
-        for (ushort q = 0; q < 8; q++) {
-            const uint jq = jb + q;
-            if (jq >= j1) break;
-            const uint pq = a.first_pos + jq;
-            const uint iq = KVIDX(pq);
-            const float4 v = (pq == a.pos) ? *(threadgroup const float4 *) (&vc[lane * 4])
+        if (vskip_rel) {
+            const float tau = a.lastbias;
+            const bool keep_k = valid && (
+                (pr[0] > tau * (l[0] + l_ref[0])) ||
+                (pr[1] > tau * (l[1] + l_ref[1])) ||
+                (pr[2] > tau * (l[2] + l_ref[2]))
+            );
+            if (vskip_renorm) {
+                for (int h = 0; h < 3; h++) {
+                    const float dropped = (valid && !keep_k) ? pr[h] : 0.0f;
+                    l[h] -= simd_sum(dropped) * 0.25f;
+                }
+            }
+            uint kmask = (uint) (simd_vote::vote_t) simd_ballot(pp == 0u && keep_k);
+            while (kmask != 0u) {
+                const ushort bit = ctz(kmask);
+                kmask &= kmask - 1u;
+                const ushort q = bit >> 2;
+                const uint jq = jb + q;
+                const uint pq = a.first_pos + jq;
+                const uint iq = KVIDX(pq);
+                const float4 v =
 #ifdef KV8
-                                           : float4(char4(*(device const packed_char4 *) (KV + a.v_base + KVROW(g, iq) + lane * 4)));
+                    float4(char4(*(device const packed_char4 *) (KV + a.v_base + KVROW(g, iq) + lane * 4)));
 #else
-                                           : float4(*(device const half4 *) (KV + a.v_base + KVROW(g, iq) + lane * 4));
+                    float4(*(device const half4 *) (KV + a.v_base + KVROW(g, iq) + lane * 4));
 #endif
-            for (int h = 0; h < 3; h++) o[h] += simd_shuffle(pr[h], q * 4) * v;
+                for (int h = 0; h < 3; h++) o[h] += simd_shuffle(pr[h], q * 4) * v;
+            }
+        } else if (vskip_cert) {
+            const float eps = a.lastbias;
+            const float vmax_arch = 11.3137085f; // sqrt(HD=128) guaranteed by RMS-norm on V
+            for (ushort q = 0; q < 8; q++) {
+                const uint jq = jb + q;
+                if (jq >= j1) break;
+                const float p0 = simd_shuffle(pr[0], q * 4);
+                const float p1 = simd_shuffle(pr[1], q * 4);
+                const float p2 = simd_shuffle(pr[2], q * 4);
+                if ((err_num[0] + p0 * vmax_arch <= eps * (l[0] + l_ref[0])) &&
+                    (err_num[1] + p1 * vmax_arch <= eps * (l[1] + l_ref[1])) &&
+                    (err_num[2] + p2 * vmax_arch <= eps * (l[2] + l_ref[2]))) {
+                    err_num[0] += p0 * vmax_arch;
+                    err_num[1] += p1 * vmax_arch;
+                    err_num[2] += p2 * vmax_arch;
+                    continue;
+                }
+                const uint pq = a.first_pos + jq;
+                const uint iq = KVIDX(pq);
+                const float4 v =
+#ifdef KV8
+                    float4(char4(*(device const packed_char4 *) (KV + a.v_base + KVROW(g, iq) + lane * 4)));
+#else
+                    float4(*(device const half4 *) (KV + a.v_base + KVROW(g, iq) + lane * 4));
+#endif
+                o[0] += p0 * v; o[1] += p1 * v; o[2] += p2 * v;
+            }
+        } else {
+            // V: lane owns dims [4*lane, 4*lane+4); 8 keys of this block
+            for (ushort q = 0; q < 8; q++) {
+                const uint jq = jb + q;
+                if (jq >= j1) break;
+                const uint pq = a.first_pos + jq;
+                const uint iq = KVIDX(pq);
+                const float4 v = (pq == a.pos) ? *(threadgroup const float4 *) (&vc[lane * 4])
+#ifdef KV8
+                                               : float4(char4(*(device const packed_char4 *) (KV + a.v_base + KVROW(g, iq) + lane * 4)));
+#else
+                                               : float4(*(device const half4 *) (KV + a.v_base + KVROW(g, iq) + lane * 4));
+#endif
+                for (int h = 0; h < 3; h++) o[h] += simd_shuffle(pr[h], q * 4) * v;
+            }
         }
     }
     // ---- merge the 4 simdgroups' partial softmax states

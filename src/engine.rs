@@ -711,6 +711,8 @@ pub struct Engine {
     pub amateur_coda_moe: std::cell::Cell<Option<VerifyMoeOpt>>,
     /// Opt-in: when `n_pass_override == 2`, read/write `slot_of(2, ip)` on pass 1 (matches 3-pass Pass-2 `.ikv` KV!).
     pub use_pass2_slot_for_2p: std::cell::Cell<bool>,
+    /// Opt-in Local-1024 Pre-Pass + Per-Key `simd_ballot` Zero-V-Load Skipping threshold (`0.0` = exact off).
+    pub vskip_tau: std::cell::Cell<f32>,
     /// Opt-in Warm-Start 2-Pass (`WS2P-P0`): skip Pass 0, warm-start `(b0_p0, b1_p0)` from `prelude` (zero-weight or P0-Bridge),
     /// then run FULL Pass 1 (`slot_of(1)`) + Pass 2 (`slot_of(2)`) + Coda (36 visits, 100% `.ikv` & DSpark tap compatible!).
     pub skip_pass0: std::cell::Cell<bool>,
@@ -932,6 +934,7 @@ impl Engine {
             per_pass_moe: std::cell::Cell::new(None),
             skip_visit_mask: std::cell::Cell::new(0), skip_moe_mask: std::cell::Cell::new(0),
             per_stage_moe: std::cell::Cell::new(None), amateur_coda_moe: std::cell::Cell::new(None), use_pass2_slot_for_2p: std::cell::Cell::new(false),
+            vskip_tau: std::cell::Cell::new(std::env::var("INK_VSKIP_TAU").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)),
             skip_pass0: std::cell::Cell::new(false),
             stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
@@ -3414,6 +3417,7 @@ impl Engine {
             kconv_w: l.k_conv, vconv_w: l.v_conv, qclip_w: l.q_clip, relclip_w: l.rel_clip, relbias_w: l.rel_bias, tau,
             ctr: 0, gate_off: ar.gate, out_off: ar.attn_g, gstr: kcap * HD as u32, istr: HD as u32, ..Default::default()
         };
+        let mut used_vskip = false;
         let nsplit;
         if self.tier_on() {
             // disk tier: the keys older than the hot ring come from the file (staged in chunks, each its own dispatch writing
@@ -3456,17 +3460,48 @@ impl Engine {
             self.go(e, C_ATTN, "k_attn", &a, (n2, NKV, 1), 128);
             nsplit = n1 + n2;
         } else {
-            // ---- attention (split-K) with the split combine + output gate fused into the last split per kv group
+            // ---- attention (split-K) with optional Local-1024 Pre-Pass + Per-Key Zero-V-Load Skipping
+            static VSKIP_CERT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+            let cert_eps = *VSKIP_CERT.get_or_init(|| {
+                std::env::var("INK_VSKIP_CERT").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)
+            });
+            static VSKIP_RENORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let renorm = *VSKIP_RENORM.get_or_init(|| std::env::var("INK_VSKIP_RENORM").is_ok());
+            let tau = self.vskip_tau.get();
+            let (vs_mode, vs_param) = if tau > 0.0 { (if renorm { 4u32 } else { 2u32 }, tau) } else if cert_eps > 0.0 { (3u32, cert_eps) } else { (0u32, 0.0) };
             self.bind_kv(e, l.swa);
             let nkeys = if l.swa { (pos + 1).min(EXT) } else { pos + 1 };
-            let kps = Self::split_kps(nkeys);
-            nsplit = nkeys.div_ceil(kps);
-            let aa = AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32, kps: kps as u32, nsplit: nsplit as u32,
-                                pad: self.sep_comb as u32, ..base };
-            self.go(e, C_ATTN, "k_attn", &aa, (nsplit, NKV, 1), 128);
+            if !l.swa && vs_mode != 0 && nkeys > EXT + 1024 {
+                let n_loc = EXT;
+                let n_far = nkeys - n_loc;
+                let kps_f = Self::split_kps(n_far);
+                let nsp_f = n_far.div_ceil(kps_f);
+                nsplit = nsp_f + 1;
+                // Stage 1: Exact Local-1024 pre-pass (updates CS + stores current K/V + writes M_loc, L_loc into split nsp_f)
+                let a_loc = AttnArgs {
+                    nkeys: n_loc as u32, first_pos: n_far as u32, ring: 0,
+                    kps: n_loc as u32, nsplit: nsplit as u32, sp0: nsp_f as u32,
+                    noown: 0, pad: 1, ..base
+                };
+                self.go(e, C_ATTN, "k_attn", &a_loc, (1, NKV, 1), 128);
+                // Stage 2: Far splits [0..n_far) seeded with (M_loc, L_loc) -> per-key V-skipping (exact K, exact L!)
+                let a_far = AttnArgs {
+                    nkeys: n_far as u32, first_pos: 0, ring: 0,
+                    kps: kps_f as u32, nsplit: nsplit as u32, sp0: 0,
+                    noown: 1, pad: vs_mode, lastbias: vs_param, ..base
+                };
+                self.go(e, C_ATTN, "k_attn", &a_far, (nsp_f, NKV, 1), 128);
+                used_vskip = true;
+            } else {
+                let kps = Self::split_kps(nkeys);
+                nsplit = nkeys.div_ceil(kps);
+                let aa = AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32, kps: kps as u32, nsplit: nsplit as u32,
+                                    pad: self.sep_comb as u32, ..base };
+                self.go(e, C_ATTN, "k_attn", &aa, (nsplit, NKV, 1), 128);
+            }
         }
         let e = &cx.e;
-        if self.sep_comb || self.tier_on() || self.prune.borrow().is_some() {
+        if self.sep_comb || self.tier_on() || self.prune.borrow().is_some() || used_vskip {
             let ca = CombineArgs { part_off: ar.part, nsplit: nsplit as u32, gate_off: ar.gate, out_off: ar.attn_g };
             self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
         }
