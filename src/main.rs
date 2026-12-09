@@ -125,7 +125,7 @@ struct Opts {
     turbo: String, spec_relax: Option<f32>, spec_ears: Option<f32>, spec_typical: Option<(f32, f32)>, spec_min_p: Option<f32>,
     draft_temp: Option<f32>, moe_topk: Option<u8>, moe_budget: Option<u8>, moe_pin_k: Option<u8>,
     moe_mass: Option<u8>, moe_renorm_k2: Option<u8>, moe_renorm_damp: Option<u8>, moe_sticky: Option<f32>, dn_q4: bool, dn_q4_wht: bool,
-    ws_patch: String, n_pass: usize, ws5p: bool,
+    ws_patch: String, n_pass: usize, n_pass_set: bool, ws5p: bool,
     loop_cd: String, loop_cd_omega: f32, loop_cd_alpha: f32, loop_cd_pass: usize, loop_cd_no_coda: bool,
 }
 
@@ -149,7 +149,7 @@ fn parse() -> (String, Opts) {
                        turbo: String::new(), spec_relax: None, spec_ears: None, spec_typical: None, spec_min_p: None,
                        draft_temp: None, moe_topk: None, moe_budget: None, moe_pin_k: None,
                        moe_mass: None, moe_renorm_k2: None, moe_renorm_damp: None, moe_sticky: None, dn_q4: false, dn_q4_wht: false,
-                       ws_patch: String::new(), n_pass: engine::N_PASS, ws5p: false,
+                       ws_patch: String::new(), n_pass: engine::N_PASS, n_pass_set: false, ws5p: false,
                        loop_cd: "off".into(), loop_cd_omega: 0.5, loop_cd_alpha: 0.0, loop_cd_pass: 0, loop_cd_no_coda: false };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
@@ -196,7 +196,7 @@ fn parse() -> (String, Opts) {
             "--dn-q4" => o.dn_q4 = true,
             "--dn-q4-wht" => { o.dn_q4 = true; o.dn_q4_wht = true; }
             "--ws-patch" => { o.ws_patch = v(); o.spec_explicit = true; }
-            "--n-pass" => { o.n_pass = v().parse().expect("n-pass"); o.spec_explicit = true; }
+            "--n-pass" => { o.n_pass = v().parse().expect("n-pass"); o.n_pass_set = true; o.spec_explicit = true; }
             "--ws5p" => o.ws5p = true,
             "--loop-cd" | "--loopcd" => o.loop_cd = v(),
             "--loop-cd-omega" | "--loopcd-omega" => o.loop_cd_omega = v().parse().expect("loop-cd-omega"),
@@ -418,7 +418,7 @@ fn apply_turbo_opts(
         eng.moe_sticky_eps_u8.set(u);
     }
     if let Some(p) = pool { p.verify_moe = moe; }
-    eng.n_pass_override.set(o.n_pass.clamp(1, eng.max_passes));
+    if o.n_pass_set { eng.n_pass_override.set(o.n_pass.clamp(1, eng.max_passes)); }
     let resolved_default_patch = default_ws_patch.map(|dp| {
         let fname = std::path::Path::new(dp).file_name().and_then(|s| s.to_str()).unwrap_or("ws_2pass_p0_loopcd.ipatch");
         models::find_sidecar(&[fname]).unwrap_or_else(|| dp.to_string())
@@ -435,7 +435,7 @@ fn apply_turbo_opts(
             if br.b0_w_f16.len() == engine::E * engine::E {
                 eng.skip_pass0.set(true);
                 is_p0 = true;
-            } else if o.n_pass == engine::N_PASS {
+            } else if !o.n_pass_set {
                 eng.n_pass_override.set(2);
             }
         }
@@ -644,7 +644,7 @@ fn run(o: &Opts) {
     }
     if force_no_dspark {
         // Preserve requested --n-pass without triggering batch-only --turbo presets or 4.27 GiB dn_q4 allocation.
-        eng.n_pass_override.set(o.n_pass.clamp(1, eng.max_passes));
+        if o.n_pass_set { eng.n_pass_override.set(o.n_pass.clamp(1, eng.max_passes)); }
     }
     attach_adapter(loaded_ad);
     eng.prepare(toks.len(), toks.len());       // working memory for this prompt, mapped before the prefill starts
@@ -1559,7 +1559,7 @@ fn apply_batch_turbo_opts(o: &Opts, eng: &Engine) -> String {
     if o.dn_q4 || o.dn_q4_wht { dn_q4 = true; }
 
     eng.verify_moe.set(moe);
-    eng.n_pass_override.set(o.n_pass.clamp(1, engine::N_PASS));
+    if o.n_pass_set { eng.n_pass_override.set(o.n_pass.clamp(1, eng.max_passes)); }
 
     let resolved_default_patch = default_ws_patch.map(|dp| {
         let fname = std::path::Path::new(dp).file_name().and_then(|s| s.to_str()).unwrap_or("ws_2pass_p0_loopcd.ipatch");
@@ -1575,7 +1575,7 @@ fn apply_batch_turbo_opts(o: &Opts, eng: &Engine) -> String {
         if let Some(ref br) = patch.bridge {
             if br.b0_w_f16.len() == engine::E * engine::E {
                 eng.skip_pass0.set(true);
-            } else if o.n_pass == engine::N_PASS {
+            } else if !o.n_pass_set {
                 eng.n_pass_override.set(2);
             }
         }
