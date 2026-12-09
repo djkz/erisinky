@@ -55,7 +55,7 @@ def run_oracle(state: str, cmd_line: str) -> str:
     return out or "(no output)"
 
 
-def run_inkling_turn(prompt_text: str, effort: str, seed: int, max_tokens: int) -> tuple[str, float]:
+def run_inkling_turn(prompt_text: str, effort: str, seed: int, max_tokens: int, adapter: str = "") -> tuple[str, float]:
     t0 = time.time()
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as tf:
         tf.write(prompt_text)
@@ -72,6 +72,8 @@ def run_inkling_turn(prompt_text: str, effort: str, seed: int, max_tokens: int) 
             "--system", SYSTEM_PROMPT,
             "-f", pf,
         ]
+        if adapter:
+            cmd += ["--adapter", adapter]
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         return (p.stdout or "").strip(), round(time.time() - t0, 1)
     finally:
@@ -81,7 +83,7 @@ def run_inkling_turn(prompt_text: str, effort: str, seed: int, max_tokens: int) 
             pass
 
 
-def eval_bank(bank_id: str, effort: str, seed: int, max_turns: int, max_tokens: int) -> dict:
+def eval_bank(bank_id: str, effort: str, seed: int, max_turns: int, max_tokens: int, adapter: str = "") -> dict:
     bdir = BANKS_DIR / bank_id
     q = json.loads((bdir / "question.json").read_text())
     t_start = time.time()
@@ -99,7 +101,7 @@ def eval_bank(bank_id: str, effort: str, seed: int, max_turns: int, max_tokens: 
 
         for turn in range(1, max_turns + 1):
             prompt = "\n\n".join(transcript)
-            reply, dt = run_inkling_turn(prompt, effort, seed + turn, max_tokens)
+            reply, dt = run_inkling_turn(prompt, effort, seed + turn, max_tokens, adapter)
             turns_log.append({"turn": turn, "wall_s": dt, "reply": reply})
             print(f"  [turn {turn} | {dt}s] {reply.replace(chr(10), ' | ')[:240]}", flush=True)
 
@@ -144,7 +146,7 @@ def eval_bank(bank_id: str, effort: str, seed: int, max_turns: int, max_tokens: 
 
         if not final_answer:
             transcript.append("Tool budget exhausted. Do NOT call ORACLE. Based strictly on the verified tool outputs above, write your final concise answer starting with `ANSWER:`.")
-            reply, dt = run_inkling_turn("\n\n".join(transcript), effort, seed + max_turns + 1, max_tokens)
+            reply, dt = run_inkling_turn("\n\n".join(transcript), effort, seed + max_turns + 1, max_tokens, adapter)
             turns_log.append({"turn": max_turns + 1, "wall_s": dt, "reply": reply})
             clean_reply = re.sub(r"\x1b\[[0-9;]*m", "", reply)
             clean_reply = re.sub(r"^\(thinking…\)\s*", "", clean_reply).strip()
@@ -172,14 +174,15 @@ def main() -> None:
     ap.add_argument("--effort", default="medium")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--max-turns", type=int, default=5)
-    ap.add_argument("--max-tokens", type=int, default=1536)
+    ap.add_argument("--max-tokens", type=int, default=6144)
+    ap.add_argument("--adapter", default="", help="Optional .ilora adapter path")
     ap.add_argument("--out", default="/tmp/inkley_oracle_mem.json")
     args = ap.parse_args()
 
     results = []
     for bid in [b.strip() for b in args.banks.split(",") if b.strip()]:
         print(f"\n=== Bank {bid} ===", flush=True)
-        r = eval_bank(bid, args.effort, args.seed, args.max_turns, args.max_tokens)
+        r = eval_bank(bid, args.effort, args.seed, args.max_turns, args.max_tokens, args.adapter)
         results.append(r)
         print(f"  => GOLD: {r['gold']} | PRED: {r['answer'][:160]} | calls={r['oracle_calls']} wall={r['wall_s']}s", flush=True)
 

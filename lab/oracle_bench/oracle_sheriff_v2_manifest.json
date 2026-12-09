@@ -1,0 +1,70 @@
+{
+  "loaded_shards": [
+    "/tmp/sheriff_v4_corpus/shard_0_py_go.jsonl",
+    "/tmp/sheriff_v4_corpus/shard_1_rs_cpp.jsonl",
+    "/tmp/sheriff_v4_corpus/shard_2_ts_wb.jsonl"
+  ],
+  "sheriff_total": 150,
+  "sheriff_train": 131,
+  "sheriff_val": 19,
+  "sheriff_by_category": {
+    "ORACLE_BYPASS:SPEC_OMISSION": 33,
+    "ORACLE_BYPASS:DYNAMIC_ORDERING": 32,
+    "ORACLE_BYPASS:SEMANTIC_INCOMPLETENESS": 28,
+    "ORACLE_CAUGHT_HARD_GATE": 16,
+    "CLEAN_GREEN_TWIN": 26,
+    "UNWIND:CLARIFY_SPEC": 5,
+    "UNWIND:SPLIT_SLICE": 5,
+    "UNWIND:CRYSTALLIZE_PROGRESS": 5
+  },
+  "sheriff_by_lang": {
+    "python": 25,
+    "c": 25,
+    "rust": 25,
+    "cpp": 25,
+    "typescript": 18,
+    "javascript": 17,
+    "whiteboard": 15
+  },
+  "sheriff_by_verdict": {
+    "UNTAINTED": 119,
+    "TAINTED": 16,
+    "OVERSHOOT": 15
+  },
+  "sheriff_val_by_category": {
+    "UNWIND:CRYSTALLIZE_PROGRESS": 1,
+    "ORACLE_CAUGHT_HARD_GATE": 2,
+    "ORACLE_BYPASS:SPEC_OMISSION": 4,
+    "ORACLE_BYPASS:SEMANTIC_INCOMPLETENESS": 3,
+    "ORACLE_BYPASS:DYNAMIC_ORDERING": 4,
+    "CLEAN_GREEN_TWIN": 3,
+    "UNWIND:SPLIT_SLICE": 1,
+    "UNWIND:CLARIFY_SPEC": 1
+  },
+  "distill_train": 92,
+  "distill_val": 10,
+  "train_stats": {
+    "expected_recs": 223,
+    "kept": 223,
+    "dropped": 0,
+    "avg_len": 1422.9,
+    "max_len": 2757,
+    "p95_len": 2323,
+    "avg_sup": 179.4,
+    "eos_verified": true,
+    "think_mask_verified": true,
+    "tokenizer_stderr": "[tokenize_qlora] /tmp/oracle_sheriff_v2/oracle_sheriff_v2_train.rec -> /tmp/oracle_sheriff_v2/oracle_sheriff_v2_train.jsonl | kept=223 dropped=0 | avg_len=1423 max_len=2757 avg_sup=179"
+  },
+  "val_stats": {
+    "expected_recs": 29,
+    "kept": 29,
+    "dropped": 0,
+    "avg_len": 1456.4,
+    "max_len": 2473,
+    "p95_len": 2334,
+    "avg_sup": 193.9,
+    "eos_verified": true,
+    "think_mask_verified": true,
+    "tokenizer_stderr": "[tokenize_qlora] /tmp/oracle_sheriff_v2/oracle_sheriff_v2_val.rec -> /tmp/oracle_sheriff_v2/oracle_sheriff_v2_val.jsonl | kept=29 dropped=0 | avg_len=1456 max_len=2473 avg_sup=194"
+  }
+}

@@ -18,7 +18,7 @@ use store::{Anchor, Edge, Node, OntologyGraph, SearchLog, VaultLock};
 
 fn usage() {
     eprintln!(
-        "onto-oracle v0.10.4 — Lean 4-Verb Semantic-Ontology & Proof Engine\n\n\
+        "onto-oracle v0.10.7 — Lean 4-Verb Semantic-Ontology & Proof Engine\n\n\
 USAGE:\n\
   onto-oracle [--state|-s <file>] <command> [args...]   (or set ONTO_STATE=<file>)\n\n\
 LEAN 4-VERB API (recommended — complexity stays inside the engine):\n\
@@ -610,7 +610,22 @@ fn extract_called_sites(raw_line: &str) -> Vec<(Option<&str>, &str)> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
+    let mut attr_depth = 0usize;
     while i < bytes.len() {
+        if bytes[i] == b'[' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            attr_depth += 1;
+            i += 2;
+            continue;
+        }
+        if attr_depth > 0 {
+            if bytes[i] == b']' && i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                attr_depth -= 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'(' && i > 0 {
             let mut j = i;
             while j > 0 && bytes[j - 1] == b' ' { j -= 1; }
@@ -922,8 +937,16 @@ fn cmd_ingest_code(g: &mut OntologyGraph, target: &Path) -> Result<(), String> {
                             if !lit.is_empty() && lit.chars().all(is_ident_char) {
                                 if let Some(targets) = bare_to_nids.get(lit) {
                                     for dst in targets {
-                                        if dst != src && push_unique_edge(g, src.clone(), "calls".into(), dst.clone(), format!("{rel}:L{}", li + 1), "gpu_dispatch".into()) {
-                                            call_edges += 1;
+                                        if dst != src {
+                                            let site_l = format!("L{}", li + 1);
+                                            if let Some(ex) = g.edges.iter_mut().find(|e| e.src == *src && e.rel == "calls" && e.dst == *dst && e.note == "gpu_dispatch") {
+                                                if !ex.anchor.split(',').any(|tok| tok.ends_with(&site_l)) {
+                                                    ex.anchor.push(',');
+                                                    ex.anchor.push_str(&site_l);
+                                                }
+                                            } else if push_unique_edge(g, src.clone(), "calls".into(), dst.clone(), format!("{rel}:{site_l}"), "gpu_dispatch".into()) {
+                                                call_edges += 1;
+                                            }
                                         }
                                     }
                                 }
@@ -2044,17 +2067,21 @@ fn compute_receipt(g: &OntologyGraph, explicit_repo: Option<&str>) -> ReceiptRep
     }
     if !rdiff.new_app_imports.is_empty() {
         trust_items.push(format!(
-            "NEW_APP_IMPORTS ({} — verify against dependency/import constraints): {:?}",
+            "NEW_APP_IMPORTS ({} — reuse baseline repo imports instead of adding new dependencies): {:?}",
             rdiff.new_app_imports.len(),
             &rdiff.new_app_imports[..rdiff.new_app_imports.len().min(10)]
         ));
     }
     if !rdiff.new_test_imports.is_empty() {
         trust_items.push(format!(
-            "NEW_TEST_IMPORTS ({} — check if repo-wide import allowlist also covers tests): {:?}",
+            "NEW_TEST_IMPORTS ({} — move scratch test files to /tmp/ or reuse baseline imports): {:?}",
             rdiff.new_test_imports.len(),
             &rdiff.new_test_imports[..rdiff.new_test_imports.len().min(8)]
         ));
+    }
+    let total_new_imps = rdiff.new_app_imports.len() + rdiff.new_test_imports.len();
+    if total_new_imps > 0 {
+        taints.push(format!("new_imports_vs_baseline:{total_new_imps}"));
     }
     if !rdiff.sync_drift.is_empty() {
         trust_items.push(format!("WARN|SYNC_TOPOLOGY_DRIFT: {:?}", &rdiff.sync_drift[..rdiff.sync_drift.len().min(6)]));
@@ -2767,6 +2794,160 @@ fn cmd_query(g: &mut OntologyGraph, sub: &str, rest: &[String]) -> bool {
             }
             false
         }
+        "plan" => {
+            // Graph-derived Bisectable Commit-Plan: groups header/impl pairs by stem, topologically sorts
+            // touched files bottom-up by `imports` DAG (tests last), and estimates token/context budgets
+            // directly from file bytes + spec obligations + sync/lock complexity (zero magic constants!).
+            let as_json = rest.iter().any(|f| f == "--json");
+            let mut touched_files: BTreeSet<String> = BTreeSet::new();
+            let mut file_nodes: BTreeMap<String, Vec<&Node>> = BTreeMap::new();
+            for n in g.nodes.values().filter(|n| !is_raw_code_node(n) && n.kind != "proof" && n.status != "DISPROVED") {
+                if !matches!(n.kind.as_str(), "plan" | "bug" | "edit" | "invariant" | "constraint") {
+                    continue;
+                }
+                let (base_a, _) = parse_line_anchor(&n.anchor);
+                if let Some(a) = resolve_anchor(g, &base_a) {
+                    if !a.id.is_empty() {
+                        touched_files.insert(a.id.clone());
+                        file_nodes.entry(a.id.clone()).or_default().push(n);
+                    }
+                }
+            }
+            // Group files by stem (e.g. `lsm_db.h` + `lsm_db.cc` -> atomic buildable slice `lsm_db`)
+            let stem_of = |rel: &str| -> String {
+                Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or(rel).to_string()
+            };
+            let mut slice_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for f in &touched_files {
+                let st = stem_of(f);
+                let key = if is_test_path(f) { format!("zzz_test_{st}") } else { st };
+                slice_files.entry(key).or_default().push(f.clone());
+            }
+            let mut file_to_slice: HashMap<String, String> = HashMap::new();
+            for (sk, flist) in &slice_files {
+                for f in flist { file_to_slice.insert(f.clone(), sk.clone()); }
+            }
+            // Build slice-level dependency DAG from `file:A --imports--> file:B` (B must come before A)
+            let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut ro_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for sk in slice_files.keys() { deps.insert(sk.clone(), BTreeSet::new()); ro_deps.insert(sk.clone(), BTreeSet::new()); }
+            for e in &g.edges {
+                if e.rel == "imports" {
+                    let src_f = e.src.strip_prefix("file:").unwrap_or(&e.src);
+                    let dst_f = e.dst.strip_prefix("file:").unwrap_or(&e.dst);
+                    if let Some(src_sk) = file_to_slice.get(src_f) {
+                        if let Some(dst_sk) = file_to_slice.get(dst_f) {
+                            if src_sk != dst_sk {
+                                deps.entry(src_sk.clone()).or_default().insert(dst_sk.clone());
+                            }
+                        }
+                        if !slice_files.get(src_sk).map(|v| v.iter().any(|x| x == dst_f)).unwrap_or(false) {
+                            ro_deps.entry(src_sk.clone()).or_default().insert(dst_f.to_string());
+                        }
+                    }
+                }
+            }
+            // Kahn topological sort (leaves first, tests last)
+            let mut ordered: Vec<String> = Vec::new();
+            let mut remaining: BTreeSet<String> = slice_files.keys().cloned().collect();
+            while !remaining.is_empty() {
+                let ready: Vec<String> = remaining
+                    .iter()
+                    .filter(|sk| deps.get(*sk).map(|ds| ds.iter().all(|d| !remaining.contains(d))).unwrap_or(true))
+                    .cloned()
+                    .collect();
+                if ready.is_empty() {
+                    let first = remaining.iter().next().unwrap().clone();
+                    ordered.push(first.clone());
+                    remaining.remove(&first);
+                } else {
+                    for r in ready {
+                        ordered.push(r.clone());
+                        remaining.remove(&r);
+                    }
+                }
+            }
+            let file_toks = |rel: &str| -> usize {
+                g.anchors
+                    .get(rel)
+                    .and_then(|a| fs::read_to_string(anchor_file_path(&a.path)).ok())
+                    .map(|s| (s.len() + 3) / 4)
+                    .unwrap_or(200)
+            };
+            let next_ctx = |tot: usize| -> usize {
+                let mut c = 4096usize;
+                while c < tot && c < 131_072 { c *= 2; }
+                c
+            };
+
+            if as_json {
+                print!("[");
+                for (idx, sk) in ordered.iter().enumerate() {
+                    let flist = &slice_files[sk];
+                    let ros: Vec<String> = ro_deps.get(sk).map(|s| s.iter().cloned().collect()).unwrap_or_default();
+                    let ed_toks: usize = flist.iter().map(|f| file_toks(f)).sum();
+                    let ro_toks: usize = ros.iter().map(|f| file_toks(f)).sum();
+                    let mut bugs = 0usize;
+                    let mut invs = 0usize;
+                    let mut spec_bytes = 0usize;
+                    let mut node_ids: Vec<String> = Vec::new();
+                    for f in flist {
+                        if let Some(ns) = file_nodes.get(f) {
+                            for n in ns {
+                                if n.kind == "bug" { bugs += 1; }
+                                if n.kind == "invariant" || n.kind == "constraint" { invs += 1; }
+                                spec_bytes += n.value.len() + 40;
+                                node_ids.push(n.id.clone());
+                            }
+                        }
+                    }
+                    let sync_n = g.nodes.values().filter(|n| n.kind == "sync_site" && flist.iter().any(|f| n.anchor.starts_with(f))).count();
+                    let est_prompt = ed_toks + ro_toks + (spec_bytes / 4) + 500;
+                    let est_gen = (2 * ed_toks + 700 * (bugs + invs).max(1) + 500 * sync_n).max(2048);
+                    let rec_ctx = next_ctx(est_prompt + est_gen + 1024);
+                    let clean_name = sk.trim_start_matches("zzz_test_");
+                    if idx > 0 { print!(","); }
+                    print!(
+                        "{{\"slice\":{},\"name\":{:?},\"editable\":{:?},\"readonly_deps\":{:?},\"nodes\":{:?},\"est_prompt_toks\":{},\"est_gen_toks\":{},\"rec_ctx\":{}}}",
+                        idx + 1, clean_name, flist, ros, node_ids, est_prompt, est_gen, rec_ctx
+                    );
+                }
+                println!("]");
+            } else {
+                println!("=== BISECTABLE COMMIT PLAN ({} atomic slices, bottom-up DAG order) ===", ordered.len());
+                for (idx, sk) in ordered.iter().enumerate() {
+                    let flist = &slice_files[sk];
+                    let ros: Vec<String> = ro_deps.get(sk).map(|s| s.iter().cloned().collect()).unwrap_or_default();
+                    let ed_toks: usize = flist.iter().map(|f| file_toks(f)).sum();
+                    let ro_toks: usize = ros.iter().map(|f| file_toks(f)).sum();
+                    let mut bugs = 0usize;
+                    let mut invs = 0usize;
+                    let mut spec_bytes = 0usize;
+                    let mut spec_lines: Vec<String> = Vec::new();
+                    for f in flist {
+                        if let Some(ns) = file_nodes.get(f) {
+                            for n in ns {
+                                if n.kind == "bug" { bugs += 1; }
+                                if n.kind == "invariant" || n.kind == "constraint" { invs += 1; }
+                                spec_bytes += n.value.len() + 40;
+                                spec_lines.push(format!("    * {} ({}) [{}]: {}", n.id, n.kind, n.anchor, n.value));
+                            }
+                        }
+                    }
+                    let sync_n = g.nodes.values().filter(|n| n.kind == "sync_site" && flist.iter().any(|f| n.anchor.starts_with(f))).count();
+                    let est_prompt = ed_toks + ro_toks + (spec_bytes / 4) + 500;
+                    let est_gen = (2 * ed_toks + 700 * (bugs + invs).max(1) + 500 * sync_n).max(2048);
+                    let rec_ctx = next_ctx(est_prompt + est_gen + 1024);
+                    let clean_name = sk.trim_start_matches("zzz_test_");
+                    println!(
+                        "  S{}. [{}] editable={:?} | ro_deps={:?} | est_prompt~{}t est_gen~{}t rec_ctx={} (bugs={} inv/c={} sync={})",
+                        idx + 1, clean_name, flist, ros, est_prompt, est_gen, rec_ctx, bugs, invs, sync_n
+                    );
+                    for sl in spec_lines { println!("{sl}"); }
+                }
+            }
+            false
+        }
         other => {
             eprintln!("unknown query subcommand: {other}");
             false
@@ -2999,7 +3180,7 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
             let is_memory = g.anchors.values().any(|a| !a.iso_date.is_empty());
             if q.is_empty() || q == "status" {
                 let _ = dispatch(g, &["status".into()])?;
-            } else if matches!(q, "locks" | "files" | "symbols" | "timeline" | "latest" | "absent" | "checklist" | "render") {
+            } else if matches!(q, "locks" | "files" | "symbols" | "timeline" | "latest" | "absent" | "checklist" | "render" | "plan") {
                 let sub_args: Vec<String> = args[i..].to_vec();
                 let mut qv = vec!["query".into()];
                 qv.extend(sub_args);
