@@ -565,6 +565,36 @@ fn ensure_dspark_if_enabled(o: &mut Opts) {
 
 fn run(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    let mut loaded_ad: Option<persona::PersonaAdapter> = None;
+    let mut force_no_dspark = false;
+    if o.adapter_set {
+        if !o.adapter.to_ascii_lowercase().ends_with(".ilora") {
+            eprintln!("error: `inkling run --adapter` requires an .ilora file (got {})", o.adapter);
+            std::process::exit(1);
+        }
+        if !o.adapter_strength.is_finite() {
+            eprintln!("error: --adapter-strength must be finite (got {})", o.adapter_strength);
+            std::process::exit(1);
+        }
+        let ad = persona::PersonaAdapter::load(&eng, &o.adapter).unwrap_or_else(|e| {
+            eprintln!("error loading .ilora adapter {}: {e}", o.adapter);
+            std::process::exit(1);
+        });
+        if o.adapter_strength > 0.0 && ad.has_moe_lora() {
+            force_no_dspark = true;
+            if o.dspark_on {
+                eprintln!("[inkling] adapter has MoE expert LoRA (omitted by dense verify); using direct decode for exact parity");
+            }
+        }
+        loaded_ad = Some(ad);
+    }
+    let attach_adapter = |ad_opt: Option<persona::PersonaAdapter>| {
+        if let Some(ad) = ad_opt {
+            let mut hook = persona::PersonaHook::new(&eng, ad, persona::PersonaAdapter::empty(&eng, "none"));
+            hook.set_blend(&eng, 0.0, o.adapter_strength, persona::PersonaParts::All);
+            *eng.persona.borrow_mut() = Some(hook);
+        }
+    };
     let lcd_tag = apply_loopcd_opts(o, &eng);
     let tk = Tokenizer::load(&eng.g);
     let tc_tag = apply_think_compress_opts(o, &eng, &tk);
@@ -573,10 +603,12 @@ fn run(o: &Opts) {
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let toks = tk.encode(&text, true);
-    if o.dspark_on {
+    if o.dspark_on && !force_no_dspark {
         match dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16) {
             Ok(mut ds) => {
                 let (eff_k, mut tag) = apply_turbo_opts(o, &eng, &mut ds, None);
+                // Attach persona hook AFTER apply_turbo_opts so pb_live reflects any --ws-patch edits!
+                attach_adapter(loaded_ad.take());
                 let use_dn_q4 = eng.dn_q4.borrow().as_ref().is_some_and(|d| d.active);
                 if let Some(ref tc) = tc_tag { tag = format!("{tag}+{tc}"); }
                 if !lcd_tag.is_empty() { tag = format!("{tag}+{lcd_tag}"); }
@@ -610,6 +642,11 @@ fn run(o: &Opts) {
             }
         }
     }
+    if force_no_dspark {
+        // Preserve requested --n-pass without triggering batch-only --turbo presets or 4.27 GiB dn_q4 allocation.
+        eng.n_pass_override.set(o.n_pass.clamp(1, eng.max_passes));
+    }
+    attach_adapter(loaded_ad);
     eng.prepare(toks.len(), toks.len());       // working memory for this prompt, mapped before the prefill starts
     let first = sess.prefill(&toks);
     let mut out = std::io::stdout();

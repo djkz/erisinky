@@ -1998,6 +1998,7 @@ pub struct AdaptiveK {
     pub ema_acc: f64,
     pub ema_trials: f64,
     pub ver_scale: f64,
+    pub b1_ms_ema: f64,
     pub steps: usize,
 }
 
@@ -2011,15 +2012,17 @@ impl AdaptiveK {
             ema_acc: 4.0 * alpha_0,
             ema_trials: 4.0,
             ver_scale: 1.0,
+            b1_ms_ema: 0.0,
             steps: 0,
         }
     }
 
     #[inline]
     fn prior_ver_ms(&self, t: usize) -> f64 {
-        // Exact piecewise measured M5 Pro verify curves (capturing the <4> -> <8> kernel cliff at T=5!)
-        const SPARSE_MS: [f64; 9] = [0.0, 22.0, 27.3, 31.3, 34.5, 43.2, 47.2, 50.0, 52.8];
-        const DENSE_MS: [f64; 9] = [0.0, 20.0, 23.5, 27.6, 31.2, 39.0, 42.5, 45.0, 47.0];
+        // Post-64433da measured fused verify curves (M5 Max 3L reference; `ver_scale` adapts linearly
+        // across chips, quants, and 3L/4L/5L loop counts without the obsolete T=4->5 MoE cliff).
+        const SPARSE_MS: [f64; 9] = [0.0, 16.5, 19.1, 21.9, 24.4, 26.9, 29.5, 32.0, 34.5];
+        const DENSE_MS: [f64; 9] = [0.0, 14.0, 16.1, 18.8, 21.1, 23.0, 25.0, 26.9, 28.8];
         let idx = t.clamp(1, 8);
         if self.is_sparse { SPARSE_MS[idx] } else { DENSE_MS[idx] }
     }
@@ -2027,11 +2030,11 @@ impl AdaptiveK {
     #[inline]
     fn est_draft_ms(&self, k: usize) -> f64 {
         if self.is_sparse {
-            let per_k = if self.greedy { 0.22 } else { 0.24 };
-            2.65 + per_k * (k as f64)
+            let per_k = if self.greedy { 0.23 } else { 0.26 };
+            (if self.greedy { 2.10 } else { 2.35 }) + per_k * (k as f64)
         } else {
-            let per_k = if self.greedy { 0.18 } else { 0.20 };
-            2.20 + per_k * (k as f64)
+            let per_k = if self.greedy { 0.19 } else { 0.20 };
+            (if self.greedy { 1.80 } else { 2.20 }) + per_k * (k as f64)
         }
     }
 
@@ -2057,7 +2060,8 @@ impl AdaptiveK {
     }
 
     /// Dense-aware variant: returns `0` (direct `B=1` `encode_step_with_taps` burst + periodic probe)
-    /// when `steps >= 3` and open-ended prose acceptance drops below the Dense MoE `K=1` break-even.
+    /// when `steps >= 3` and open-ended prose acceptance drops below the Dense `B=1` break-even.
+    /// Uses live observed `B=1` latency when available, otherwise scales the `11.2 ms` reference by `ver_scale`.
     pub fn choose_k_or_zero(&self, max_k: usize) -> usize {
         let k_spec = self.choose_k(max_k);
         if self.is_sparse || self.steps < 3 {
@@ -2066,8 +2070,21 @@ impl AdaptiveK {
         let a = self.alpha_ema.clamp(0.15, 0.96);
         let e_len = (1.0 - a.powi((k_spec + 1) as i32)) / (1.0 - a);
         let spec_tps = e_len / (self.ver_scale * self.prior_ver_ms(k_spec + 1) + self.est_draft_ms(k_spec));
-        let b1_tps = 1.0 / 15.6;
-        if spec_tps < b1_tps * 0.96 { 0 } else { k_spec }
+        let b1_ms = if self.b1_ms_ema > 1.0 { self.b1_ms_ema } else { self.ver_scale * 11.2 };
+        // Account for amortized ~2% burst-end DSpark tap-ingest overhead so K=0 only triggers on a strict net win.
+        let b1_tps = 1.0 / (b1_ms * 1.02);
+        if spec_tps < b1_tps * 0.98 { 0 } else { k_spec }
+    }
+
+    /// Record a live `B=1` direct decode step latency (`K=0` fast path) for self-calibrating break-even.
+    pub fn observe_b1(&mut self, b1_ms: f64) {
+        if b1_ms > 1.0 && b1_ms < 200.0 {
+            self.b1_ms_ema = if self.b1_ms_ema > 1.0 {
+                0.85 * self.b1_ms_ema + 0.15 * b1_ms
+            } else {
+                b1_ms
+            };
+        }
     }
 
     /// Update smoothed acceptance survival using exact unbiased geometric MLE sufficient statistics
@@ -3154,7 +3171,9 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                         submitted += 1;
                     }
                     cbi.waitUntilCompleted();
-                    stats.verify_ms += (cbi.GPUEndTime() - cbi.GPUStartTime()) * 1e3;
+                    let b1_ms = (cbi.GPUEndTime() - cbi.GPUStartTime()) * 1e3;
+                    stats.verify_ms += b1_ms;
+                    adapt.observe_b1(b1_ms);
                     k0_len += 1;
                     p0 = pos_i + 1;
                     if stop {
@@ -3188,7 +3207,9 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                     eng.encode_step_with_taps(&cb0, p0, true, false, Some((&dspark.taps_k0, k0_len, 64)));
                     cb0.commit();
                     cb0.waitUntilCompleted();
-                    stats.verify_ms += (cb0.GPUEndTime() - cb0.GPUStartTime()) * 1e3;
+                    let b1_ms = (cb0.GPUEndTime() - cb0.GPUStartTime()) * 1e3;
+                    stats.verify_ms += b1_ms;
+                    adapt.observe_b1(b1_ms);
                     let mut tk = eng.read_ver_topk0();
                     tk.k = eff_k;
                     let dist = filtered_target_dist(&tk, temp, top_p, eff_k, eng.effective_decode_softcap());
@@ -3241,7 +3262,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                 let ms_i = (cbi.GPUEndTime() - cbi.GPUStartTime()) * 1e3;
                 if let Some(prop) = sam_hit {
                     stats.verify_ms += ms_i;
-                    cur_ver_ms = ms_i;
+                    cur_ver_ms = if k0_len > 0 { 0.0 } else { ms_i };
                     cur_top64 = eng.read_verify_topk(prop.tokens.len() + 1);
                     cur_prop = prop;
                     cur_used_sam = true;
@@ -3250,7 +3271,8 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                     let est_v = (ms_i - est_d).max(1.0);
                     stats.draft_ms += est_d;
                     stats.verify_ms += est_v;
-                    cur_ver_ms = est_v;
+                    // Do NOT charge the fused K=0 burst ingest time onto `ver_scale` (still updates `alpha_ema`!).
+                    cur_ver_ms = 0.0;
                     cur_prop = dspark.read_draft_result(pk, temp, top_p, top_k);
                     cur_top64 = eng.read_verify_topk(pk + 1);
                     cur_used_sam = false;

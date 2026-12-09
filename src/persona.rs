@@ -270,6 +270,11 @@ struct TInfo {
 }
 
 impl PersonaAdapter {
+    #[inline]
+    pub fn has_moe_lora(&self) -> bool {
+        self.moe_scale != 0.0 && self.layers.iter().any(|l| l.moe.present())
+    }
+
     pub fn empty(eng: &Engine, name: &str) -> Self {
         let mut layers = Vec::with_capacity(N_PHYS);
         for _ in 0..N_PHYS {
