@@ -63,6 +63,23 @@ SUBDIVISIONS: dict[int, list[tuple[str, list[str], list[str]]]] = {
             ["include/mvcc_lsm/types.h", "include/mvcc_lsm/version.h", "include/mvcc_lsm/version_store.h", "include/mvcc_lsm/snapshot_context.h", "include/mvcc_lsm/flush_builder.h"],
         ),
     ],
+    3: [
+        (
+            "cluster_mvcc_lifetime",
+            ["include/mvcc_lsm/snapshot_context.h", "src/snapshot_context.cc", "include/mvcc_lsm/flush_builder.h", "src/flush_builder.cc"],
+            ["include/mvcc_lsm/types.h", "include/mvcc_lsm/version.h", "include/mvcc_lsm/version_store.h"],
+        ),
+        (
+            "cluster_lsm_db",
+            ["include/mvcc_lsm/lsm_db.h", "src/lsm_db.cc"],
+            ["include/mvcc_lsm/types.h", "include/mvcc_lsm/version.h", "include/mvcc_lsm/version_store.h", "include/mvcc_lsm/snapshot_context.h", "include/mvcc_lsm/flush_builder.h"],
+        ),
+        (
+            "cluster_regression_tests",
+            ["tests/regression_test.cc"],
+            ["include/mvcc_lsm/types.h", "include/mvcc_lsm/snapshot_context.h", "include/mvcc_lsm/flush_builder.h", "include/mvcc_lsm/lsm_db.h"],
+        ),
+    ],
     4: [
         (
             "mod_snapshot_context",
@@ -213,6 +230,13 @@ def parse_file_blocks(reply: str, allowed_files: list[str]) -> dict[str, str]:
             if fp == af or af.endswith("/" + fp) or fp.endswith(af):
                 out[af] = code + "\n"
                 break
+    # Fallback for single-file slices when the model outputs a raw fenced C++ block without === FILE: ... ===
+    if not out and len(allowed_files) == 1:
+        blocks = re.findall(r"```(?:cpp|c\+\+|cc|c|h)?\n(.*?)\n```", reply, re.S)
+        if blocks:
+            best = max(blocks, key=len)
+            if len(best.strip()) > 80:
+                out[allowed_files[0]] = best.strip() + "\n"
     return out
 
 
@@ -244,7 +268,10 @@ def run_inkling(prompt: str, effort: str, adapter: str, seed: int, max_tokens: i
         ]
         if adapter:
             cmd += ["--adapter", adapter]
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            return "", round(time.time() - t0, 2), 0.0
         dt = round(time.time() - t0, 2)
         tok_s = 0.0
         m = re.search(r"generated \d+ tok @ ([0-9.]+) tok/s", p.stderr or "")
@@ -299,7 +326,51 @@ def write_file_in_ctr(cid: str, rel_path: str, content: str) -> None:
     )
 
 
-def run_subdivision(n_sub: int, spec: dict, effort: str, adapter: str, max_repairs: int, seed: int) -> dict:
+from build_oracle_sheriff_v2_dataset import SYS_SHERIFF_V4, format_sheriff_user_prompt
+
+
+def run_sheriff_audit(case: dict, sheriff_adapter: str, effort: str = "0.7", seed: int = 777) -> tuple[str, dict[str, str], float]:
+    """Run local Inkling (+ optional `oracle_sheriff_v2.ilora`) as Sheriff v4 to catch ORACLE_BYPASS omissions."""
+    t0 = time.time()
+    user_prompt = format_sheriff_user_prompt(case)
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as tf:
+        tf.write(user_prompt)
+        pf = tf.name
+    try:
+        cmd = [
+            INKLING_BIN, "run",
+            "-m", MODEL_PATH,
+            "-c", "16384",
+            "--slow", "--dspark", DSPARK_PATH,
+            "--effort", effort,
+            "--seed", str(seed),
+            "-n", "4096",
+            "--hide-thinking",
+            "--system", SYS_SHERIFF_V4,
+            "-f", pf,
+        ]
+        if sheriff_adapter:
+            cmd += ["--adapter", sheriff_adapter]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+            raw = re.sub(r"\x1b\[[0-9;]*m", "", p.stdout or "")
+        except subprocess.TimeoutExpired:
+            raw = ""
+        dt = round(time.time() - t0, 2)
+        raw = re.sub(r"^\(thinking…\)\s*", "", raw.strip()).strip()
+        fields = {}
+        for key in ("STATUS", "BYPASS_CLASS", "WHY_ORACLE_MISSED", "FINDING", "ORACLE_UPGRADE"):
+            m = re.search(rf"^{key}:\s*(.+)$", raw, re.M)
+            fields[key] = m.group(1).strip() if m else ""
+        return raw, fields, dt
+    finally:
+        try:
+            os.unlink(pf)
+        except OSError:
+            pass
+
+
+def run_subdivision(n_sub: int, spec: dict, effort: str, adapter: str, max_repairs: int, seed: int, spec_sheriff: bool = False, sheriff_adapter: str = "") -> dict:
     cname = f"mvcc_n{n_sub}_{int(time.time())}"
     cid = run_cmd(["docker", "run", "-d", "--network", "none", "--name", cname, ENV_IMG, "sleep", "infinity"]).stdout.strip()
     t0 = time.time()
@@ -311,6 +382,35 @@ def run_subdivision(n_sub: int, spec: dict, effort: str, adapter: str, max_repai
         # Initialize git for Bisectable Commit-Plan (per-slice atomic commits + rollback on failure!)
         run_cmd(["docker", "exec", cid, "bash", "-lc", "cd /app && git init -q && git config user.email bot@local && git config user.name bot && git add -A && git commit -qm base"])
         last_green_sha = run_cmd(["docker", "exec", cid, "bash", "-lc", "cd /app && git rev-parse HEAD"]).stdout.strip()
+
+        # Optional Pre-Build Spec-Sheriff Audit: audit frozen spec against public headers BEFORE building!
+        eff_spec = json.loads(json.dumps(spec))
+        sheriff_notes: list[dict] = []
+        if spec_sheriff:
+            hdrs = read_files(cid, [
+                "include/mvcc_lsm/snapshot_context.h",
+                "include/mvcc_lsm/flush_builder.h",
+                "include/mvcc_lsm/lsm_db.h",
+            ])
+            hdr_blob = "\n\n".join(f"=== {k} ===\n{v}" for k, v in hdrs.items())
+            contracts_blob = "\n".join(f"- {k}: {v}" for k, v in eff_spec.get("file_contracts", {}).items())
+            pre_case = {
+                "lang": "cpp",
+                "oracle_verdict": "UNTAINTED",
+                "task_spec": (
+                    f"{eff_spec.get('summary', '')}\n\nGLOBAL INVARIANTS:\n"
+                    + "\n".join(f"- {inv}" for inv in eff_spec.get("global_invariants", []))
+                ),
+                "diff_or_code": f"PROPOSED FILE CONTRACTS:\n{contracts_blob}\n\nPUBLIC HEADERS:\n{hdr_blob}",
+                "oracle_receipt": "=== VERIFICATION RECEIPT (verdict=UNTAINTED) ===\nTAINT: NONE\n(Pre-build spec check; standalone public API callers not yet tested.)",
+                "builder_claim": "All required MVCC flush/compaction invariants are covered in the per-file contracts above.",
+            }
+            raw_s, sf, sdt = run_sheriff_audit(pre_case, sheriff_adapter, effort=effort, seed=seed + 901)
+            sheriff_notes.append({"stage": "pre_build", "fields": sf, "wall_s": sdt, "raw": raw_s[:1200]})
+            print(f"  [Spec-Sheriff PRE-BUILD] status={sf.get('STATUS')} class={sf.get('BYPASS_CLASS')} ({sdt}s) | {sf.get('FINDING', '')[:160]}", flush=True)
+            if sf.get("STATUS") == "RED" and sf.get("FINDING"):
+                eff_spec.setdefault("global_invariants", []).append(f"[SPEC-SHERIFF AUDIT FINDING]: {sf['FINDING']}")
+        spec = eff_spec
 
         slices = SUBDIVISIONS[n_sub]
         print(f"\n==================== N={n_sub} ({len(slices)} local Inkling session(s), Bisectable Commit-Plan) ====================", flush=True)
@@ -339,7 +439,8 @@ def run_subdivision(n_sub: int, spec: dict, effort: str, adapter: str, max_repai
                     f"{ro_txt}\n\n{ed_txt}\n\n"
                     f"Implement all required fixes in the EDITABLE FILES (`{', '.join(edit_files)}`) now."
                 )
-                reply, dt, tps = run_inkling(prompt, effort, adapter, seed + n_sub * 100 + si * 10 + attempt)
+                slice_effort = "0.5" if all(f.startswith("tests/") for f in edit_files) else effort
+                reply, dt, tps = run_inkling(prompt, slice_effort, adapter, seed + n_sub * 100 + si * 10 + attempt)
                 tot_gen_s += dt
                 if tps > 0:
                     tok_speeds.append(tps)
@@ -371,9 +472,62 @@ def run_subdivision(n_sub: int, spec: dict, effort: str, adapter: str, max_repai
                     run_cmd(["docker", "exec", cid, "bash", "-lc", f"cd /app && git reset --hard -q {last_green_sha} && git clean -fdq"])
             slices_log.append({"slice": sname, "prompt_chars": len(prompt), "wall_s": dt, "tok_s": tps, "written": written_files, "ok": slice_ok})
 
-        # Final local gate summary
+        # Final local gate summary + optional Post-Build Sheriff v4 Diff Audit (1 targeted repair if RED!)
         bp = run_cmd(["docker", "exec", cid, "bash", "-lc", "cd /app && make clean && make test && make repro"], timeout=120)
         local_ok = (bp.returncode == 0)
+        if spec_sheriff and local_ok:
+            diff_txt = run_cmd(["docker", "exec", cid, "bash", "-lc", "cd /app && git diff base..HEAD"]).stdout
+            post_case = {
+                "lang": "cpp",
+                "oracle_verdict": "UNTAINTED",
+                "task_spec": (
+                    f"{spec.get('summary', '')}\n\nGLOBAL INVARIANTS:\n"
+                    + "\n".join(f"- {inv}" for inv in spec.get("global_invariants", []))
+                ),
+                "diff_or_code": diff_txt[:12000],
+                "oracle_receipt": "=== VERIFICATION RECEIPT (verdict=UNTAINTED) ===\nPROOF_SURFACE: make test && make repro PASSED\nTAINT: NONE",
+                "builder_claim": "Implemented all MVCC snapshot/flush/compaction fixes; make test and make repro pass cleanly.",
+            }
+            raw_p, pf, pdt = run_sheriff_audit(post_case, sheriff_adapter, effort=effort, seed=seed + 902)
+            sheriff_notes.append({"stage": "post_build", "fields": pf, "wall_s": pdt, "raw": raw_p[:1200]})
+            print(f"  [Spec-Sheriff POST-BUILD] status={pf.get('STATUS')} class={pf.get('BYPASS_CLASS')} ({pdt}s) | {pf.get('FINDING', '')[:160]}", flush=True)
+            if pf.get("STATUS") == "RED" and pf.get("FINDING"):
+                # Target ONLY the specific files implicated by Sheriff's finding (bounded context, zero bloat!)
+                f_low = (pf["FINDING"] + " " + pf.get("WHY_ORACLE_MISSED", "")).lower()
+                rep_files = []
+                if "flush" in f_low or "boundary" in f_low or "tombstone" in f_low or "unpublished" in f_low:
+                    rep_files.extend(["include/mvcc_lsm/flush_builder.h", "src/flush_builder.cc"])
+                if "snapshot" in f_low or "publish" in f_low or "context" in f_low:
+                    rep_files.extend(["include/mvcc_lsm/snapshot_context.h", "src/snapshot_context.cc"])
+                if not rep_files or "db" in f_low or "lock" in f_low or "compaction" in f_low:
+                    rep_files.extend(["include/mvcc_lsm/lsm_db.h", "src/lsm_db.cc"])
+                # Deduplicate while keeping order, cap at 4 files
+                rep_files = list(dict.fromkeys(rep_files))[:4]
+                cur_rep = read_files(cid, rep_files)
+                rep_blob = "\n\n".join(f"--- EDITABLE FILE {k} ---\n{v}" for k, v in cur_rep.items())
+                rep_prompt = (
+                    f"TASK SUMMARY:\n{spec.get('summary', '')}\n\n"
+                    f"SHERIFF POST-BUILD RED FINDING ({pf.get('BYPASS_CLASS', '')}):\n{pf['FINDING']}\n"
+                    f"WHY ORACLE MISSED: {pf.get('WHY_ORACLE_MISSED', '')}\n\n"
+                    f"{rep_blob}\n\n"
+                    f"Apply the minimal surgical fix in (`{', '.join(rep_files)}`) to eliminate the Sheriff finding while keeping all existing tests passing."
+                )
+                reply_r, dt_r, tps_r = run_inkling(rep_prompt, effort, adapter, seed + 950, max_tokens=8192)
+                tot_gen_s += dt_r
+                if tps_r > 0:
+                    tok_speeds.append(tps_r)
+                w_rep = parse_file_blocks(reply_r, rep_files)
+                print(f"  [Spec-Sheriff REPAIR] target={rep_files} written={list(w_rep.keys())} ({dt_r}s @ {tps_r:.1f} tok/s)", flush=True)
+                if w_rep:
+                    for fp, code in w_rep.items():
+                        write_file_in_ctr(cid, fp, code)
+                    bp2 = run_cmd(["docker", "exec", cid, "bash", "-lc", "cd /app && make clean && make test && make repro"], timeout=120)
+                    print(f"  [Spec-Sheriff REPAIR GATE] rc={bp2.returncode}", flush=True)
+                    if bp2.returncode == 0:
+                        run_cmd(["docker", "exec", cid, "bash", "-lc", "cd /app && git add -A && git commit -qm 'sheriff_repair' --allow-empty"])
+                        repairs_used += 1
+                    else:
+                        run_cmd(["docker", "exec", cid, "bash", "-lc", f"cd /app && git reset --hard -q {last_green_sha} && git clean -fdq"])
         print(f"  [N={n_sub} final sheriff gate] rc={bp.returncode} ok={local_ok} repairs={repairs_used}", flush=True)
 
         rew, p_cnt, f_cnt, v_tail = verify_mvcc_container(cid)
@@ -390,6 +544,7 @@ def run_subdivision(n_sub: int, spec: dict, effort: str, adapter: str, max_repai
             "gen_s": round(tot_gen_s, 1),
             "avg_tok_s": avg_tps,
             "slices": slices_log,
+            "sheriff_audits": sheriff_notes,
             "verify_tail": v_tail[-800:],
         }
     finally:
@@ -401,6 +556,8 @@ def main() -> None:
     ap.add_argument("--ns", default="1,2,4", help="Comma-separated N values to sweep (1,2,4)")
     ap.add_argument("--effort", default="0.7")
     ap.add_argument("--adapter", default="")
+    ap.add_argument("--spec-sheriff", action="store_true", help="Run pre-build + post-build Sheriff v4 audit")
+    ap.add_argument("--sheriff-adapter", default="", help="Optional .ilora adapter for Sheriff v4 audit")
     ap.add_argument("--max-repairs", type=int, default=2)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out-dir", default="/tmp/mvcc_spec_subdiv")
@@ -413,7 +570,7 @@ def main() -> None:
     results = []
     for n_str in args.ns.split(","):
         n_sub = int(n_str.strip())
-        res = run_subdivision(n_sub, spec, args.effort, args.adapter, args.max_repairs, args.seed)
+        res = run_subdivision(n_sub, spec, args.effort, args.adapter, args.max_repairs, args.seed, args.spec_sheriff, args.sheriff_adapter)
         results.append(res)
         (out_dir / "sweep_results.json").write_text(json.dumps(results, indent=2))
 

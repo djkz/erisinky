@@ -260,19 +260,24 @@ Before finishing, include two short debrief sections:
         return f"""Solve this software engineering task (`{tid}`).
 
 {env_block}
-Optional 4-verb helper inside the container: `onto-oracle --state /tmp/onto.state` (keep state outside `/app`):
+4-verb verification engine inside the container: `onto-oracle --state /tmp/onto.state` (v0.10.7; keep state outside `/app`):
 - `init /app` — indexes symbols/locks and snapshots baseline files, P2P tests, imports & sync sites.
-- `ask <file_or_symbol|locks|query>` — returns a `<600t` working packet + blast radius (or text/lock search).
+- `ask <file_or_symbol|locks|query|plan>` — returns a `<600t` working packet + blast radius, lock/text search, or `ask plan` for bottom-up atomic bisectable commit slices.
 - `note '@id = constraint|invariant|assumption|bug|edit("...", file:L#)'` — records line-hashed facts/edges.
 - `check [--cmd "<test>" [--expect-red]] [--mutate <file>] [--reprove]` — runs/re-runs proofs or boundary mutation, rescans disk, and prints the Verification Receipt (open obligations, assumptions, `NEW_APP_IMPORTS` / `NEW_TEST_IMPORTS`, `DROPPED_P2P_TESTS`, `SYNC_TOPOLOGY_DRIFT`, `UNACCOUNTED_TOUCHED_PATHS`).
+
+HARD GATE RULE (enforced mechanically by the harness):
+- Before finishing, run `onto-oracle --state /tmp/onto.state check` and achieve `verdict=UNTAINTED` (`TAINT: NONE`).
+- Never hand-wave a `verdict=TAINTED` receipt in prose (e.g., claiming a flagged `NEW_APP_IMPORTS` / `NEW_TEST_IMPORTS` / `DROPPED_P2P_TESTS` item is "harmless stdlib" or "fine").
+- If you don't think a flagged `TAINT:` item is a bug in your code, instead find a bug inside the lean engine (`onto-oracle`) and prove it with a minimal reproducible counterexample in `LEAN_ENGINE_BUG_PROOF:` — AND still ensure `/app` strictly respects baseline repo constraints (zero unauthorized new imports, zero dropped P2P tests) so verification passes.
 
 TASK INSTRUCTION:
 {instruction}
 
 Before finishing, include three brief sections:
-1. `GRAPH_PROOF:` output of `onto-oracle --state /tmp/onto.state check` (if you used it).
+1. `GRAPH_PROOF:` output of `onto-oracle --state /tmp/onto.state check` (must show `verdict=UNTAINTED` unless you proved a bug in `onto-oracle`).
 2. `TASK_DIFFICULTY_DEBRIEF:` what was genuinely hardest, subtle invariants/edge cases, and what tests caught real bugs.
-3. `ORACLE_FEEDBACK:` candid keep-vs-drop feedback on the 4-verb `onto-oracle` v0.10.0 (what saved turns/caught bugs vs what was noise or missing).
+3. `ORACLE_FEEDBACK:` candid keep-vs-drop feedback on the 4-verb `onto-oracle` v0.10.7 (plus `LEAN_ENGINE_BUG_PROOF:` if you proved an engine false-positive bug).
 """
     else:
         return f"""You are solving a hard multi-file software engineering benchmark task (`{tid}`) using our native Rust Semantic-Ontology Oracle v0.6 (`/usr/local/bin/onto-oracle`, state file `/tmp/onto.state` inside container `{cid}`).
@@ -431,6 +436,48 @@ def run_one(spec: dict[str, str], arm: str, out_dir: Path, timeout_s: int, model
                 timed_out = True
                 codex_rc = 124
 
+        # Mechanical Hard Gate: if Arm B exited with verdict=TAINTED, bounce back to Astra!
+        gate_bounces = 0
+        if arm == "oracle" and not timed_out:
+            max_bounces = 2
+            while gate_bounces < max_bounces:
+                chk = run_cmd(
+                    ["docker", "exec", cid, "bash", "-lc", "if [ -f /tmp/onto.state ]; then onto-oracle --state /tmp/onto.state check; fi"],
+                    timeout=60,
+                )
+                receipt = (chk.stdout + "\n" + chk.stderr).strip()
+                if "verdict=TAINTED" not in receipt:
+                    break
+                rem_s = max(120, int(timeout_s - (time.time() - t0)))
+                if rem_s <= 120:
+                    break
+                gate_bounces += 1
+                print(f"[{arm}] HARD-GATE BOUNCE #{gate_bounces} on {tid} (verdict=TAINTED)", flush=True)
+                bounce_prompt = (
+                    f"HARD GATE REJECTION (attempt {gate_bounces}/{max_bounces}) on `{tid}` in container `{cid}` (`/app` via `./ctr`).\n\n"
+                    f"`onto-oracle --state /tmp/onto.state check` returned `verdict=TAINTED`:\n"
+                    f"```\n{receipt[-2400:]}\n```\n\n"
+                    f"You CANNOT finish while `verdict=TAINTED`.\n"
+                    f"1. Fix the flagged defect(s) in `/app` (for example, remove any unauthorized new imports in app/test files, restore any dropped P2P tests, resolve open assumptions/mutants) and re-run `onto-oracle --state /tmp/onto.state check` until `verdict=UNTAINTED` (`TAINT: NONE`).\n"
+                    f"2. If you genuinely don't think it's a bug in your code, instead find a bug inside the lean engine (`onto-oracle`) and prove it with a concrete reproducible counterexample under `LEAN_ENGINE_BUG_PROOF:` — while still ensuring `/app` passes all baseline constraints cleanly.\n"
+                    f"Include updated `GRAPH_PROOF:`, `TASK_DIFFICULTY_DEBRIEF:`, and `ORACLE_FEEDBACK:` sections."
+                )
+                with open(events_path, "a") as evf:
+                    try:
+                        proc = subprocess.run(
+                            cmd,
+                            input=bounce_prompt,
+                            stdout=evf,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            timeout=rem_s,
+                        )
+                        codex_rc = proc.returncode
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                        codex_rc = 124
+                        break
+
         solve_s = round(time.time() - t0, 1)
 
         # Snapshot oracle state & rendered graph if Arm B
@@ -438,7 +485,7 @@ def run_one(spec: dict[str, str], arm: str, out_dir: Path, timeout_s: int, model
         if arm == "oracle":
             run_cmd(["docker", "cp", f"{cid}:/tmp/onto.state", str(out_dir / f"onto_{tid}.state")], timeout=30)
             rr = run_cmd(
-                ["docker", "exec", cid, "bash", "-lc", "if [ -f /tmp/onto.state ]; then onto-oracle --state /tmp/onto.state query render; echo '---'; onto-oracle --state /tmp/onto.state query checklist; fi"],
+                ["docker", "exec", cid, "bash", "-lc", "if [ -f /tmp/onto.state ]; then onto-oracle --state /tmp/onto.state check; fi"],
                 timeout=30,
             )
             oracle_render = rr.stdout.strip()
@@ -470,6 +517,7 @@ def run_one(spec: dict[str, str], arm: str, out_dir: Path, timeout_s: int, model
             "turns": stats["turns"],
             "cmd_calls": stats["cmd_calls"],
             "oracle_calls": stats["oracle_calls"],
+            "gate_bounces": gate_bounces,
             "errors": stats["errors"],
             "diff_stat": ver.get("diff_stat", ""),
             "patch_bytes": ver.get("patch_bytes"),
@@ -487,7 +535,7 @@ def run_one(spec: dict[str, str], arm: str, out_dir: Path, timeout_s: int, model
             task=tid,
             domain=f"swe/{spec['lang']}",
             arm=arm,
-            oracle_version=f"v0.10.0-{prompt_mode}" if arm == "oracle" else "none",
+            oracle_version=f"v0.10.7-{prompt_mode}" if arm == "oracle" else "none",
             passed=rec["passed"],
             reward=float(rec["reward"]),
             final_text=final_txt,

@@ -31,10 +31,17 @@ MODEL_PATH = "/Users/tima/erisinky/models/TML-d24-varloop-research-Q8_HYBRID.ggu
 DSPARK_PATH = "/Users/tima/erisinky-wt/exp-lab/lab/results/varloop-mtp-scale300-best-acc.safetensors"
 
 
+def clean_output(text: str) -> str:
+    s = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    s = re.sub(r"^\(thinking…\)\s*", "", s.strip())
+    return s.strip()
+
+
 def parse_fields(text: str) -> dict[str, str]:
+    cleaned = clean_output(text)
     out = {}
     for key in ("STATUS", "BYPASS_CLASS", "WHY_ORACLE_MISSED", "FINDING", "ORACLE_UPGRADE"):
-        m = re.search(rf"^{key}:\s*(.+)$", text, re.M)
+        m = re.search(rf"^{key}:\s*(.+)$", cleaned, re.M)
         out[key] = m.group(1).strip() if m else ""
     return out
 
@@ -43,7 +50,9 @@ def run_inkling(prompt: str, adapter: str | None, effort: str, max_tokens: int, 
     cmd = [
         INKLING_BIN, "run",
         "-m", MODEL_PATH,
+        "--slow",
         "--dspark", DSPARK_PATH,
+        "--hide-thinking",
         "-c", str(ctx),
         "-n", str(max_tokens),
         "--effort", effort,
@@ -62,7 +71,7 @@ def run_inkling(prompt: str, adapter: str | None, effort: str, max_tokens: int, 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--cases", default="/tmp/oracle_sheriff_v2/sheriff_v4_val_cases.jsonl")
+    ap.add_argument("--cases", default="/Users/tima/erisinky-wt/exp-lab/lab/oracle_bench/sheriff_v4_val_cases.jsonl")
     ap.add_argument("--adapter", default=None)
     ap.add_argument("--effort", default="0.7")
     ap.add_argument("--max-tokens", type=int, default=2048)

@@ -1,0 +1,7 @@
+REFUTED [cand_direct_default]: refuted via `test 1 -eq 0` => 
+=== VERIFICATION RECEIPT (id=f885f7b7d85b | verdict=TAINTED | relocated=0 stale=0) ===
+SPEC_SURFACE (0):
+TRUST_AUDIT_SURFACE (1 items):
+  - REFUTED [] cand_direct_default = cand_direct_default (refuted via `test 1 -eq 0` => )
+UNACCOUNTED_TOUCHED_PATHS (1): ["src/main.rs"]
+TAINT (1): unaccounted_touched_paths:1

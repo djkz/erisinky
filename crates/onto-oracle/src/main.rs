@@ -18,34 +18,35 @@ use store::{Anchor, Edge, Node, OntologyGraph, SearchLog, VaultLock};
 
 fn usage() {
     eprintln!(
-        "onto-oracle v0.10.7 — Lean 4-Verb Semantic-Ontology & Proof Engine\n\n\
-USAGE:\n\
-  onto-oracle [--state|-s <file>] <command> [args...]   (or set ONTO_STATE=<file>)\n\n\
-LEAN 4-VERB API (recommended — complexity stays inside the engine):\n\
+        "onto-oracle v0.11.0 — Dual-Profile Semantic-Ontology & Proof Engine\n\n\
+PROFILES:\n\
+  onto-oracle [--state|-s <file>] <cmd> ...            Simple Coding & Memory (lean 4-verb: init/ask/note/check)\n\
+  onto-oracle --research [--state|-s <file>] <cmd> ... Advanced Research (or `onto-research`: hardware/kernel axioms, candidates, theorems, refute, dead-kernel surfacing, idle-GPU guard)\n\n\
+LEAN 4-VERB API (default Coding & Memory profile):\n\
   init <path>                      Auto-detect repo / memory bank (`v1/slabs`) / single file; snapshot baseline P2P tests, imports & sync sites; bubble orientation card\n\
-  ask <query_or_target> [--budget N]\n\
-                                   Auto-route: file/symbol -> <600t worker packet + blast + KV mount; memory -> `--user-only` search + ZERO_HITS proof; `locks`/`timeline`/`latest`\n\
-  note <dsl_or_stdin>              Record grounded facts/constraints/assumptions/bugs/edits/edges via inline DSL (`@id = kind(\"v\", file:L#)`, `@a -rel-> @b`)\n\
-  check [--cmd \"<shell>\"] [--id <name>] [--expect-red] [--mutate <file>] [--reprove] [--repo <dir>]\n\
-                                   Run/re-run proofs or boundary mutator, auto-rescan disk tree, and bubble full Verification Receipt (SPEC, PROOF, NEW_APP_IMPORTS, DROPPED_P2P, SYNC_DRIFT, TAINT)\n\n\
+  ask <query_or_target> [--budget N] [--word] [--case]\n\
+                                   Auto-route: file/symbol -> <600t worker packet + blast; memory -> `--user-only` search; `plan` / `locks` / `unused` / `research`\n\
+  note <dsl_or_stdin>              Record grounded facts/constraints/assumptions/bugs/edits/edges (Research: axiom/candidate/theorem) via inline DSL\n\
+  check [--cmd \"<shell>\"] [--id <name>] [--expect-red] [--refute <node>] [--idle-gpu] [--mutate <file>] [--reprove] [--repo <dir>]\n\
+                                   Run/re-run proofs, refute dead candidates, or run boundary mutator; auto-rescan disk and print Verification Receipt\n\n\
 ADVANCED / PLUMBING COMMANDS:\n\
   status                           1-line vault dashboard (anchors, working, open, stale, assumptions, mutants, proofs)\n\
   ingest-graph <path_or_->         Ingest compiler/LSP graph (TS 7.1, gopls, clangd, pyright, generic LSP) via TSV\n\
   ingest-bank <dir>                Parse `=== <ep_id> (<date>) ===` episodes into verified anchors\n\
   ingest-file <path> [id]          Anchor a single text/problem/source file directly\n\
   ingest-code <dir_or_file>        Fallback lightweight code index + baseline P2P-test & import snapshot + anchor refresh\n\
-  find <q1|q2|...> [--file <sub|>] [--user-only] [--all]\n\
-                                   OR-pipe (|) or --all search with match-centered excerpts; 0 hits = abstention proof\n\
+  find <q1|q2|...> [--file <sub|>] [--user-only] [--all] [--word] [--case]\n\
+                                   OR-pipe (|) or --all search with match-centered excerpts (--word prevents substring false hits like pca->TapCaptureArgs)\n\
   show <anchor_id> [--user-only] [--lines <a:b>]\n\
                                    Show header + exact lines of a verified anchor (supports unique suffix match)\n\
   verify <anchor_id> <quote>       Check if verbatim quote exists in <anchor_id> (or report CONFLICT anchor)\n\
   node <id> <kind> <value> [--anchor <id[:L#]>] [--match <sub|>] [--date <YYYY-MM-DD>] [--quote <txt>]\n\
-                                   Add/update typed node (kinds: fact|assumption|invariant|bug|constraint|plan|edit|lemma|claim|event|entity)\n\
+                                   Add/update typed node (coding: fact|assumption|invariant|bug|constraint|plan|edit|lemma|claim|event|entity; research: axiom|candidate|theorem)\n\
   reanchor <id> <anchor[:L#]> [--match <sub|>]\n\
                                    Update ONLY a node's anchor + 3-line hash while preserving kind, value & RED/PROVED provenance\n\
   rm <id>                          Remove node <id> and all incident edges\n\
   edge <src> <rel> <dst> [--anchor <id>] [--note <txt>]\n\
-                                   Add deduplicated typed link (implies|contradicts|proves|fixes|touches|blocks|depends_on|guards|supersedes|before|after|member_of|absent_in)\n\
+                                   Add deduplicated typed link (implies|contradicts|proves|fixes|touches|blocks|depends_on|guards|supersedes|derived_from|refutes|before|after|member_of|absent_in)\n\
   unlink <src> <rel> <dst>         Remove exact edge <src> --<rel>--> <dst>\n\
   date delta <d1> <d2>             Exact Gregorian day delta, weeks+days, and inclusive count\n\
   date resolve <anchor> <expr>     Resolve 'last Thursday', '3 weeks ago', 'May 15', etc. against <anchor>\n\
@@ -64,6 +65,8 @@ ADVANCED / PLUMBING COMMANDS:\n\
   query receipt [--repo <dir>]     Bounded Review-Surface Receipt: SPEC_SURFACE, TRUST_AUDIT_SURFACE, TAINT & touched-path accounting\n\
   query packet <file_or_id> [--budget <toks>]\n\
                                    One-shot 5K-worker context packet (default 600t): [ROOT_PLAN] + [YOUR_TASK] + [KV_MOUNT]\n\
+  query plan [--json]              Bottom-up bisectable commit slices over the ontology DAG + graph-derived token/context estimates\n\
+  query unused|research            [Research] Surface uncalled .metal/.cu kernels near hot dispatch paths, axioms, candidates & theorems\n\
   query mount-plan <id> [--depth N] Plan which ZRK2 KV slabs are FRESH_KV / STALE_KV / NO_KV for a symbol or edit target\n\
   query focus <seed_or_open> [--budget <toks>]\n\
                                    Strict token-budgeted (default 300 tok) working card: open/stale/assumptions/mutants + 1-hop + proof\n\
@@ -939,12 +942,54 @@ fn cmd_ingest_code(g: &mut OntologyGraph, target: &Path) -> Result<(), String> {
                                     for dst in targets {
                                         if dst != src {
                                             let site_l = format!("L{}", li + 1);
-                                            if let Some(ex) = g.edges.iter_mut().find(|e| e.src == *src && e.rel == "calls" && e.dst == *dst && e.note == "gpu_dispatch") {
+                                            let mut dmeta = String::new();
+                                            let tail_same = &after[q2 + 1..];
+                                            let mut scan_line = tail_same.to_string();
+                                            if !scan_line.contains('(') || !code_part.contains(".go(") {
+                                                for nxt in txt.lines().skip(li + 1).take(14) {
+                                                    if nxt.contains("pso(\"") { break; }
+                                                    if let Some(pos_d) = nxt.find(".dispatch(") {
+                                                        scan_line = nxt[pos_d + ".dispatch(".len()..].to_string();
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if let Some(lp) = scan_line.find('(') {
+                                                let mut depth = 0i32;
+                                                let mut end_idx = None;
+                                                for (ci, ch) in scan_line[lp..].char_indices() {
+                                                    if ch == '(' { depth += 1; }
+                                                    else if ch == ')' {
+                                                        depth -= 1;
+                                                        if depth == 0 { end_idx = Some(lp + ci); break; }
+                                                    }
+                                                }
+                                                if let Some(rp) = end_idx {
+                                                    let grid_s = scan_line[lp..=rp].trim();
+                                                    let after_g = scan_line[rp + 1..].trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+                                                    let tg_tok: String = after_g.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                                                    if grid_s.contains(',') && !tg_tok.is_empty() {
+                                                        dmeta = format!("grid={grid_s} tg={tg_tok}");
+                                                    }
+                                                }
+                                            }
+                                            let note_val = if dmeta.is_empty() { "gpu_dispatch".into() } else { format!("gpu_dispatch[{dmeta}]") };
+                                            if let Some(ex) = g.edges.iter_mut().find(|e| e.src == *src && e.rel == "calls" && e.dst == *dst && e.note.starts_with("gpu_dispatch")) {
                                                 if !ex.anchor.split(',').any(|tok| tok.ends_with(&site_l)) {
                                                     ex.anchor.push(',');
                                                     ex.anchor.push_str(&site_l);
                                                 }
-                                            } else if push_unique_edge(g, src.clone(), "calls".into(), dst.clone(), format!("{rel}:{site_l}"), "gpu_dispatch".into()) {
+                                                if !dmeta.is_empty() && !ex.note.contains(&dmeta) {
+                                                    if ex.note.ends_with(']') {
+                                                        ex.note.pop();
+                                                        ex.note.push_str("; ");
+                                                        ex.note.push_str(&dmeta);
+                                                        ex.note.push(']');
+                                                    } else {
+                                                        ex.note = format!("gpu_dispatch[{dmeta}]");
+                                                    }
+                                                }
+                                            } else if push_unique_edge(g, src.clone(), "calls".into(), dst.clone(), format!("{rel}:{site_l}"), note_val) {
                                                 call_edges += 1;
                                             }
                                         }
@@ -1046,14 +1091,39 @@ fn centered_excerpt(line: &str, needle: &str, max_chars: usize) -> String {
     s
 }
 
-fn cmd_find(g: &mut OntologyGraph, query: &str, match_all: bool, user_only: bool, file_filter: Option<&str>) {
+fn contains_term(haystack: &str, needle: &str, word_boundary: bool) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    if !word_boundary {
+        return haystack.contains(needle);
+    }
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let left_ok = haystack[..abs].chars().next_back().map_or(true, |c| !(c.is_alphanumeric() || c == '_'));
+        let right_ok = haystack[end..].chars().next().map_or(true, |c| !(c.is_alphanumeric() || c == '_'));
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = haystack[abs..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        start = abs + step;
+        if start >= haystack.len() {
+            break;
+        }
+    }
+    false
+}
+
+fn cmd_find(g: &mut OntologyGraph, query: &str, match_all: bool, user_only: bool, file_filter: Option<&str>, word_only: bool, case_sensitive: bool) {
+    let norm = |s: &str| if case_sensitive { s.to_string() } else { s.to_lowercase() };
     let alts: Vec<String> = query
         .split('|')
-        .map(|s| s.trim().to_lowercase())
+        .map(|s| norm(s.trim()))
         .filter(|s| !s.is_empty())
         .collect();
-    let terms: Vec<String> = query
-        .to_lowercase()
+    let terms: Vec<String> = norm(query)
         .split_whitespace()
         .filter(|t| !t.is_empty())
         .map(|s| s.to_string())
@@ -1070,16 +1140,16 @@ fn cmd_find(g: &mut OntologyGraph, query: &str, match_all: bool, user_only: bool
         let mut cur_role = "user";
         for (li, line) in txt.lines().enumerate() {
             if li == 0 && line.starts_with("=== ") { continue; }
-            let low = line.to_lowercase();
+            let hay = norm(line);
             if let Some(r) = detect_speaker_role(line) { cur_role = r; }
             if user_only && cur_role != "user" { continue; }
             let matched_term = if alts.len() > 1 {
-                alts.iter().find(|alt| low.contains(alt.as_str())).cloned()
+                alts.iter().find(|alt| contains_term(&hay, alt.as_str(), word_only)).cloned()
             } else if match_all {
-                terms.iter().all(|t| low.contains(t.as_str())).then(|| terms.first().cloned().unwrap_or_default())
-            } else if !alts.is_empty() && low.contains(&alts[0]) {
+                terms.iter().all(|t| contains_term(&hay, t.as_str(), word_only)).then(|| terms.first().cloned().unwrap_or_default())
+            } else if !alts.is_empty() && contains_term(&hay, &alts[0], word_only) {
                 Some(alts[0].clone())
-            } else if terms.len() > 1 && terms.iter().all(|t| low.contains(t.as_str())) {
+            } else if terms.len() > 1 && terms.iter().all(|t| contains_term(&hay, t.as_str(), word_only)) {
                 terms.first().cloned()
             } else {
                 None
@@ -1444,6 +1514,24 @@ fn save_baseline_if_absent(g: &mut OntologyGraph) {
         g.meta.insert("baseline_files".into(), surf.files.into_iter().collect::<Vec<_>>().join(","));
         let sc: Vec<String> = surf.sync_counts.iter().map(|(f, n)| format!("{f}:{n}")).collect();
         g.meta.insert("baseline_sync_counts".into(), sc.join(","));
+    }
+    if !g.meta.contains_key("git_head") {
+        if let Some(rd) = infer_repo_dir(g, None) {
+            if let Ok(o) = Command::new("git").args(["-C", &rd.to_string_lossy(), "rev-parse", "--short", "HEAD"]).output() {
+                if o.status.success() {
+                    let sha = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    if !sha.is_empty() { g.meta.insert("git_head".into(), sha); }
+                }
+            }
+        }
+    }
+    if !g.meta.contains_key("host_chip") {
+        if let Ok(o) = Command::new("sysctl").args(["-n", "machdep.cpu.brand_string"]).output() {
+            if o.status.success() {
+                let chip = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if !chip.is_empty() { g.meta.insert("host_chip".into(), chip); }
+            }
+        }
     }
 }
 
@@ -1975,14 +2063,26 @@ fn compute_receipt(g: &OntologyGraph, explicit_repo: Option<&str>) -> ReceiptRep
                         .map(|s| s.kind == "fact" || matches!(s.status.as_str(), "PROVED" | "VERIFIED"))
                         .unwrap_or(false)
             });
-            let eff_status = if resolved_by_edge && !matches!(n.status.as_str(), "VERIFIED" | "PROVED" | "DISPROVED" | "WAIVED") {
+            let eff_status = if resolved_by_edge && !matches!(n.status.as_str(), "PROVED" | "DISPROVED" | "REFUTED" | "WAIVED") {
                 "RESOLVED_BY_EDGE"
             } else {
                 n.status.as_str()
             };
             trust_items.push(format!("ASSUMPTION [{}|{}] {} = {}", eff_status, n.anchor, n.id, n.value));
-            if !resolved_by_edge && !matches!(n.status.as_str(), "VERIFIED" | "PROVED" | "DISPROVED" | "WAIVED") {
+            if !resolved_by_edge && !matches!(n.status.as_str(), "PROVED" | "DISPROVED" | "REFUTED" | "WAIVED") {
                 taints.push(format!("ungrounded_assumption:{}", n.id));
+            }
+        } else if matches!(n.kind.as_str(), "candidate" | "theorem") {
+            let eff = n.status.as_str();
+            if eff == "REFUTED" {
+                trust_items.push(format!("REFUTED [{}] {} = {} ({})", n.anchor, n.id, n.value, n.proof));
+            } else if eff != "PROVED" && eff != "WAIVED" {
+                taints.push(format!("open_{}:{}", n.kind, n.id));
+            }
+        } else if n.kind == "axiom" {
+            trust_items.push(format!("AXIOM [{}|{}] {} = {}{}", n.status, n.anchor, n.id, n.value, if n.proof.is_empty() { String::new() } else { format!(" | {}", n.proof) }));
+            if matches!(n.status.as_str(), "STALE" | "STALE_PROOF" | "AMBIGUOUS_RELOC" | "UNVERIFIED" | "DISPROVED" | "CONFLICT") {
+                taints.push(format!("invalid_axiom:{}:{}", n.status.to_lowercase(), n.id));
             }
         } else if n.status == "WAIVED" {
             trust_items.push(format!("WAIVED_MUTANT [{}] {} ({})", n.anchor, n.id, n.proof));
@@ -2085,9 +2185,33 @@ fn compute_receipt(g: &OntologyGraph, explicit_repo: Option<&str>) -> ReceiptRep
     }
     if !rdiff.sync_drift.is_empty() {
         trust_items.push(format!("WARN|SYNC_TOPOLOGY_DRIFT: {:?}", &rdiff.sync_drift[..rdiff.sync_drift.len().min(6)]));
+        let has_sync_proof = g.nodes.values().any(|n| {
+            matches!(n.kind.as_str(), "proof" | "lemma" | "invariant" | "bug")
+                && n.status == "PROVED"
+                && {
+                    let hay = format!("{} {} {}", n.id, n.value, n.proof).to_lowercase();
+                    hay.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
+                        matches!(
+                            tok,
+                            "sync" | "lock" | "locks" | "mutex" | "concurrency" | "concurrent"
+                                | "race" | "deadlock" | "thread" | "threads" | "stress"
+                        )
+                    })
+                }
+        });
+        if !has_sync_proof {
+            taints.push(format!("sync_topology_drift_unproved:{}", rdiff.sync_drift.len()));
+        }
+    }
+    if let Some(contam) = g.meta.get("contaminated_gpu") {
+        trust_items.push(format!("CONTAMINATED_GPU_MEASUREMENT: {contam}"));
+        taints.push("contaminated_gpu_measurement".into());
+    }
+    if !unaccounted.is_empty() {
+        taints.push(format!("unaccounted_touched_paths:{}", unaccounted.len()));
     }
 
-    let verdict = if taints.is_empty() && unaccounted.is_empty() { "UNTAINTED" } else { "TAINTED" };
+    let verdict = if taints.is_empty() { "UNTAINTED" } else { "TAINTED" };
     ReceiptReport { receipt_hash, verdict, spec_lines, proof_lines, trust_items, unaccounted, taints }
 }
 
@@ -2263,7 +2387,23 @@ fn cmd_query(g: &mut OntologyGraph, sub: &str, rest: &[String]) -> bool {
             let (relocated, staled) = refresh_working_anchors(g);
             let explicit_repo = rest.windows(2).find(|w| w[0] == "--repo").map(|w| w[1].as_str());
             let r = compute_receipt(g, explicit_repo);
-            println!("=== VERIFICATION RECEIPT (id={} | verdict={} | relocated={relocated} stale={staled}) ===", r.receipt_hash, r.verdict);
+            let live_sha = infer_repo_dir(g, explicit_repo).and_then(|rd| {
+                Command::new("git").args(["-C", &rd.to_string_lossy(), "rev-parse", "--short", "HEAD"]).output().ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+            let live_chip = Command::new("sysctl").args(["-n", "machdep.cpu.brand_string"]).output().ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty());
+            let prov = match (live_sha.as_deref(), live_chip.as_deref()) {
+                (Some(sha), Some(chip)) => format!(" | commit={sha} host={chip}"),
+                (Some(sha), None) => format!(" | commit={sha}"),
+                (None, Some(chip)) => format!(" | host={chip}"),
+                (None, None) => String::new(),
+            };
+            println!("=== VERIFICATION RECEIPT (id={} | verdict={} | relocated={relocated} stale={staled}{prov}) ===", r.receipt_hash, r.verdict);
             println!("SPEC_SURFACE ({}):", r.spec_lines.len());
             for line in &r.spec_lines {
                 println!("  - {line}");
@@ -2463,7 +2603,8 @@ fn cmd_query(g: &mut OntologyGraph, sub: &str, rest: &[String]) -> bool {
             push_line(&mut out, &format!("=== FOCUS({seed}, budget={budget_toks}t) ==="));
             for n in g.nodes.values().filter(|n| !is_raw_code_node(n) && n.kind != "proof") {
                 let urgent = matches!(n.status.as_str(), "STALE" | "STALE_PROOF" | "AMBIGUOUS_RELOC" | "DISPROVED" | "CONFLICT" | "OPEN")
-                    || (n.kind == "assumption" && !matches!(n.status.as_str(), "VERIFIED" | "PROVED" | "DISPROVED" | "WAIVED"))
+                    || (n.kind == "assumption" && !matches!(n.status.as_str(), "PROVED" | "DISPROVED" | "REFUTED" | "WAIVED"))
+                    || (matches!(n.kind.as_str(), "candidate" | "theorem") && !matches!(n.status.as_str(), "PROVED" | "REFUTED" | "WAIVED"))
                     || (matches!(n.kind.as_str(), "constraint" | "invariant" | "bug" | "edit" | "mutant") && !matches!(n.status.as_str(), "PROVED" | "WAIVED"));
                 if urgent {
                     let ln = format!("  ! {} ({}) [{}|{}] = {}", n.id, n.kind, n.status, n.anchor, n.value.chars().take(90).collect::<String>());
@@ -2513,8 +2654,11 @@ fn cmd_query(g: &mut OntologyGraph, sub: &str, rest: &[String]) -> bool {
                 if matches!(n.status.as_str(), "STALE" | "STALE_PROOF" | "AMBIGUOUS_RELOC" | "DISPROVED" | "CONFLICT" | "UNVERIFIED") {
                     println!("  [ISSUE|{}] {} ({}) [{}] = {}", n.status, n.id, n.kind, n.anchor, n.value);
                     issues += 1;
-                } else if n.kind == "assumption" && !matches!(n.status.as_str(), "VERIFIED" | "PROVED" | "DISPROVED" | "WAIVED") {
-                    println!("  [UNGROUNDED_ASSUMPTION|{}] {} [{}] = {} (anchor to code/spec guard or disprove!)", n.status, n.id, n.anchor, n.value);
+                } else if n.kind == "assumption" && !matches!(n.status.as_str(), "PROVED" | "DISPROVED" | "REFUTED" | "WAIVED") {
+                    println!("  [UNGROUNDED_ASSUMPTION|{}] {} [{}] = {} (prove via check --cmd, refute via check --refute, or link -proves->/-contradicts->!)", n.status, n.id, n.anchor, n.value);
+                    issues += 1;
+                } else if matches!(n.kind.as_str(), "candidate" | "theorem") && !matches!(n.status.as_str(), "PROVED" | "REFUTED" | "WAIVED") {
+                    println!("  [OPEN_CANDIDATE|{}] {} ({}) [{}] = {}", n.status, n.id, n.kind, n.anchor, n.value);
                     issues += 1;
                 } else if matches!(n.kind.as_str(), "constraint" | "invariant" | "bug" | "edit" | "mutant") && !matches!(n.status.as_str(), "PROVED" | "WAIVED") {
                     println!("  [OPEN|{}] {} ({}) [{}] = {}", n.status, n.id, n.kind, n.anchor, n.value);
@@ -2948,6 +3092,10 @@ fn cmd_query(g: &mut OntologyGraph, sub: &str, rest: &[String]) -> bool {
             }
             false
         }
+        "unused" | "research" => {
+            print_research_surface(g, sub == "research");
+            false
+        }
         other => {
             eprintln!("unknown query subcommand: {other}");
             false
@@ -3068,6 +3216,77 @@ fn cmd_dsl(g: &mut OntologyGraph, input: &str) -> Result<bool, String> {
     Ok(dirty)
 }
 
+fn detect_competing_gpu_procs() -> Result<Vec<String>, String> {
+    let out = Command::new("pgrep")
+        .args(["-fl", "bench-verify|bench-spec|kv-probe|inkling run"])
+        .output()
+        .map_err(|e| format!("pgrep unavailable: {e}"))?;
+    // pgrep exits 1 when no processes match (that's idle); exit >= 2 is a real error
+    if !out.status.success() && out.status.code() != Some(1) {
+        return Err(format!("pgrep failed with status {:?}", out.status.code()));
+    }
+    let my_pid = std::process::id().to_string();
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with(&my_pid))
+        .map(|l| l.chars().take(120).collect::<String>())
+        .collect())
+}
+
+fn print_research_surface(g: &OntologyGraph, full: bool) {
+    // 1. Identify active GPU shader files (files that have at least one incoming `gpu_dispatch` edge)
+    //    and surface co-located `.metal`/`.cu` kernels with ZERO incoming callers (e.g. `k_gemm_u_4l`!).
+    let mut called_syms: HashMap<&str, Vec<&str>> = HashMap::new();
+    for e in &g.edges {
+        if matches!(e.rel.as_str(), "gpu_dispatch" | "calls") {
+            called_syms.entry(e.dst.as_str()).or_default().push(e.src.as_str());
+        }
+    }
+    let mut file_active_kernels: HashMap<String, usize> = HashMap::new();
+    let mut gpu_kernels: Vec<(&Node, String, usize)> = Vec::new();
+    for n in g.nodes.values().filter(|n| n.kind == "symbol") {
+        let (f, _) = parse_line_anchor(&n.anchor);
+        let is_gpu_file = f.ends_with(".metal") || f.ends_with(".cu");
+        let is_kernel = n.value.contains("kernel ") || n.value.contains("__global__") || n.id.contains("::k_");
+        if is_gpu_file && is_kernel {
+            let callers = called_syms.get(n.id.as_str()).map(|v| v.len()).unwrap_or(0);
+            if callers > 0 {
+                *file_active_kernels.entry(f.clone()).or_insert(0) += 1;
+            }
+            gpu_kernels.push((n, f, callers));
+        }
+    }
+    let mut uncalled_near_hot: Vec<(&Node, String, usize)> = gpu_kernels
+        .iter()
+        .filter(|(_, f, callers)| *callers == 0 && file_active_kernels.get(f).copied().unwrap_or(0) > 0)
+        .map(|(n, f, _)| (*n, f.clone(), file_active_kernels.get(f).copied().unwrap_or(0)))
+        .collect();
+    uncalled_near_hot.sort_by(|a, b| a.0.anchor.cmp(&b.0.anchor));
+    println!("=== RESEARCH SURFACE: UNCALLED GPU KERNELS BESIDE HOT PATHS ({}) ===", uncalled_near_hot.len());
+    if uncalled_near_hot.is_empty() {
+        println!("  (none)");
+    } else {
+        for (n, f, active) in uncalled_near_hot.iter().take(24) {
+            println!("  * {} [{} | 0 callers; co-located with {} active kernels in {}]", n.id, n.anchor, active, f);
+        }
+        if uncalled_near_hot.len() > 24 {
+            println!("  ... (+{} more)", uncalled_near_hot.len() - 24);
+        }
+    }
+    if full {
+        let axioms: Vec<&Node> = g.nodes.values().filter(|n| n.kind == "axiom").collect();
+        let cands: Vec<&Node> = g.nodes.values().filter(|n| matches!(n.kind.as_str(), "candidate" | "theorem")).collect();
+        println!("AXIOMS ({}):", axioms.len());
+        for a in &axioms {
+            println!("  - {} [{}|{}] = {}{}", a.id, a.status, a.anchor, a.value, if a.proof.is_empty() { String::new() } else { format!(" | {}", a.proof) });
+        }
+        println!("CANDIDATES / THEOREMS ({}):", cands.len());
+        for c in &cands {
+            println!("  - {} ({}) [{}|{}] = {}{}", c.id, c.kind, c.status, c.anchor, c.value, if c.proof.is_empty() { String::new() } else { format!(" | {}", c.proof) });
+        }
+    }
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 || args[1] == "-h" || args[1] == "--help" {
@@ -3079,15 +3298,44 @@ fn run() -> Result<(), String> {
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("graph.onto"));
+    let mut research_mode = args.first().map(|s| s.to_lowercase().contains("research")).unwrap_or(false)
+        || std::env::var("ONTO_PROFILE").ok().as_deref() == Some("research");
+    let mut explicit_profile: Option<String> = None;
     let mut i = 1usize;
-    if matches!(args.get(i).map(String::as_str), Some("--state" | "-s")) {
-        state_path = PathBuf::from(args.get(i + 1).ok_or("--state requires path")?);
-        i += 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state" | "-s" => {
+                state_path = PathBuf::from(args.get(i + 1).ok_or("--state requires path")?);
+                i += 2;
+            }
+            "--research" => {
+                research_mode = true;
+                explicit_profile = Some("research".into());
+                i += 1;
+            }
+            "--profile" => {
+                let prof = args.get(i + 1).ok_or("--profile requires coding|research")?;
+                research_mode = prof == "research";
+                explicit_profile = Some(if research_mode { "research" } else { "coding" }.into());
+                i += 2;
+            }
+            _ => break,
+        }
     }
     let _lock = VaultLock::acquire(&state_path);
     let mut g = OntologyGraph::load(&state_path);
     g.meta.insert("_state_path".into(), state_path.to_string_lossy().to_string());
-    let dirty = dispatch(&mut g, &args[i..])?;
+    let mut profile_dirty = false;
+    if let Some(ref prof) = explicit_profile {
+        if g.meta.get("profile").map(String::as_str) != Some(prof.as_str()) {
+            g.meta.insert("profile".into(), prof.clone());
+            profile_dirty = true;
+        }
+    } else if research_mode && g.meta.get("profile").map(String::as_str) != Some("research") {
+        g.meta.insert("profile".into(), "research".into());
+        profile_dirty = true;
+    }
+    let dirty = dispatch(&mut g, &args[i..])? || profile_dirty;
     g.meta.remove("_state_path");
     if dirty {
         g.save(&state_path)?;
@@ -3164,6 +3412,9 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
                             println!("  [{}] {}", s.anchor, s.value.chars().take(90).collect::<String>());
                         }
                     }
+                    if g.meta.get("profile").map(String::as_str) == Some("research") {
+                        print_research_surface(g, false);
+                    }
                 }
             } else {
                 return Err(format!("path not found: {target_s}"));
@@ -3177,10 +3428,12 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
                 .find(|w| w[0] == "--budget")
                 .and_then(|w| w[1].parse().ok())
                 .unwrap_or(600);
+            let word_only = args[i..].iter().any(|a| a == "--word");
+            let case_sens = args[i..].iter().any(|a| a == "--case");
             let is_memory = g.anchors.values().any(|a| !a.iso_date.is_empty());
             if q.is_empty() || q == "status" {
                 let _ = dispatch(g, &["status".into()])?;
-            } else if matches!(q, "locks" | "files" | "symbols" | "timeline" | "latest" | "absent" | "checklist" | "render" | "plan") {
+            } else if matches!(q, "locks" | "files" | "symbols" | "timeline" | "latest" | "absent" | "checklist" | "render" | "plan" | "unused" | "research") {
                 let sub_args: Vec<String> = args[i..].to_vec();
                 let mut qv = vec!["query".into()];
                 qv.extend(sub_args);
@@ -3188,23 +3441,23 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
             } else if is_memory {
                 // Memory bank auto-route: user-only search first; if 0 hits, check all speakers so nothing is missed silently
                 let prev_len = g.searches.len();
-                cmd_find(g, q, false, true, None);
+                cmd_find(g, q, false, true, None, word_only, case_sens);
                 dirty = true;
                 if g.searches.get(prev_len).map(|s| s.hits).unwrap_or(0) == 0 {
                     println!("(0 user-only hits; checking all speakers...)");
-                    cmd_find(g, q, false, false, None);
+                    cmd_find(g, q, false, false, None, word_only, case_sens);
                 }
             } else {
                 // Code vault auto-route: if q matches an anchor, symbol, or working node -> 1-shot worker packet + blast; else text search
                 let ql = q.to_lowercase();
-                let matches_graph = !q.contains('|')
+                let matches_graph = !q.contains('|') && !word_only && !case_sens
                     && (g.anchors.keys().any(|k| k.to_lowercase().contains(&ql))
                         || g.nodes.keys().any(|k| k.to_lowercase().contains(&ql)));
                 if matches_graph {
                     print!("{}", format_worker_packet(g, q, budget));
                     let _ = cmd_query(g, "blast", &[q.to_string(), "--depth".into(), "1".into()]);
                 } else {
-                    cmd_find(g, q, false, false, None);
+                    cmd_find(g, q, false, false, None, word_only, case_sens);
                     dirty = true;
                 }
             }
@@ -3227,10 +3480,13 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
             let mut cmd_str: Option<String> = None;
             let mut mut_file: Option<String> = None;
             let mut proof_id = "suite".to_string();
+            let mut id_explicit = false;
             let mut nodes_csv = String::new();
             let mut lines_csv = String::new();
             let mut expect_red = false;
             let mut do_reprove = false;
+            let mut refute_node: Option<String> = None;
+            let mut idle_gpu = false;
             let mut timeout_s: u64 = 120;
             let mut explicit_repo: Option<String> = None;
             let mut j = i;
@@ -3238,18 +3494,73 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
                 match args[j].as_str() {
                     "--cmd" if j + 1 < args.len() => { cmd_str = Some(args[j + 1].clone()); j += 2; }
                     "--mutate" if j + 1 < args.len() => { mut_file = Some(args[j + 1].clone()); j += 2; }
-                    "--id" if j + 1 < args.len() => { proof_id = args[j + 1].clone(); j += 2; }
+                    "--id" if j + 1 < args.len() => { proof_id = args[j + 1].clone(); id_explicit = true; j += 2; }
                     "--nodes" if j + 1 < args.len() => { nodes_csv = args[j + 1].clone(); j += 2; }
                     "--lines" if j + 1 < args.len() => { lines_csv = args[j + 1].clone(); j += 2; }
+                    "--refute" if j + 1 < args.len() => { refute_node = Some(args[j + 1].trim_start_matches('@').to_string()); j += 2; }
                     "--repo" if j + 1 < args.len() => { explicit_repo = Some(args[j + 1].clone()); j += 2; }
                     "--timeout" if j + 1 < args.len() => { timeout_s = args[j + 1].parse().unwrap_or(120); j += 2; }
                     "--expect-red" => { expect_red = true; j += 1; }
+                    "--idle-gpu" => { idle_gpu = true; j += 1; }
                     "--reprove" => { do_reprove = true; j += 1; }
                     other if cmd_str.is_none() && !other.starts_with("--") => { cmd_str = Some(other.to_string()); j += 1; }
                     _ => { j += 1; }
                 }
             }
-            if let Some(ref mf) = mut_file {
+            let mut idle_gpu_ok = false;
+            if idle_gpu {
+                match detect_competing_gpu_procs() {
+                    Ok(competing) if !competing.is_empty() => {
+                        g.meta.insert("contaminated_gpu".into(), competing.join(" | "));
+                        dirty = true;
+                    }
+                    Ok(_) => {
+                        idle_gpu_ok = true;
+                    }
+                    Err(err) => {
+                        g.meta.insert("contaminated_gpu".into(), format!("idle_check_failed:{err}"));
+                        dirty = true;
+                    }
+                }
+            }
+            if let Some(ref rnode) = refute_node {
+                let reason = if let Some(ref c) = cmd_str {
+                    let mut cmd = Command::new("bash");
+                    cmd.arg("-lc").arg(c);
+                    let (ok, stdout, stderr) = run_with_timeout(cmd, timeout_s)?;
+                    let err_low = stderr.to_lowercase();
+                    if !ok && (err_low.contains("command not found") || err_low.contains("timeout (") || err_low.contains("timed out") || err_low.contains("permission denied")) {
+                        return Err(format!("refute probe errored (not a valid refutation): {}", stderr.trim()));
+                    }
+                    let summary = if ok {
+                        let t: String = stdout.lines().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
+                        if t.is_empty() { "kill-probe exit 0".into() } else { t }
+                    } else {
+                        let combined = if !stderr.trim().is_empty() { stderr.trim() } else { stdout.trim() };
+                        combined.lines().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ")
+                    };
+                    format!("refuted via `{}` => {}", c.chars().take(60).collect::<String>(), summary.chars().take(220).collect::<String>())
+                } else {
+                    "refuted manually".into()
+                };
+                if idle_gpu_ok && cmd_str.is_some() {
+                    g.meta.remove("contaminated_gpu");
+                }
+                let entry = g.nodes.entry(rnode.clone()).or_insert_with(|| Node {
+                    id: rnode.clone(),
+                    kind: "candidate".into(),
+                    value: rnode.clone(),
+                    anchor: String::new(),
+                    date: String::new(),
+                    status: "REFUTED".into(),
+                    proof: reason.clone(),
+                    hash: String::new(),
+                });
+                entry.status = "REFUTED".into();
+                entry.proof = reason.clone();
+                println!("REFUTED [{rnode}]: {reason}");
+                dirty = true;
+            } else if let Some(ref mf) = mut_file {
                 let test_cmd = cmd_str.as_deref().ok_or("check --mutate <file> requires --cmd \"<test>\"")?;
                 let target_lines = parse_line_spec(&lines_csv);
                 cmd_mutate(g, mf, test_cmd, &target_lines, 8, timeout_s)?;
@@ -3257,14 +3568,21 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
             } else if let Some(ref c) = cmd_str {
                 let targets: Vec<String> = if !nodes_csv.is_empty() {
                     nodes_csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
+                } else if id_explicit {
+                    // Explicit `--id <node>`: prove ONLY that node if present (never fall through to all open bugs on a typo!)
+                    if g.nodes.contains_key(&proof_id) { vec![proof_id.clone()] } else { Vec::new() }
                 } else {
+                    // Never auto-prove research `candidate`/`theorem` nodes from an unscoped coding check!
                     g.nodes
                         .values()
-                        .filter(|n| matches!(n.kind.as_str(), "constraint" | "invariant" | "bug" | "edit") && n.status != "PROVED")
+                        .filter(|n| matches!(n.kind.as_str(), "constraint" | "invariant" | "bug" | "edit") && !matches!(n.status.as_str(), "PROVED" | "REFUTED" | "WAIVED"))
                         .map(|n| n.id.clone())
                         .collect()
                 };
                 cmd_prove(g, &proof_id, &targets, expect_red, None, None, Some(c), timeout_s)?;
+                if idle_gpu_ok && g.nodes.get(&proof_id).map(|n| matches!(n.status.as_str(), "PROVED" | "RED_CONFIRMED")).unwrap_or(false) {
+                    g.meta.remove("contaminated_gpu");
+                }
                 dirty = true;
             }
             if do_reprove {
@@ -3295,7 +3613,7 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
             let proofs = g.nodes.values().filter(|n| n.kind == "proof").count();
             let proved = working.iter().filter(|n| n.status == "PROVED" || n.status == "WAIVED").count();
             let stale = working.iter().filter(|n| matches!(n.status.as_str(), "STALE" | "STALE_PROOF" | "AMBIGUOUS_RELOC")).count();
-            let open_assump = working.iter().filter(|n| n.kind == "assumption" && !matches!(n.status.as_str(), "VERIFIED" | "PROVED" | "DISPROVED" | "WAIVED")).count();
+            let open_assump = working.iter().filter(|n| n.kind == "assumption" && !matches!(n.status.as_str(), "PROVED" | "DISPROVED" | "REFUTED" | "WAIVED")).count();
             let open_mut = working.iter().filter(|n| n.kind == "mutant" && !matches!(n.status.as_str(), "PROVED" | "WAIVED")).count();
             let w_edges = g.edges.iter().filter(|e| !is_raw_code_edge(e) && !(e.rel == "proves" && e.src.starts_with("proof:"))).count();
             println!(
@@ -3332,11 +3650,17 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
             let nid = args.get(i).ok_or("reanchor requires <node_id> <anchor[:L#]> [--match <sub|>]")?;
             let new_anchor = args.get(i + 1).ok_or("reanchor requires <anchor[:L#]>")?;
             let must_match = args.windows(2).find(|w| w[0] == "--match").map(|w| w[1].as_str()).unwrap_or("");
+            if !must_match.is_empty() && parse_line_anchor(new_anchor).1.is_none() {
+                return Err(format!("reanchor --match requires explicit line anchor <file:L#>, got {new_anchor:?}"));
+            }
             let existing = g.nodes.get(nid).cloned().ok_or_else(|| format!("node not found: {nid}"))?;
-            let mut argv = vec!["node".into(), existing.id, existing.kind, existing.value, "--anchor".into(), new_anchor.clone()];
+            let mut argv = vec!["node".into(), existing.id.clone(), existing.kind, existing.value, "--anchor".into(), new_anchor.clone()];
             if !existing.date.is_empty() { argv.push("--date".into()); argv.push(existing.date); }
             if !must_match.is_empty() { argv.push("--match".into()); argv.push(must_match.into()); }
             if dispatch(g, &argv)? { dirty = true; }
+            if !must_match.is_empty() && g.nodes.get(&existing.id).map(|n| n.status == "UNVERIFIED").unwrap_or(false) {
+                return Err(format!("reanchor --match {:?} failed on {}", must_match, new_anchor));
+            }
             Ok(())
         }
         "reprove" => {
@@ -3495,18 +3819,22 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
             let q = args.get(i).ok_or("find requires <query>")?;
             let mut all = false;
             let mut user_only = false;
+            let mut word_only = false;
+            let mut case_sens = false;
             let mut file_filter: Option<String> = None;
             let mut j = i + 1;
             while j < args.len() {
                 match args[j].as_str() {
                     "--all" => { all = true; j += 1; }
                     "--user-only" => { user_only = true; j += 1; }
+                    "--word" => { word_only = true; j += 1; }
+                    "--case" => { case_sens = true; j += 1; }
                     "--file" => { file_filter = args.get(j + 1).cloned(); j += 2; }
                     _ => { j += 1; }
                 }
             }
             dirty = true;
-            cmd_find(g, q, all, user_only, file_filter.as_deref());
+            cmd_find(g, q, all, user_only, file_filter.as_deref(), word_only, case_sens);
             Ok(())
         }
         "show" => {
@@ -3607,13 +3935,33 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
                 date = d.fmt_iso();
             }
             // Preserve prior RED_CONFIRMED status when re-anchoring a verified bug node after editing!
+            // v0.11.0 (Fable fix): `assumption`, `candidate`, and `theorem` nodes NEVER auto-become `VERIFIED`
+            // merely because an anchor line exists — they stay `ASSERTED` (preserving `open_assumptions` & taint)
+            // until proved, refuted, waived, or edge-resolved! `axiom` records file hash provenance.
+            let mut axiom_meta = String::new();
             let final_status = if status == "VERIFIED" && g.nodes.get(&id).map(|n| n.status == "RED_CONFIRMED").unwrap_or(false) {
                 "RED_CONFIRMED".to_string()
+            } else if status == "VERIFIED" && matches!(kind.as_str(), "assumption" | "candidate" | "theorem") {
+                "ASSERTED".to_string()
+            } else if kind == "axiom" && status == "VERIFIED" {
+                let fhash = resolve_anchor(g, &base_anchor)
+                    .and_then(|a| fs::read_to_string(anchor_file_path(&a.path)).ok())
+                    .map(|s| fnv1a_12(&s))
+                    .unwrap_or_default();
+                let git_sha = infer_repo_dir(g, None)
+                    .and_then(|rd| Command::new("git").args(["-C", &rd.to_string_lossy(), "rev-parse", "--short", "HEAD"]).output().ok())
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default();
+                axiom_meta = format!("file_hash={fhash}{}", if git_sha.is_empty() { String::new() } else { format!(" commit={git_sha}") });
+                if !must_match.is_empty() { "MEASURED".to_string() } else { "ANCHORED_UNHASHED".to_string() }
             } else {
                 status.clone()
             };
             let proof = conflict.clone().unwrap_or_else(|| {
-                if final_status == "RED_CONFIRMED" {
+                if !axiom_meta.is_empty() {
+                    axiom_meta
+                } else if final_status == "RED_CONFIRMED" {
                     g.nodes.get(&id).map(|n| n.proof.clone()).unwrap_or_default()
                 } else {
                     String::new()
@@ -3627,9 +3975,9 @@ fn dispatch(g: &mut OntologyGraph, args: &[String]) -> Result<bool, String> {
             if let Some(c) = conflict {
                 println!("NODE {id} => CONFLICT (quote found in {c}, NOT {anchor})");
             } else if !line_preview.is_empty() {
-                println!("NODE {id} => {status} [anchor={anchor} hash={line_hash}] | `{line_preview}`");
+                println!("NODE {id} => {final_status} [anchor={anchor} hash={line_hash}] | `{line_preview}`");
             } else {
-                println!("NODE {id} => {status} [anchor={anchor} date={date}]");
+                println!("NODE {id} => {final_status} [anchor={anchor} date={date}]");
             }
             Ok(())
         }
@@ -3905,14 +4253,83 @@ mod tests {
         assert!(r1.taints.iter().any(|t| t == "ungrounded_assumption:a1"));
         assert!(r1.taints.iter().any(|t| t == "open_constraint:c1"));
 
-        // Prove constraint and waive/verify assumption -> UNTAINTED while still surfacing trust audit item
+        // Prove constraint and prove assumption -> UNTAINTED while still surfacing trust audit item
         cmd_prove(&mut g, "p1", &["c1".into()], false, None, None, Some("echo ok"), 10).unwrap();
-        g.nodes.get_mut("a1").unwrap().status = "VERIFIED".into();
+        g.nodes.get_mut("a1").unwrap().status = "PROVED".into();
         let r2 = compute_receipt(&g, None);
         assert_eq!(r2.verdict, "UNTAINTED");
         assert!(r2.taints.is_empty());
         assert_eq!(r2.trust_items.len(), 1);
         assert_ne!(r1.receipt_hash, r2.receipt_hash);
+    }
+
+    #[test]
+    fn v0110_dual_profile_assumption_refute_word_find_and_unused_kernels() {
+        let td = std::env::temp_dir().join("onto_oracle_test_v0110");
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(td.join("src")).unwrap();
+        fs::write(
+            td.join("src/engine.rs"),
+            "fn run() {\n    e.pso(&self.gpu.pso(\"k_hot_gemm\"));\n    let tap = TapCaptureArgs {};\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            td.join("src/verify.metal"),
+            "kernel void k_hot_gemm() {}\nkernel void k_unused_direct() {}\n",
+        )
+        .unwrap();
+        let mut g = OntologyGraph::default();
+        g.meta.insert("profile".into(), "research".into());
+        dispatch(&mut g, &["init".into(), td.to_string_lossy().to_string()]).unwrap();
+
+        // 1. Anchored assumption MUST stay ASSERTED (NOT VERIFIED) and taint the receipt!
+        dispatch(
+            &mut g,
+            &["note".into(), "@a_anc = assumption(\"unproven perf guess\", src/engine.rs:L2)".into()],
+        )
+        .unwrap();
+        assert_eq!(g.nodes["a_anc"].status, "ASSERTED");
+        let r1 = compute_receipt(&g, None);
+        assert_eq!(r1.verdict, "TAINTED");
+        assert!(r1.taints.iter().any(|t| t == "ungrounded_assumption:a_anc"));
+
+        // 2. First-class candidate + check --refute -> REFUTED (cleanly closes taint, distinct from RED_CONFIRMED!)
+        dispatch(
+            &mut g,
+            &["note".into(), "@cand_dead = candidate(\"pack lanes 8..31\", src/verify.metal:L2)".into()],
+        )
+        .unwrap();
+        assert_eq!(g.nodes["cand_dead"].status, "ASSERTED");
+        dispatch(
+            &mut g,
+            &["check".into(), "--refute".into(), "@cand_dead".into(), "--cmd".into(), "echo 'BW saturated at 680 GB/s'".into()],
+        )
+        .unwrap();
+        assert_eq!(g.nodes["cand_dead"].status, "REFUTED");
+        dispatch(
+            &mut g,
+            &["check".into(), "--refute".into(), "@a_anc".into(), "--cmd".into(), "echo 'refuted'".into()],
+        )
+        .unwrap();
+        let r2 = compute_receipt(&g, None);
+        assert_eq!(r2.verdict, "UNTAINTED");
+
+        // 3. Word-boundary find: `pca` MUST NOT match `TapCaptureArgs`!
+        let prev = g.searches.len();
+        cmd_find(&mut g, "pca", false, false, None, true, false);
+        assert_eq!(g.searches[prev].hits, 0);
+
+        // 4. Scoped `--id <node>` in `check` MUST NOT rubber-stamp unrelated open bugs!
+        dispatch(&mut g, &["note".into(), "@recovery = bug(\"rec\", src/engine.rs:L2)".into()]).unwrap();
+        dispatch(&mut g, &["note".into(), "@publication = bug(\"pub\", src/engine.rs:L3)".into()]).unwrap();
+        dispatch(&mut g, &["check".into(), "--id".into(), "recovery".into(), "--cmd".into(), "echo ok".into()]).unwrap();
+        assert_eq!(g.nodes["recovery"].status, "PROVED");
+        assert_ne!(g.nodes["publication"].status, "PROVED");
+
+        // 5. Research surface finds `k_unused_direct` co-located with active `k_hot_gemm`!
+        assert!(g.edges.iter().any(|e| matches!(e.rel.as_str(), "gpu_dispatch" | "calls") && e.dst.ends_with("::k_hot_gemm")));
+        assert!(!g.edges.iter().any(|e| matches!(e.rel.as_str(), "gpu_dispatch" | "calls") && e.dst.ends_with("::k_unused_direct")));
+        let _ = fs::remove_dir_all(&td);
     }
 
     #[test]
@@ -4069,6 +4486,43 @@ mod tests {
         // 5. Assumption resolved by `fact -contradicts-> assumption` clears ungrounded_assumption taint!
         let r = compute_receipt(&g, None);
         assert_eq!(r.verdict, "UNTAINTED", "expected UNTAINTED, got taints={:?}", r.taints);
+
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn v0111_under_the_hood_sync_taint_and_gpu_dispatch_meta() {
+        let td = std::env::temp_dir().join("onto_oracle_test_v0111");
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        fs::write(
+            td.join("engine.rs"),
+            "fn run_step() {\n    self.go(e, C_ATTN, \"k_fast_attn\", &a, (nsp, NKV, 1), 128);\n}\n",
+        ).unwrap();
+        fs::write(td.join("kernels.metal"), "kernel void k_fast_attn() {}\n").unwrap();
+        fs::write(
+            td.join("wal.py"),
+            "import threading\nl1 = threading.Lock()\nl2 = threading.Lock()\ndef flush():\n    with l1:\n        with l2:\n            pass\n",
+        ).unwrap();
+
+        let mut g = OntologyGraph::default();
+        dispatch(&mut g, &["init".into(), td.to_string_lossy().to_string()]).unwrap();
+        // 1. GPU dispatch edge automatically carries grid & tg metadata under the hood
+        let ge = g.edges.iter().find(|e| e.src == "sym:engine::run_step" && e.dst == "sym:kernels::k_fast_attn").expect("gpu edge");
+        assert!(ge.note.contains("grid=(nsp, NKV, 1)") && ge.note.contains("tg=128"), "got note={}", ge.note);
+
+        // 2. Dropping locks in wal.py triggers sync_topology_drift_unproved TAINT until a sync/concurrency proof passes
+        fs::write(td.join("wal.py"), "def flush():\n    return None\n").unwrap();
+        dispatch(&mut g, &["note".into(), "@e1 = edit(\"simplify flush\", wal.py:L1)".into()]).unwrap();
+        dispatch(&mut g, &["check".into(), "--cmd".into(), "echo unit_ok".into()]).unwrap();
+        let r1 = compute_receipt(&g, None);
+        assert_eq!(r1.verdict, "TAINTED");
+        assert!(r1.taints.iter().any(|t| t.starts_with("sync_topology_drift_unproved:")), "taints={:?}", r1.taints);
+
+        // 3. Running an explicit concurrency/lock proof clears sync_topology_drift_unproved taint!
+        dispatch(&mut g, &["check".into(), "--id".into(), "lock_concurrency_stress".into(), "--cmd".into(), "echo ok".into()]).unwrap();
+        let r2 = compute_receipt(&g, None);
+        assert!(!r2.taints.iter().any(|t| t.starts_with("sync_topology_drift_unproved:")), "taints={:?}", r2.taints);
 
         let _ = fs::remove_dir_all(&td);
     }
