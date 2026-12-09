@@ -81,7 +81,7 @@ pub(crate) const C_MIXF: u32 = 6; pub(crate) const C_ROUTER: u32 = 7; pub(crate)
 pub(crate) const C_OMIX: u32 = 12; pub(crate) const C_LMHEAD: u32 = 13; pub(crate) const C_ARGMAX: u32 = 14;
 
 pub const KERNELS: &[&str] = &[
-    "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine",
+    "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine", "k_pack_k_i8", "k_attn_far_kpack_i8",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm",
     "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
@@ -715,6 +715,12 @@ pub struct Engine {
     pub use_pass2_slot_for_2p: std::cell::Cell<bool>,
     /// Opt-in Local-1024 Pre-Pass + Per-Key `simd_ballot` Zero-V-Load Skipping threshold (`0.0` = exact off).
     pub vskip_tau: std::cell::Cell<f32>,
+    /// Opt-in far split-K count target for V-skipping (`0` = stock `split_kps`; `96` recommended for 64K-256K).
+    pub far_splits: std::cell::Cell<usize>,
+    /// Opt-in SIMD-interleaved INT8 Far-K tile packing (`INK_KPACK_INT8=1`, default `false` = zero extra VRAM).
+    pub kpack_int8: std::cell::Cell<bool>,
+    /// Lazily allocated SIMD-interleaved INT8 Far-K tile cache (`(buf, cap_tiles, packed_tiles_per_full_slot)`).
+    far_kpack: RefCell<Option<(Buf, usize, Vec<usize>)>>,
     /// Opt-in Warm-Start 2-Pass (`WS2P-P0`): skip Pass 0, warm-start `(b0_p0, b1_p0)` from `prelude` (zero-weight or P0-Bridge),
     /// then run FULL Pass 1 (`slot_of(1)`) + Pass 2 (`slot_of(2)`) + Coda (36 visits, 100% `.ikv` & DSpark tap compatible!).
     pub skip_pass0: std::cell::Cell<bool>,
@@ -937,6 +943,12 @@ impl Engine {
             skip_visit_mask: std::cell::Cell::new(0), skip_moe_mask: std::cell::Cell::new(0),
             per_stage_moe: std::cell::Cell::new(None), amateur_coda_moe: std::cell::Cell::new(None), use_pass2_slot_for_2p: std::cell::Cell::new(false),
             vskip_tau: std::cell::Cell::new(std::env::var("INK_VSKIP_TAU").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)),
+            far_splits: std::cell::Cell::new({
+                let kpack_on = std::env::var("INK_KPACK_INT8").map(|v| v != "0" && !v.is_empty()).unwrap_or(false);
+                std::env::var("INK_FAR_SPLITS").ok().and_then(|s| s.parse().ok()).unwrap_or(if kpack_on { 96 } else { 0 })
+            }),
+            kpack_int8: std::cell::Cell::new(std::env::var("INK_KPACK_INT8").map(|v| v != "0" && !v.is_empty()).unwrap_or(false)),
+            far_kpack: RefCell::new(None),
             skip_pass0: std::cell::Cell::new(false),
             stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
@@ -2383,7 +2395,58 @@ impl Engine {
 
     pub fn reset(&self) {
         self.tier_reset();
+        self.invalidate_far_kpack();
         unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
+    }
+
+    /// Invalidate cached SIMD-interleaved INT8 Far-K tiles (call whenever full-attention KV is rewritten or reset).
+    pub fn invalidate_far_kpack(&self) {
+        if let Some((_, _, ref mut packed)) = *self.far_kpack.borrow_mut() {
+            for p in packed.iter_mut() { *p = 0; }
+        }
+    }
+
+    /// Lazily allocate and pre-pack immutable far keys `[0 .. (n_far / 8) * 8)` across all full-attention slots
+    /// into SIMD-interleaved INT8 tiles (`1,056 B` per 8-key tile). Returns `(bytes, gpu_ms)`.
+    pub fn prepack_far_k(&self, n_far: usize) -> (usize, f64) {
+        if self.kv8 || n_far < 8 { return (0, 0.0); }
+        let want_tiles = n_far / 8;
+        let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
+        let cap_tiles = (self.max_ctx / 8).max(want_tiles);
+        let mut guard = self.far_kpack.borrow_mut();
+        if guard.is_none() || guard.as_ref().unwrap().1 < want_tiles {
+            let bytes = n_full * NKV * cap_tiles * 1056;
+            *guard = Some((self.gpu.buffer(bytes), cap_tiles, vec![0usize; n_full]));
+        }
+        let (buf, cap_t, packed) = guard.as_mut().unwrap();
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        e.buf(&self.kv_full.borrow(), 0, 3);
+        e.pso(&self.gpu.pso("k_pack_k_i8"));
+        let mut dispatched = false;
+        for slot in 0..self.n_slot {
+            let (is_swa, fi) = self.slot_kind[slot];
+            if is_swa { continue; }
+            if want_tiles < packed[fi] { packed[fi] = 0; }
+            let t0 = packed[fi];
+            if want_tiles > t0 {
+                let (kb, _, cap) = self.kv_slot(slot);
+                let nt = want_tiles - t0;
+                e.buf(buf, fi * NKV * *cap_t * 1056, 10);
+                e.bytes(&[kb, cap, t0 as u32, *cap_t as u32], 5);
+                e.dispatch((nt, NKV, 1), 256);
+                packed[fi] = want_tiles;
+                dispatched = true;
+            }
+        }
+        e.end();
+        if dispatched {
+            cb.commit();
+            cb.waitUntilCompleted();
+            (buf.length(), (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3)
+        } else {
+            (buf.length(), 0.0)
+        }
     }
 
     /// Copy loop-pass KV cache (Full positions `0..n_toks` + full SWA ring) and conv state `cs`
@@ -2391,6 +2454,7 @@ impl Engine {
     pub fn copy_loop_pass_state(&self, src_pass: usize, dst_pass: usize, n_toks: usize) {
         assert!(src_pass < N_PASS && dst_pass < N_PASS && src_pass != dst_pass);
         assert!(!self.tier_on(), "copy_loop_pass_state requires in-memory KV");
+        self.invalidate_far_kpack();
         let kvb = self.kvb;
         let full_buf = self.kv_full.borrow();
         let swa_buf = self.kv_swa.borrow();
@@ -3476,7 +3540,12 @@ impl Engine {
             if !l.swa && vs_mode != 0 && nkeys > EXT + 1024 {
                 let n_loc = EXT;
                 let n_far = nkeys - n_loc;
-                let kps_f = Self::split_kps(n_far);
+                let fsp = self.far_splits.get();
+                let kps_f = if fsp == 0 {
+                    Self::split_kps(n_far)
+                } else {
+                    KPS_CHUNK * n_far.div_ceil(KPS_CHUNK * fsp.min(MAX_SPLIT - 1))
+                };
                 let nsp_f = n_far.div_ceil(kps_f);
                 nsplit = nsp_f + 1;
                 // Stage 1: Exact Local-1024 pre-pass (updates CS + stores current K/V + writes M_loc, L_loc into split nsp_f)
@@ -3486,13 +3555,45 @@ impl Engine {
                     noown: 0, pad: 1, ..base
                 };
                 self.go(e, C_ATTN, "k_attn", &a_loc, (1, NKV, 1), 128);
-                // Stage 2: Far splits [0..n_far) seeded with (M_loc, L_loc) -> per-key V-skipping (exact K, exact L!)
-                let a_far = AttnArgs {
-                    nkeys: n_far as u32, first_pos: 0, ring: 0,
-                    kps: kps_f as u32, nsplit: nsplit as u32, sp0: 0,
-                    noown: 1, pad: vs_mode, lastbias: vs_param, ..base
-                };
-                self.go(e, C_ATTN, "k_attn", &a_far, (nsp_f, NKV, 1), 128);
+                // Stage 2: Far splits [0..n_far) seeded with (M_loc, L_loc) -> per-key V-skipping (+ optional INT8 Far-K)
+                let use_kpack = self.kpack_int8.get() && !self.kv8 && (vs_mode == 2u32 || vs_mode == 4u32) && n_far >= 8;
+                if use_kpack {
+                    let want_tiles = n_far / 8;
+                    let fi = self.slot_kind[slot].1;
+                    let mut guard = self.far_kpack.borrow_mut();
+                    if guard.is_none() || guard.as_ref().unwrap().1 < want_tiles {
+                        let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
+                        let cap_tiles = (self.max_ctx / 8).max(want_tiles);
+                        *guard = Some((self.gpu.buffer(n_full * NKV * cap_tiles * 1056), cap_tiles, vec![0usize; n_full]));
+                    }
+                    let (buf, cap_t, packed) = guard.as_mut().unwrap();
+                    if want_tiles < packed[fi] { packed[fi] = 0; }
+                    let t0 = packed[fi];
+                    if want_tiles > t0 {
+                        let (kb, _, cap) = self.kv_slot(slot);
+                        e.buf(buf, fi * NKV * *cap_t * 1056, 10);
+                        e.pso(&self.gpu.pso("k_pack_k_i8"));
+                        e.bytes(&[kb, cap, t0 as u32, *cap_t as u32], 5);
+                        e.dispatch((want_tiles - t0, NKV, 1), 256);
+                        e.barrier();
+                        packed[fi] = want_tiles;
+                    }
+                    e.buf(buf, fi * NKV * *cap_t * 1056, 10);
+                    let a_far = AttnArgs {
+                        nkeys: n_far as u32, first_pos: 0, ring: *cap_t as u32,
+                        kps: kps_f as u32, nsplit: nsplit as u32, sp0: 0,
+                        ctr: (want_tiles * 8) as u32,
+                        noown: 1, pad: vs_mode, lastbias: vs_param, ..base
+                    };
+                    self.go(e, C_ATTN, "k_attn_far_kpack_i8", &a_far, (nsp_f, NKV, 1), 128);
+                } else {
+                    let a_far = AttnArgs {
+                        nkeys: n_far as u32, first_pos: 0, ring: 0,
+                        kps: kps_f as u32, nsplit: nsplit as u32, sp0: 0,
+                        noown: 1, pad: vs_mode, lastbias: vs_param, ..base
+                    };
+                    self.go(e, C_ATTN, "k_attn", &a_far, (nsp_f, NKV, 1), 128);
+                }
                 used_vskip = true;
             } else {
                 let kps = Self::split_kps(nkeys);

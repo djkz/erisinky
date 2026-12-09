@@ -148,9 +148,10 @@ pub fn run_kv_probe(
         n as f64 / pf_sec.max(1e-9)
     );
 
-    // 3. Snapshot post-prefill state (cs, kv_swa) and clean CPU copy of kv_full[0..n]
+    // 3. Snapshot post-prefill state (cs, kv_swa) and clean CPU copy of kv_full[0..n] (skip huge CPU backup for vskip/kpack-only runs)
     let snap = eng.snapshot();
-    let kv_backup = backup_kv_full(eng, &full_slots, n);
+    let need_kv_backup = flags.heads || flags.rotquant || flags.centroid || flags.sparse || flags.crosspass || flags.astra;
+    let kv_backup = if need_kv_backup { backup_kv_full(eng, &full_slots, n) } else { KvFullBackup { n: 0, data: Vec::new() } };
 
     // 4. Exact FP16 reference decode
     let (ref_toks, ref_logits, ref_routes, ref_ms) = run_reference_decode(eng, &snap, n, first_tok, d);
@@ -275,6 +276,42 @@ pub fn run_kv_probe(
         eng.vskip_tau.set(0.0);
     }
 
+    if flags.kpack {
+        let tau = std::env::var("INK_VSKIP_TAU").ok().and_then(|v| v.parse().ok()).unwrap_or(1e-4f32);
+        let fsp = std::env::var("INK_FAR_SPLITS").ok().and_then(|v| v.parse().ok()).unwrap_or(96usize);
+        let (pk_bytes, pk_ms) = eng.prepack_far_k(n.saturating_sub(EXT));
+        println!("\n================================================================================");
+        println!("  [KPACK GPU E2E A/B/A/B] SIMD-Interleaved INT8 Far-K + {fsp} Far Splits + V-Skip (tau={tau:.1e})");
+        println!("  n={n} tok | d={d} steps | pack={:.2} MiB in {pk_ms:.2} ms GPU", pk_bytes as f64 / (1024.0 * 1024.0));
+        println!("================================================================================");
+        println!("  {:>24} | {:>9} {:>8} | {:>10} {:>10} | {:>9}", "mode", "ms/step", "tok/s", "mean KL", "worst KL", "argmax");
+        let cases: &[(&str, f32, usize, bool)] = &[
+            ("exact_fp16 (A0)",          0.0,  0,   false),
+            ("vskip_fp16_stock (A1)",    tau,  0,   false),
+            ("vskip_i8_96split (B1)",    tau,  fsp, true),
+            ("vskip_fp16_stock (A2)",    tau,  0,   false),
+            ("vskip_i8_96split (B2)",    tau,  fsp, true),
+            ("vskip_fp16_96split (C1)",  tau,  fsp, false),
+            ("vskip_i8_96split (B3)",    tau,  fsp, true),
+            ("exact_fp16 (A3)",          0.0,  0,   false),
+        ];
+        for &(label, t_val, sp_val, kp_val) in cases {
+            eng.vskip_tau.set(t_val);
+            eng.far_splits.set(sp_val);
+            eng.kpack_int8.set(kp_val);
+            let t0 = Instant::now();
+            let ev = eval_decode(eng, &snap, n, &ref_toks, &ref_logits, d);
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / d as f64;
+            println!(
+                "  {:>24} | {:>7.2}ms {:>7.2} | {:>10.2e} {:>10.2e} | {:>4}/{:<4}",
+                label, ms, 1000.0 / ms, ev.mean_kl, ev.worst_kl, ev.agree, d
+            );
+        }
+        eng.vskip_tau.set(0.0);
+        eng.far_splits.set(0);
+        eng.kpack_int8.set(false);
+    }
+
     // Free qcap before crosspass & zipf to keep peak RAM minimal
     *eng.qcap.borrow_mut() = None;
 
@@ -309,6 +346,7 @@ struct ProbeFlags {
     zipf: bool,
     astra: bool,
     vskip: bool,
+    kpack: bool,
 }
 
 impl ProbeFlags {
@@ -322,6 +360,7 @@ impl ProbeFlags {
             zipf: false,
             astra: false,
             vskip: false,
+            kpack: false,
         };
         for tok in s.split(',').map(|x| x.trim().to_ascii_lowercase()) {
             match tok.as_str() {
@@ -341,6 +380,7 @@ impl ProbeFlags {
                 "zipf" => f.zipf = true,
                 "astra" => f.astra = true,
                 "vskip" => f.vskip = true,
+                "kpack" => f.kpack = true,
                 other => {
                     eprintln!(
                         "[kv_probe] unknown subtest '{other}' (expected all|heads|rotquant|centroid|sparse|crosspass|zipf|astra|vskip)"
