@@ -223,6 +223,50 @@ builds).
 Not exercised: a hook with structural tensors (sconv, AttnRes queries), two different hooks in one block (the test
 adapter is one hook without those), sampled `step_many_with`.
 
+### Branch `ride-costs`: a rider's cost to main
+
+Where the verify picks a kernel or path by row count, and what a fifth row (main's K+1 = 4 and one rider) changes:
+- Fused lm-head top-k (`_4`/`_6`/`_8`): T=5 ran `_6` with a padded sixth row, T=7 `_8` with a padded eighth. Now exact
+  5- and 7-row loops.
+- Router dot (`k_router_topk_route_verify`): any T > 4 ran 8 rows. Now 5..7 run only their rows. Its top-k step runs 4
+  tokens per round (4 simdgroups), so T=5..8 take two rounds: not changed.
+- MoE tiles: an expert routed by 5..8 rows runs 8 accumulators, and gate-up drops its preload. Not changed: with one
+  rider, a tile reaches 5 only when the rider picks an expert all 4 of main's rows picked.
+- Flat or exact per row already: QKV/WO (one 8-row tensor tile), the controllers' bf16 matvec, mixes, gain/forget.
+  Attention, K/V prep and post-convs run per sequence on its own row count, so main stays at 4 rows.
+- Rejected: main on the 4-row kernels and riders in a second 1-row pass. It reads the lm-head and the dense weights
+  twice, and the head alone (~0.5 GB) costs more than the padded rows.
+
+The per-rider step cost was +2.4, +2.5, +2.9 ms for riders 1, 2 and 3 (07:50 run), with no step at 4 -> 5. Most of
+it is likely the rider's own experts (EST): different roles share few experts (2 streams route to 1.6-1.7x one stream's
+union), so most of a rider's token's experts are loads main's 4 rows do not make.
+
+Under several hooks (`encode_verify_tokens_dense_multi_hooks`, a mixed block):
+- The loop controllers run stage by stage across the row groups: down, gain/forget, apply, each one dispatch per group
+  under its hook and one barrier. That is 3 barriers per controller call, not 3 per group (`ctrl_b_groups`).
+- LoRA: each hooked group's stage A (`tmp = A.x`) is dispatched beside the base GEMM, which reads the same input. Each
+  group has its own tmp rows (`plora_tmp + 256 * first row`). Then every group's stage B runs, with one barrier.
+- `step_ride` orders the riders: those under no hook first (they join main's group), then each hook's riders together.
+  `[A--]` was 3 groups and is now 2. `step_many_with` keeps the caller's order.
+- A one-group block (the single verify, and any block under one hook or none) encodes the same commands as before.
+
+Without the GPU: the release build and its examples compile with no warnings. The Metal source compiles with the
+runtime compiler (Metal 4.0, fast math, as at load). The `api` and `dspark` unit tests pass. Clippy has no new warning
+in the changed lines.
+
+On the GPU (`B` this tree, `B0` the `ride-along` worktree at bfe7581; run base and branch alternately, since the same
+arm differed by ~1 ms/step between two 07:50 runs):
+
+| Command | Expect |
+|---|---|
+| `$B check-spec -m $M --dspark $D` | bit-exact (the 5/7-row loops add the same per-row arithmetic) |
+| `api_ab` from `B0` twice, then from this tree; stdout, `(ms N)` stripped, diffed | the two base runs agree; this tree's agrees |
+| `persona_ab -- --model $M --dspark $D --adapter $A` from `B0` twice, then this tree; diffed | agree (the single path under a hook, same commands) |
+| `$B bench-persona -m $M --dspark $D --spec-k 3 --adapter $A --prompts $P -n 128 --policy 4L+ws5p+dspark` | every row of every pattern `identical`. `A-A` runs two groups under one hook at once (separate tmp rows). Mixed patterns faster than on `B0` |
+| `bench-ride -m $M --dspark $D --policy 4L+ws5p+dspark --spec-k 3 --prompts $P -n 256`, `B0` / `B` / `B0` / `B` | every row `identical`; `[-]` and `[---]` ms/step at or below `B0`'s (the T=5/7 loops) |
+| the same with `--adapter $A`, alternated | `identical`; `[A]` closer to `[-]` than on `B0` (31.98 vs 28.97 ms), `[A--]` below `B0`'s 38.34 |
+| the same with `--policy 4L+ws5p+dspark+loopcd:0.25+dyn_think -n 1024` | `identical` |
+
 ## Inkarus side (design only)
 
 - **`Model` trait.** Add `new_session(ctx) -> Res<Sid>`, `switch(Sid)`, `drop_session(Sid)`, and
