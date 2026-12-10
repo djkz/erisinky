@@ -1796,8 +1796,12 @@ impl Engine {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         let n_full = self.n_slot - n_swa;
         assert!(n_full * 2 * NKV * n * HD < u32::MAX as usize, "single-stream dense KV cache ({n} tok) exceeds 32-bit offsets; use 64-bit Kv256kPool for 256K+");
+        let old_full_cap = self.full_cap.get();
         grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
         grow(&self.kv_full, &self.full_cap, n, self.max_ctx, n_full);
+        if self.full_cap.get() != old_full_cap {
+            self.invalidate_far_kpack();
+        }
     }
     /// Allocate (or enlarge) the batch arena for a prefill of `t` tokens. Nothing may be in flight on the GPU.
     pub fn ensure_batch(&self, t: usize) {
@@ -1834,6 +1838,7 @@ impl Engine {
         *self.kv_full.borrow_mut() = self.gpu.buffer((self.n_slot - n_swa) * 2 * NKV * cap0 * HD * self.kvb);
         self.swa_cap.set(cap0);
         self.full_cap.set(cap0);
+        self.invalidate_far_kpack();
     }
     /// Give the batch arena back (the decode arena and the last logits stay). Nothing may be in flight on the GPU.
     pub fn release_batch(&self) {
@@ -2212,6 +2217,7 @@ impl Engine {
         (g(&self.cs), g(&self.kv_swa.borrow()))
     }
     pub fn restore(&self, s: &(Vec<u8>, Vec<u8>)) {
+        self.invalidate_far_kpack();
         unsafe {
             std::ptr::copy_nonoverlapping(s.0.as_ptr(), self.cs.contents().as_ptr() as *mut u8, s.0.len());
             std::ptr::copy_nonoverlapping(s.1.as_ptr(), self.kv_swa.borrow().contents().as_ptr() as *mut u8, s.1.len());

@@ -704,7 +704,7 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
             if (vskip_renorm) {
                 for (int h = 0; h < 3; h++) {
                     const float dropped = (valid && !keep_k) ? pr[h] : 0.0f;
-                    l[h] -= simd_sum(dropped) * 0.25f;
+                    l[h] = max(0.0f, l[h] - simd_sum(dropped) * 0.25f);
                 }
             }
             uint kmask = (uint) (simd_vote::vote_t) simd_ballot(pp == 0u && keep_k);
@@ -1423,7 +1423,7 @@ kernel void k_attn_far_kpack_i8(device const uchar * PB [[buffer(1)]], device fl
         if (vskip_renorm) {
             for (int h = 0; h < 3; h++) {
                 const float dropped = (valid && !keep_k) ? pr[h] : 0.0f;
-                l[h] -= simd_sum(dropped) * 0.25f;
+                l[h] = max(0.0f, l[h] - simd_sum(dropped) * 0.25f);
             }
         }
         uint kmask = (uint) (simd_vote::vote_t) simd_ballot(pp == 0u && keep_k);

@@ -1146,6 +1146,7 @@ impl Inkling {
         let mut p = self.parked.get_mut(id.0).and_then(Option::take).ok_or_else(|| format!("switch: no session {}", id.0))?;
         std::mem::swap(&mut self.cur, &mut p.sess);
         std::mem::swap(&mut self.eng.seq, &mut p.seq);
+        self.eng.invalidate_far_kpack();
         if let (Some(ds), Some(d)) = (self.ds.as_mut(), p.ds.as_mut()) {
             ds.swap_seq(d);
         }
