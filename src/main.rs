@@ -614,6 +614,8 @@ fn run(o: &Opts) {
         match dspark::DSpark::load(&eng, &o.dspark, o.ctx, !o.dspark_bf16) {
             Ok(mut ds) => {
                 let (eff_k, mut tag) = apply_turbo_opts(o, &eng, &mut ds, None);
+                let depth = apply_depth_opts(o, &eng);
+                if o.ws5p || o.n_pass_set { tag = format!("{tag}+{depth}"); }
                 // Attach persona hook AFTER apply_turbo_opts so pb_live reflects any --ws-patch edits!
                 attach_adapter(loaded_ad.take());
                 let use_dn_q4 = eng.dn_q4.borrow().as_ref().is_some_and(|d| d.active);
@@ -649,10 +651,7 @@ fn run(o: &Opts) {
             }
         }
     }
-    if force_no_dspark {
-        // Preserve requested --n-pass without triggering batch-only --turbo presets or 4.27 GiB dn_q4 allocation.
-        if o.n_pass_set { eng.n_pass_override.set(o.n_pass.clamp(1, eng.max_passes)); }
-    }
+    let _ = apply_depth_opts(o, &eng);
     attach_adapter(loaded_ad);
     eng.prepare(toks.len(), toks.len());       // working memory for this prompt, mapped before the prefill starts
     let first = sess.prefill(&toks);
@@ -690,6 +689,10 @@ fn chat(o: &Opts) {
     } else {
         (o.spec_k, String::new())
     };
+    let depth = apply_depth_opts(o, &eng);
+    if o.ws5p || o.n_pass_set {
+        if chat_tag.is_empty() { chat_tag = depth; } else { chat_tag = format!("{chat_tag}+{depth}"); }
+    }
     let use_dn_q4 = eng.dn_q4.borrow().as_ref().is_some_and(|d| d.active);
     if let Some(ref tc) = tc_tag {
         if chat_tag.is_empty() { chat_tag = tc.clone(); } else { chat_tag = format!("{chat_tag}+{tc}"); }
