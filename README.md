@@ -17,26 +17,47 @@ The pure **Rust + Metal 4 inference engine crate** (`inkling` + `inkling::api`),
 
 ---
 
-## Model Card: `turbo-varloop` vs. Base `Eriskii/erisinky` (Same Tasks, Speed & Accuracy)
+## Model Card: `turbo-varloop` vs. Upstream `Eriskii/erisinky` (Same-Machine M5 Max Before/After)
 
-Measured locally on **Apple M5 Max (48 GB)** with lossless 8-bit mixed weights (**`Q8_HYBRID`**, `18.32 GiB`, zero-copy `mmap`) + tuned DSpark (`scale300`) + `4L` + `AdaptiveK` + `V-Skip + INT8 Far-K` + `LoopCD(0.25)`.
+> **Hardware Note (Apples-to-Apples):** Upstream [`Eriskii/erisinky`](https://github.com/Eriskii/erisinky)'s published README numbers (`58–63 tok/s` `--slow`, `80–100 tok/s` `--fast`) were measured on **M5 Pro**. To keep PR #11 comparisons fair and reproducible, all before/after tables below were re-benchmarked **on the exact same Apple M5 Max (48 GB)** comparing upstream `origin/main @ 41f3bd6` directly against `fork/inkarus @ 106d094`.
 
-### 1. Head-to-Head vs. Upstream `Eriskii/erisinky` (Same Tasks & Upstream Benchmarks)
+### 1. Same-Machine M5 Max Speed Sweep (`short` → `128K`, Identical Prompts)
 
-| Benchmark / Workload | Upstream `Eriskii` 3L Q4 (`--slow`) | Upstream `Eriskii` 3L Q4 (`--fast` `WS3P+L17`) | **`turbo-varloop` 4L `Q8_HYBRID` (Engine)** | Notes / Gain vs. Upstream `Eriskii` |
-|---|---:|---:|---:|---|
-| **AIME 2025** (`N=30`, upstream suite) | `83.3%` (`25/30`) · `58.0 tok/s` | `80.0%` (`24/30`) · `80.6 tok/s` | **`100.0%` (`30/30`) · `114–116 tok/s`** *(+mid-CoT py)* | **`+16.7 to +20.0 pp`**, **`1.4×–2.0×` decode** |
-| **GPQA Diamond** (`N=100`, upstream suite) | `79.0%` (`79/100`) · `59.6 tok/s` | `75.0%` (`75/100`) · `83.1 tok/s` | **`79.0%` (`79/100`) · `103.3 tok/s`** | Matches lossless `--slow` (`+4 pp` vs `--fast`), **`1.24×–1.73×` decode** |
-| **HumanEval+** (`N=164`, upstream suite) | `92.7%` (`152/164`) · `62.1 tok/s` | `90.9%` (`149/164`) · `100.2 tok/s` | *Pending re-run on `468903a`* | Upstream baseline recorded for apples-to-apples check |
-| **Long-ctx decode (`100K–157K`)** | `~20 tok/s` (Dense) / `~29 tok/s` (`KV4` sparse) | `119.7 tok/s` (`64K` GraphWalks) | **`45.55 tok/s` @ `157K`** (`V-Skip + INT8 Far-K`) | `32/32` exact, `KL=3.81e-5`, zero sparse blur |
-| **LiveBench 2.0 (3-task simple floor)** (`log_triage`, `retry`, `interval`) | — | **`3/3` PASS** (`11.6s`, `21.1s`, `14.4s`) | **`3/3` PASS** (`15.3s`, `38.5s`, `31.0s`) *(4L + extra tests)* | Both beat cloud `gpt-6.2-sol high` (`23.0s`, `49.1s`, `54.7s`) by **`1.5×–3.8×`** |
-| **Clean 8 SWE Suite** (simple harness vs. Brain Plugins) | — | `3/8` (`mvcc` `11/15`, DeepSWE `0/4`) | `3/8` simple → **`mvcc` `14/15` (`90.6s @ 113.6 tok/s`)** *(Brain Plugins)* | Cloud `gpt-6.2-sol high`: `8/8` (`mvcc` `221.4s @ 41.8 tok/s`) |
-| **Thinking tokens** (math + code gate) | `30,571` (`Q4_K_M`) | `-17.8%` (`L17-Coda`) | **`14,822` (`Q8_HYBRID`)** | **`-51.5%` fewer thinking tokens** |
-| **Multi-file repo read** (`16.7K` tok, 4 files) | `137.6 s` (`6/8` raw 4L) | `.ikv` cartridge | **`32.1 s` (`8/8` strict, `1L .zrk` → `4L`)** | **`4.28×` faster** (`11.2×` prefill, `0.999911` cosine) |
-| **Local memory recall** (`40K–49K` tok) | `21.34 s` (3–5 turns) | — | **`7.03 s` (`0` turns, `0.04 ms` route)** | **`3.0×` faster**, zero re-prefill |
-| **Specialist `.ilora` hot-swap** (`17.13 MiB`) | Reload process | Reload process | **`<0.1 ms` HTTP / `<0.001 ms` in-proc** | `AdapterPool` pointer move, auto-rewound per role |
+| Context | Upstream `Eriskii` 3L Q4 `--slow` | Upstream `Eriskii` 3L Q4 `--fast` | **Ours 3L Q4 `--fast`** *(same weights)* | **Ours 4L `Q8_HYBRID`** *(lossless 8-bit 4L + `ws5p`)* |
+|---|---:|---:|---:|---:|
+| **Short (`79t`)** | `105.76 tok/s` | `149.19 tok/s` (`E[L]=3.98`) | `148.15 tok/s` (`E[L]=3.81`) | `96.87 tok/s` (`E[L]=2.60`) |
+| **16K (`17.8K`)** | `81.17 tok/s` | `90.63 tok/s` (`E[L]=2.05`) | **`124.95 tok/s`** (`E[L]=5.03`, **`+37.9%`**) | `89.93 tok/s` (`E[L]=3.60`) |
+| **64K (`66.3K`)** | `53.17 tok/s` | `54.20 tok/s` (`E[L]=1.61`) | **`55.75 tok/s`** (`E[L]=2.05`, **`+2.9%`**) | `51.17 tok/s` (`E[L]=2.76`) |
+| **128K (`133.5K`)** | `35.71 tok/s` | `31.34 tok/s` (`E[L]=1.36`) | **`45.22 tok/s`** (`E[L]=3.06`, **`+44.3%`** vs `--fast`) | `22.87 tok/s` (`E[L]=2.57`, 48 GB RAM pressure) |
 
-### 2. Accuracy vs. Base 3L & 2026 Frontier Peers
+### 2. Same-Machine M5 Max Interleaved `n=10` Regression & Speed Guard (`temp=0.6`, `seed=42`)
+
+| Suite (`n=10` each) | Upstream `Eriskii` 3L Q4 `--fast` | **Ours 4L `Q8_HYBRID` + `ws5p` + `LoopCD 0.25`** | Notes |
+|---|---|---|---|
+| **GPQA Diamond** (`eff=0.50`) | `9/10` · `1,440` avg tok · `84.6 tok/s` · `203.5s` | **`9/10` · `1,227` avg tok (`-14.8%`) · `71.7 tok/s` · `199.5s`** | **Faster end-to-end wall** despite 4 lossless 8-bit loops |
+| **AIME 2026** (`eff=0.50`) | `10/10` · `2,094` avg tok · `97.2 tok/s` · `244.5s` | **`10/10` · `2,521` avg tok · `87.6 tok/s` · `316.8s`** | `90%` of 3L Q4 decode speed at 4L `Q8_HYBRID` |
+| **LiveBench 2.0 Coding** (`eff=0.25`) | `8/10` · `1,470` avg tok · `84.7 tok/s` · `212.9s` | **`7/10` · `1,432` avg tok · `79.4 tok/s` · `236.0s`** | Flipped hard `lb2_00` `FAIL (83.1s) → PASS (78.8s)` |
+| **LiveBench 2.0 Agentic Floor** (`3` tasks) | `3/3` (`11.6s`, `21.1s`, `14.4s`) | `3/3` (`15.3s`, `38.5s`, `31.0s`, +extra tests) | Both `1.5×–3.8×` faster than cloud `gpt-6.2-sol high` |
+| **Clean 8 SWE Suite** (`mvcc` TB4) | `3/8` simple (`mvcc` `11/15`, DeepSWE `0/4`) | `3/8` simple → **`mvcc` `14/15` (`90.6s @ 113.6 tok/s`)** *(Brain Plugins)* | Cloud `gpt-6.2-sol high`: `8/8` (`mvcc` `221.4s @ 41.8 tok/s`) |
+
+### 3. Speed Stack Breakdown (12 Separate Engine Improvements Over `origin/main`)
+
+| # | Lever | Measured Effect | Default / Opt-in |
+|---:|---|---|---|
+| **1** | **`Q8_HYBRID` mixed 8-bit GGUF** (`18.32 GiB`, `tools/varloop/make_hybrid_q8_gguf.py`) | **`-51.5%` fewer thinking tokens** (`30.6K → 14.8K`), higher DSpark `E[L]` (`3.04` vs `2.66`) | Weight format |
+| **2** | **Lossless `scale300` DSpark drafter** (retrained on live `4L+ws5p+LoopCD` taps) | **`+3.50%` `tok/step`** (`+2.27%` median `tok/s`) on 4L; **`+2.12%`** on 5L; `12/12` bit-exact | Default (`varloop-mtp.safetensors`) |
+| **3** | **Self-calibrating `AdaptiveK`** (live `b1_ms_ema` cost-aware `K` selection) | **`+9%` to `+29%`** `auto` (`--spec-k 0`) vs. fixed `K` (`41/41` tests) | Default (`--spec-k 0`) |
+| **4** | **`ws5p` per-pass MoE pruning** (for 4L/5L VarLoop, wired in `api` + CLI `run`/`chat`) | Lifts 4L `Q8_HYBRID` from `67 → 87–100+ tok/s` | Default in `inkling::api` / `--ws5p` |
+| **5** | **Local-1024 pre-pass + per-key `simd_ballot` `V-Skip`** (decode + `verify.metal`) | **`+20.5%` @ 66K** (`KL < 1e-3`), **`+53.8%` @ 142K** (`32/32` exact), `-11.5%..-18.1%` verify ms | `INK_VSKIP_TAU=1e-4` |
+| **6** | **SIMD-interleaved INT8 Far-K packing (`k_pack_k_i8`) + 96-split V-Skip** | **`45.55 tok/s` @ 157K** (`KL=3.81e-5`, `32/32` exact); **`+44.3%` @ 128K** on 3L Q4 | `INK_KPACK_INT8=1` |
+| **7** | **Fused verify router Q4_K activation precompute + `cnt=5..8` MoE specialization** | Cuts MoE router + `k_moe_u_gu_p` overhead across `T=5..8` | Always on |
+| **8** | **Exact 5/7-row fused LM-head top-k + stage-by-stage multi-hook batching** | Drops padded duplicate verify rows (`T=5,7`); collapses multi-hook barriers to `3` | Always on |
+| **9** | **`1L → 4L` Cross-Depth Zero-RoPE `ZRK2` Q8 KV cache + `F_NOCACHE` + NVMe lookahead** | **`4.28×` faster multi-file reads** (`137.6s → 32.1s`, `11.2×` prefill); **`3.0×` faster memory recall** (`21.3s → 7.0s`) | Default in `inkling::api` / `inkarus` |
+| **10** | **GPU-blit `FORK_SESSION` + multi-seq verify & `step_ride` ride-along** | Forks full KV/conv/DSpark state in **`90–103 ms`**; `step_ride` runs `1–3` riders at **`0.89–0.91×`** Main | `inkling::api` |
+| **11** | **In-process `PersonaHook` / `AdapterPool` `.ilora` hot-swap** | **`<0.001 ms` in-proc / `<0.1 ms` HTTP** pointer move per `17 MiB` role | `inkling::api` / `inkarus` |
+| **12** | **Thinking-only `L17-Coda` dynamic steering + `4L↔3L` Heartbeat / Basin-Lock** | Compresses thinking only (`0.000%` effect on answer); `-36%` wall on Heartbeat; `<1 ms` rewind | `--think-compress` / `+dyn_think` |
+
+### 4. Full-Suite Accuracy vs. Base 3L & 2026 Frontier Peers
 
 | Benchmark | Base Inkling 3L | **`turbo-varloop` (18 GiB Laptop)** | Delta vs. Base | Qwen4-35B-A3B | DeepSeek-V4 Pro | GPT-6.2 Sol | Claude Sonnet 5.5 |
 |---|---:|---:|---|---:|---:|---:|---:|
