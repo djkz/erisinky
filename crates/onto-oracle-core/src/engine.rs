@@ -164,7 +164,7 @@ fn resolve_anchor<'a>(g: &'a OntologyGraph, id: &str) -> Option<&'a Anchor> {
     None
 }
 
-fn parse_line_anchor_checked(anchor: &str) -> Result<(String, Option<usize>), String> {
+fn parse_line_range_checked(anchor: &str) -> Result<(String, Option<(usize, usize)>), String> {
     if let Some((aid, lspec)) = anchor.rsplit_once(":L") {
         let mut parts = lspec.split('-');
         let start_s = parts.next().unwrap_or("");
@@ -173,21 +173,28 @@ fn parse_line_anchor_checked(anchor: &str) -> Result<(String, Option<usize>), St
             .ok()
             .filter(|&n| n >= 1)
             .ok_or_else(|| format!("invalid line anchor `{anchor}` (line number must be >= 1)"))?;
-        if let Some(end_s) = parts.next() {
+        let end = if let Some(end_s) = parts.next() {
+            let end_s = end_s.strip_prefix('L').unwrap_or(end_s);
             let end = end_s
                 .parse::<usize>()
                 .ok()
                 .filter(|&n| n >= start)
                 .ok_or_else(|| format!("invalid line range `{anchor}`"))?;
-            let _ = end;
             if parts.next().is_some() {
                 return Err(format!("invalid line range `{anchor}`"));
             }
-        }
-        Ok((aid.to_string(), Some(start)))
+            end
+        } else {
+            start
+        };
+        Ok((aid.to_string(), Some((start, end))))
     } else {
         Ok((anchor.to_string(), None))
     }
+}
+
+fn parse_line_anchor_checked(anchor: &str) -> Result<(String, Option<usize>), String> {
+    parse_line_range_checked(anchor).map(|(aid, r)| (aid, r.map(|(s, _)| s)))
 }
 
 fn parse_line_anchor(anchor: &str) -> (String, Option<usize>) {
@@ -4942,7 +4949,7 @@ pub fn dispatch_with_source(
                     anchor = resolved;
                 }
             }
-            let parsed_anchor = parse_line_anchor_checked(&anchor);
+            let parsed_anchor = parse_line_range_checked(&anchor);
             let mut line_preview = String::new();
             let mut line_hash = String::new();
             let (base_anchor, (status, verified_date, conflict)) = match parsed_anchor {
@@ -4950,30 +4957,39 @@ pub fn dispatch_with_source(
                     anchor.rsplit_once(":L").map(|(a, _)| a.to_string()).unwrap_or_else(|| anchor.clone()),
                     ("UNVERIFIED".into(), String::new(), Some(msg)),
                 ),
-                Ok((base_anchor, line_opt)) => {
-                    let res = if let Some(lno) = line_opt {
+                Ok((base_anchor, range_opt)) => {
+                    let res = if let Some((start_lno, end_lno)) = range_opt {
                         if let Some(a) = resolve_anchor(g, &base_anchor) {
                             if let Some(txt) = read_anchor_text(a, source) {
                                 let lines_vec: Vec<&str> = txt.lines().collect();
-                                let idx = lno - 1;
-                                if let Some(&line_txt) = lines_vec.get(idx) {
-                                    let trimmed = line_txt.trim();
-                                    if trimmed.is_empty() {
-                                        ("UNVERIFIED".into(), a.iso_date.clone(), Some("blank line cannot be verified anchor".into()))
-                                    } else if !must_match.is_empty() && !trimmed.to_lowercase().contains(&must_match.to_lowercase()) {
+                                if start_lno <= lines_vec.len() && end_lno <= lines_vec.len() {
+                                    let start_idx = start_lno - 1;
+                                    let end_idx = end_lno - 1;
+                                    let low_m = must_match.to_lowercase();
+                                    let chosen_idx = if !must_match.is_empty() {
+                                        (start_idx..=end_idx)
+                                            .find(|&k| lines_vec[k].to_lowercase().contains(&low_m))
+                                    } else {
+                                        (start_idx..=end_idx)
+                                            .find(|&k| !lines_vec[k].trim().is_empty())
+                                    };
+                                    if let Some(idx) = chosen_idx {
+                                        let trimmed = lines_vec[idx].trim();
                                         line_preview = trimmed.chars().take(100).collect();
-                                        let low_m = must_match.to_lowercase();
-                                        let lo = idx.saturating_sub(8);
-                                        let hi = (idx + 8).min(lines_vec.len().saturating_sub(1));
+                                        line_hash = window_hash(&lines_vec, idx);
+                                        ("ANCHORED_LINE".into(), a.iso_date.clone(), None)
+                                    } else if !must_match.is_empty() {
+                                        let trimmed = lines_vec[start_idx].trim();
+                                        line_preview = trimmed.chars().take(100).collect();
+                                        let lo = start_idx.saturating_sub(8);
+                                        let hi = (end_idx + 8).min(lines_vec.len().saturating_sub(1));
                                         let hint = (lo..=hi)
                                             .find(|&k| lines_vec[k].to_lowercase().contains(&low_m))
                                             .map(|k| format!(" (hint: matched at L{})", k + 1))
                                             .unwrap_or_default();
-                                        ("UNVERIFIED".into(), a.iso_date.clone(), Some(format!("--match {:?} not found on L{}{hint}", must_match, lno)))
+                                        ("UNVERIFIED".into(), a.iso_date.clone(), Some(format!("--match {:?} not found on L{}{hint}", must_match, start_lno)))
                                     } else {
-                                        line_preview = trimmed.chars().take(100).collect();
-                                        line_hash = window_hash(&lines_vec, idx);
-                                        ("ANCHORED_LINE".into(), a.iso_date.clone(), None)
+                                        ("UNVERIFIED".into(), a.iso_date.clone(), Some("blank line cannot be verified anchor".into()))
                                     }
                                 } else {
                                     ("UNVERIFIED".into(), a.iso_date.clone(), None)
