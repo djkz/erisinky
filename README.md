@@ -2,27 +2,39 @@
 
 The pure **Rust + Metal 4 inference engine crate** (`inkling` + `inkling::api`), forked from [`Eriskii/erisinky`](https://github.com/Eriskii/erisinky) to push Thinking Machines' variable-loop **Inkling-2-Mini** ([`thinkingmachines/TML-d24-varloop-research`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research), 26.4B total / 3.4B active 128-expert MoE, 24 physical layers looped `1..5×`, 8 NoPE global layers) toward frontier accuracy **at faster-than-cloud interactive speed** on one 48 GB Apple Silicon laptop.
 
-- **Pure Engine Crate (`this repo`):** Metal 4 kernels (`Q8_HYBRID` / `T_Q8_0`), `1..5` recurrent loop schedules, DSpark speculative verify + `.ilora` hook, Layer-17 probe / Heartbeat / Basin-Lock / dynamic thinking steering, cross-depth Zero-RoPE `.zrk` KV cache, and the additive `inkling::api` embedding module (`src/api.rs`).
-- **Companion Agent Harness:** [`djkz/inkarus`](https://github.com/djkz/inkarus) — built on top of `inkling::api` (Cold Sheriff, Bisect-Unwind, SWE oracle, Whiteboard waves, eval & KL-GRPO tooling).
+- **Pure Engine Crate (`this repo`, locked clean at `fork/inkarus`):** Metal 4 kernels (`Q8_HYBRID` / `T_Q8_0`), `1..5` recurrent loop schedules, tuned lossless DSpark (`scale300`) + `AdaptiveK` + `.ilora` `PersonaHook` hot-swap, `V-Skip + INT8 Far-K` long-context attention, Layer-17 probe / Heartbeat / Basin-Lock / dynamic thinking steering, **2-layer Zero-RoPE `.zrk` + in-attention scored KV memory primitives**, `FORK_SESSION`, and the additive `inkling::api` embedding module (`src/api.rs`). Runs standalone via `inkling chat`/`run`/`serve` with zero harness lock-in.
+- **Companion Native Rust Harness & Brain Plugins:** [`djkz/inkarus`](https://github.com/djkz/inkarus) — consumes `inkling::api` and turns engine primitives into practical plug-and-play **Brain Plugins** (`[plugins.onto-oracle]`, `[plugins.review]` 7-Skeptic Sheriff, `[plugins.archive]` 1L `.zrk` file KV cache, `[plugins.memory-attn]` scored episodic recall, `[plugins.waves]`, `[plugins.think-close]`). Mounting a Brain Plugin attaches its native tools + optional `.ilora` adapter; unmounting restores pure base weights cleanly.
 - **Upstream Engine PR:** [`Eriskii/erisinky#11`](https://github.com/Eriskii/erisinky/pull/11) (synced on branch `turbo-varloop`).
 - **Engineering Log & Diagrams:** **[dj.kz — we have frontier at home](https://dj.kz)** (every technique, ablation, dead end, and live receipt).
 
+### Separation of Concerns: Engine vs. Harness (Including the 2-Layer Memory Cache)
+
+| Layer | Owns | Ships In |
+|---|---|---|
+| **Engine (`inkling` + `inkling::api`)** | **Speed & primitives:** `Q8_HYBRID` Metal 4 kernels, `4L` + `ws5p` + `scale300` DSpark + `AdaptiveK`, **`V-Skip + INT8 Far-K`**, **2-layer memory cache primitives** (L1 content-addressed `1L→4L` Zero-RoPE `.zrk` pack/paste + `F_NOCACHE` disk tier, L2 in-attention `append_scored` query scoring over `.zrk` banks + `Kv256kPool`), `FORK_SESSION`, `<0.001 ms` `PersonaHook` `.ilora` swapping, exact rewind marks. | `this repo` (`erisinky`) |
+| **Harness + Brain Plugins** | **Accuracy & practical memory orchestration:** uses engine primitives practically (`plugins/archive` packs read files at `1L .zrk` and pastes ranged slices on demand; `plugins/memory-attn` scores & mounts episodic slabs per turn and unmounts cleanly; `plugins/onto-oracle` + `plugins/review` add grounded code ontology + read-only 7-Skeptic Sheriff with optional `.ilora` hot-swap). | [`djkz/inkarus`](https://github.com/djkz/inkarus) |
+| **Benchmark Runners** | **Dumb ticket dispatch only:** provisions container/repo, calls `inkarus-headless run --config PROFILE.toml --ticket TICKET --out ROW`, grades complete working-tree patch via official verifier. Zero agent logic. | `inkarus/scripts/swe/` |
+
 ---
 
-## Model Card: `turbo-varloop` vs. Base Inkling-2-Mini 3L (and 2026 Peers)
+## Model Card: `turbo-varloop` vs. Base `Eriskii/erisinky` (Same Tasks, Speed & Accuracy)
 
-Measured locally on **Apple M5 Max (48 GB)** with lossless 8-bit mixed weights (**`Q8_HYBRID`**, `18.32 GiB`, zero-copy `mmap`) + DSpark (`mtp.safetensors`) + `4L` + `LoopCD(0.25)` + Layer-17 control + mid-CoT `python_exec`.
+Measured locally on **Apple M5 Max (48 GB)** with lossless 8-bit mixed weights (**`Q8_HYBRID`**, `18.32 GiB`, zero-copy `mmap`) + tuned DSpark (`scale300`) + `4L` + `AdaptiveK` + `V-Skip + INT8 Far-K` + `LoopCD(0.25)`.
 
-### 1. Speed & Efficiency vs. Base
+### 1. Head-to-Head vs. Upstream `Eriskii/erisinky` (Same Tasks & Upstream Benchmarks)
 
-| Metric | LM Studio 4-bit | Upstream Metal 4 (3L Q4) | **`turbo-varloop` (4L `Q8_HYBRID`)** | Gain vs. Base | Deep Dive |
-|---|---:|---:|---:|---|---|
-| **Short-ctx decode** (AIME / LCB) | `33.1 tok/s` | `63.0 tok/s` | **`103.3 tok/s` avg** (`114–116` LCB/AIME) | **`3.1×` vs LM Studio**, lossless 8-bit | [Q8_HYBRID Precision as Speed](https://dj.kz/posts/q8-hybrid-precision-as-speed) |
-| **Long-ctx decode** (`12K–15.5K` SWE) | `~25 tok/s` | `~55 tok/s` | **`93.9 tok/s`** (`124.2` on clean slices) | `3.04` DSpark acc/step vs `2.66` lossy | [Metal 4, DSpark & MoE Wall](https://dj.kz/posts/metal4-dspark-floodgates-moe-wall) |
-| **Thinking tokens** (math + code gate) | — | `30,571` (`Q4_K_M`) | **`14,822` (`Q8_HYBRID`)** | **`-51.5%` fewer thinking tokens** | [Q8_HYBRID Precision as Speed](https://dj.kz/posts/q8-hybrid-precision-as-speed) |
-| **Multi-file repo read** (`16.7K` tok, 4 files) | — | `137.6 s` (`6/8` raw 4L) | **`32.1 s` (`8/8` strict, `1L .zrk`)** | **`4.28×` faster** (`11.2×` prefill) | [1L .zrk Packing + 5L Bursts](https://dj.kz/posts/track2-1l-zrk-pack-into-4l-seat) |
-| **Local memory recall** (`40K–49K` tok) | — | `21.34 s` (3–5 turns) | **`7.03 s` (`0` turns, `0.04 ms` route)** | **`3.0×` faster**, zero re-prefill | [Zero-Prefill .ikv Memory](https://dj.kz/posts/zero-prefill-ikv-engram-memory) |
-| **Specialist LoRA hot-swap** (`17.13 MiB`) | — | Reload process | **`<0.1 ms` HTTP / `<0.001 ms` in-proc** | 4–8 roles in `~20 GiB` shared RAM | [AdapterPool `<0.1 ms` Swapping](https://dj.kz/posts/adapter-pool-macro-moe-swapping) |
+| Benchmark / Workload | Upstream `Eriskii` 3L Q4 (`--slow`) | Upstream `Eriskii` 3L Q4 (`--fast` `WS3P+L17`) | **`turbo-varloop` 4L `Q8_HYBRID` (Engine)** | Notes / Gain vs. Upstream `Eriskii` |
+|---|---:|---:|---:|---|
+| **AIME 2025** (`N=30`, upstream suite) | `83.3%` (`25/30`) · `58.0 tok/s` | `80.0%` (`24/30`) · `80.6 tok/s` | **`100.0%` (`30/30`) · `114–116 tok/s`** *(+mid-CoT py)* | **`+16.7 to +20.0 pp`**, **`1.4×–2.0×` decode** |
+| **GPQA Diamond** (`N=100`, upstream suite) | `79.0%` (`79/100`) · `59.6 tok/s` | `75.0%` (`75/100`) · `83.1 tok/s` | **`79.0%` (`79/100`) · `103.3 tok/s`** | Matches lossless `--slow` (`+4 pp` vs `--fast`), **`1.24×–1.73×` decode** |
+| **HumanEval+** (`N=164`, upstream suite) | `92.7%` (`152/164`) · `62.1 tok/s` | `90.9%` (`149/164`) · `100.2 tok/s` | *Pending re-run on `468903a`* | Upstream baseline recorded for apples-to-apples check |
+| **Long-ctx decode (`100K–157K`)** | `~20 tok/s` (Dense) / `~29 tok/s` (`KV4` sparse) | `119.7 tok/s` (`64K` GraphWalks) | **`45.55 tok/s` @ `157K`** (`V-Skip + INT8 Far-K`) | `32/32` exact, `KL=3.81e-5`, zero sparse blur |
+| **LiveBench 2.0 (3-task simple floor)** (`log_triage`, `retry`, `interval`) | — | **`3/3` PASS** (`11.6s`, `21.1s`, `14.4s`) | **`3/3` PASS** (`15.3s`, `38.5s`, `31.0s`) *(4L + extra tests)* | Both beat cloud `gpt-6.2-sol high` (`23.0s`, `49.1s`, `54.7s`) by **`1.5×–3.8×`** |
+| **Clean 8 SWE Suite** (simple harness vs. Brain Plugins) | — | `3/8` (`mvcc` `11/15`, DeepSWE `0/4`) | `3/8` simple → **`mvcc` `14/15` (`90.6s @ 113.6 tok/s`)** *(Brain Plugins)* | Cloud `gpt-6.2-sol high`: `8/8` (`mvcc` `221.4s @ 41.8 tok/s`) |
+| **Thinking tokens** (math + code gate) | `30,571` (`Q4_K_M`) | `-17.8%` (`L17-Coda`) | **`14,822` (`Q8_HYBRID`)** | **`-51.5%` fewer thinking tokens** |
+| **Multi-file repo read** (`16.7K` tok, 4 files) | `137.6 s` (`6/8` raw 4L) | `.ikv` cartridge | **`32.1 s` (`8/8` strict, `1L .zrk` → `4L`)** | **`4.28×` faster** (`11.2×` prefill, `0.999911` cosine) |
+| **Local memory recall** (`40K–49K` tok) | `21.34 s` (3–5 turns) | — | **`7.03 s` (`0` turns, `0.04 ms` route)** | **`3.0×` faster**, zero re-prefill |
+| **Specialist `.ilora` hot-swap** (`17.13 MiB`) | Reload process | Reload process | **`<0.1 ms` HTTP / `<0.001 ms` in-proc** | `AdapterPool` pointer move, auto-rewound per role |
 
 ### 2. Accuracy vs. Base 3L & 2026 Frontier Peers
 
@@ -37,7 +49,7 @@ Measured locally on **Apple M5 Max (48 GB)** with lossless 8-bit mixed weights (
 | **DeepSWE v1.1** (overnight monolithic) | `48.2%` | **`15.4%` (`2/13` binary)** · *4 at 95–99%* | *active cliff — see below* | `61.8%` | `62.8%` | — | `48.2%` *(S5)* |
 | **Terminal-Bench 4.1** (4-task cliff) | `5.6%` | **`0/4` overnight** · *S2/S3 climbing* | *active cliff — see below* | `21.2%` | — | `61.5%` | `70.6%` *(4.0)* |
 
-> **Honest Snapshot (Where We Are Right Now):** Across verified math and single-file code, our 18 GiB laptop already hits **91.6% of DeepSeek-V4 Pro** and passes **Claude Sonnet 5.5** on LiveBench 2.0 Coding (`79.3%` vs `77.2%`) at **103.3 tok/s**. Our active frontier is the **strict 95% → 100% Binary-0 SWE cliff** (now moving into [`djkz/inkarus`](https://github.com/djkz/inkarus)): live **Bisect-Unwind + Replan** just flipped `aiomonitor-task-snapshots-diff` from `50/53 → 53/53 F2P + 8/8 P2P (Binary 1)`, and our **Proactive Sheriff Plan-Gate** cut `wal-recovery-ordering` Slice 1 from `681 s → 11.93 s @ 124.2 tok/s` (`57×`) while catching the exact two missing hidden concurrency tests before writing line 1.
+> **Honest Snapshot (Where We Are Right Now):** Across verified math and single-file code, our 18 GiB laptop engine already hits **91.6% of DeepSeek-V4 Pro** and passes **Claude Sonnet 5.5** on LiveBench 2.0 Coding (`79.3%` vs `77.2%`) at **103.3 tok/s** (and `45.55 tok/s` at `157K` ctx via `V-Skip + INT8 Far-K`). The base engine is locked clean (`Q8_HYBRID`, zero harness lock-in); multi-file SWE accuracy now lives in [`djkz/inkarus`](https://github.com/djkz/inkarus) as mountable **Brain Plugins** (`[plugins.onto-oracle]` + `[plugins.review]` 7-Skeptic Sheriff + `[plugins.archive]` `1L .zrk` file KV cache), evaluated on our verified Clean-8 SWE suite (`mvcc-lsm-compaction` + 4 clean DeepSWE repos + 3 LiveBench 2.0 tasks).
 
 *(Full apples-to-apples peer audit: [How Close Is an 18 GiB Laptop Model to DeepSeek-V4, Sol & Sonnet 5.5?](https://dj.kz/posts/pr11-system-card-vs-frontier))*
 
