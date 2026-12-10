@@ -687,11 +687,23 @@ fn is_anchorable_repo_file(rel: &str, ext: &str) -> bool {
     )
 }
 
+fn lang_family(ext: &str) -> &'static str {
+    match ext {
+        "rs" => "rs",
+        "py" => "py",
+        "go" => "go",
+        "ts" | "tsx" | "js" | "jsx" | "mjs" => "js",
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh" => "c",
+        "metal" | "cu" | "cuh" | "wgsl" | "glsl" => "gpu",
+        _ => "other",
+    }
+}
+
 fn is_skip_dir(name: &str) -> bool {
     name.starts_with('.')
         || matches!(
             name,
-            "target" | "node_modules" | "dist" | "build" | "__pycache__" | "vendor" | "venv" | "coverage" | "third_party" | "out"
+            "target" | "node_modules" | "dist" | "build" | "__pycache__" | "vendor" | "venv" | "coverage" | "third_party" | "out" | "Pods"
         )
 }
 
@@ -1385,20 +1397,35 @@ fn ingest_code_entries(
                         (qual_opt.map(|s| s.to_string()), ident.to_string())
                     };
 
-                    if let Some(targets) = bare_to_nids.get(&lookup_ident) {
+                    if let Some(raw_targets) = bare_to_nids.get(&lookup_ident) {
+                        let src_fam = lang_family(ext);
+                        let targets: Vec<&String> = raw_targets
+                            .iter()
+                            .filter(|nid| {
+                                g.nodes.get(nid.as_str()).is_some_and(|dn| {
+                                    let dfile = dn.anchor.split(":L").next().unwrap_or(&dn.anchor);
+                                    let dext = Path::new(dfile).extension().and_then(|s| s.to_str()).unwrap_or("");
+                                    lang_family(dext) == src_fam
+                                })
+                            })
+                            .collect();
+                        if targets.is_empty() {
+                            continue;
+                        }
                         // Prefer qualified match (`Class::Method` or `stem::...`) if qualifier is present
                         let narrowed: Vec<&String> = if let Some(ref q) = lookup_qual {
                             let ql = q.to_lowercase();
                             let exact: Vec<&String> = targets
                                 .iter()
+                                .copied()
                                 .filter(|nid| {
                                     let nl = nid.to_lowercase();
                                     nl.contains(&format!("::{ql}::")) || nl.starts_with(&format!("sym:{ql}::"))
                                 })
                                 .collect();
-                            if !exact.is_empty() { exact } else { targets.iter().collect() }
+                            if !exact.is_empty() { exact } else { targets }
                         } else {
-                            targets.iter().collect()
+                            targets
                         };
 
                         if narrowed.len() <= 3 {

@@ -67,7 +67,7 @@ fn walk_fs_rel(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), Str
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if matches!(
             name,
-            ".git" | "target" | "node_modules" | "__pycache__" | ".venv" | "venv" | "dist" | "build" | ".next"
+            ".git" | "target" | "node_modules" | "__pycache__" | ".venv" | "venv" | "dist" | "build" | ".next" | "Pods"
         ) {
             continue;
         }
@@ -98,6 +98,25 @@ impl SourceView for FsSourceView {
                 .unwrap_or("file")
                 .to_string();
             return Ok(vec![name]);
+        }
+        if self.root.join(".git").exists() {
+            if let Ok(o) = std::process::Command::new("git")
+                .args(["-C", &self.root.to_string_lossy(), "ls-files", "--cached", "--others", "--exclude-standard"])
+                .output()
+            {
+                if o.status.success() {
+                    let mut out: Vec<String> = String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .map(|l| l.trim().replace('\\', "/"))
+                        .filter(|l| !l.is_empty() && self.root.join(l).is_file())
+                        .collect();
+                    out.sort();
+                    out.dedup();
+                    if !out.is_empty() {
+                        return Ok(out);
+                    }
+                }
+            }
         }
         let mut out = Vec::new();
         walk_fs_rel(&self.root, &self.root, &mut out)?;
