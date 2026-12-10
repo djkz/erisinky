@@ -748,4 +748,53 @@ mod tests {
         assert!(ax.proof.contains("file_hash="), "got {:?}", ax.proof);
         assert!(!ax.proof.contains("commit="), "non-host axiom must not invoke host git: {:?}", ax.proof);
     }
+
+    #[test]
+    fn public_struct_field_addition_emits_deterministic_unknown_surface() {
+        let mut src = MemorySourceView::new("mem://struct_surf");
+        src.insert(
+            "include/api.h",
+            "struct Config {\n  std::vector<uint64_t> items;\n};\n",
+        );
+        src.insert(
+            "src/model.rs",
+            "pub struct Options {\n    pub limit: usize,\n}\n",
+        );
+
+        let mut oracle = Oracle::new();
+        oracle.init_from_source(&src).unwrap();
+        let r0 = oracle.ask_receipt_with_source(None, &src);
+        assert!(
+            !r0.unknowns.iter().any(|u| u.starts_with("public_struct_field_added:")),
+            "baseline must not flag existing fields: {:?}",
+            r0.unknowns
+        );
+
+        // Mutate existing public structs to add new fields.
+        src.insert(
+            "include/api.h",
+            "struct Config {\n  std::vector<uint64_t> items;\n  uint64_t threshold = 0;\n};\n",
+        );
+        src.insert(
+            "src/model.rs",
+            "pub struct Options {\n    pub limit: usize,\n    pub floor: u64,\n}\n",
+        );
+        oracle.refresh(&src, 1).unwrap();
+        let r1 = oracle.ask_receipt_with_source(None, &src);
+        assert!(
+            r1.unknowns.iter().any(|u| u == "public_struct_field_added:include/api.h::Config.threshold"),
+            "expected C++ public_struct_field_added surface, got {:?}",
+            r1.unknowns
+        );
+        assert!(
+            r1.unknowns.iter().any(|u| u == "public_struct_field_added:src/model.rs::Options.floor"),
+            "expected Rust public_struct_field_added surface, got {:?}",
+            r1.unknowns
+        );
+        assert!(
+            r1.trust_items.iter().any(|t| t.contains("PUBLIC_STRUCT_FIELD_ADDED")),
+            "expected trust item warning, got {:?}",
+            r1.trust_items
+        );
+    }
 }

@@ -1790,6 +1790,142 @@ struct RepoSurface {
     test_imports: BTreeMap<String, BTreeSet<String>>,
     files: BTreeSet<String>,
     sync_counts: BTreeMap<String, usize>,
+    public_struct_fields: BTreeSet<String>,
+}
+
+fn extract_public_struct_fields(rel: &str, txt: &str, out: &mut BTreeSet<String>) {
+    let ext = Path::new(rel).extension().and_then(|s| s.to_str()).unwrap_or("");
+    let is_c_like = matches!(ext, "h" | "hpp" | "hh" | "c" | "cc" | "cpp" | "cxx");
+    let is_rust = ext == "rs";
+    let is_go = ext == "go";
+    let is_ts = matches!(ext, "ts" | "tsx");
+    if !(is_c_like || is_rust || is_go || is_ts) {
+        return;
+    }
+
+    let mut cur_type: Option<String> = None;
+    let mut brace_depth: i32 = 0;
+    let mut waiting_open_brace: Option<String> = None;
+
+    for raw in txt.lines() {
+        let code = raw.split("//").next().unwrap_or(raw).trim();
+        if code.is_empty() || code.starts_with("/*") || code.starts_with('*') || code.starts_with('#') {
+            continue;
+        }
+        let opens = code.chars().filter(|&c| c == '{').count() as i32;
+        let closes = code.chars().filter(|&c| c == '}').count() as i32;
+
+        if cur_type.is_none() {
+            if let Some(pending) = waiting_open_brace.take() {
+                if opens > 0 {
+                    cur_type = Some(pending);
+                    brace_depth = opens - closes;
+                    if brace_depth <= 0 {
+                        cur_type = None;
+                        brace_depth = 0;
+                    }
+                    continue;
+                }
+            }
+            let type_name: Option<String> = if is_c_like {
+                code.strip_prefix("struct ")
+                    .and_then(|rest| first_ident(rest))
+                    .filter(|_| !code.ends_with(';'))
+                    .map(str::to_string)
+            } else if is_rust {
+                code.strip_prefix("pub struct ")
+                    .and_then(|rest| first_ident(rest))
+                    .map(str::to_string)
+            } else if is_go {
+                code.strip_prefix("type ")
+                    .and_then(|rest| {
+                        let name = first_ident(rest)?;
+                        let after = rest[name.len()..].trim_start();
+                        if after.starts_with("struct") && name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                            Some(name.to_string())
+                        } else {
+                            None
+                        }
+                    })
+            } else if is_ts {
+                code.strip_prefix("export interface ")
+                    .or_else(|| code.strip_prefix("export type "))
+                    .and_then(|rest| first_ident(rest))
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            if let Some(name) = type_name {
+                if opens > 0 {
+                    cur_type = Some(name);
+                    brace_depth = opens - closes;
+                    if brace_depth <= 0 {
+                        cur_type = None;
+                        brace_depth = 0;
+                    }
+                } else {
+                    waiting_open_brace = Some(name);
+                }
+            }
+            continue;
+        }
+
+        if brace_depth == 1 {
+            if let Some(ref tname) = cur_type {
+                let field: Option<&str> = if is_c_like {
+                    if code.ends_with(';')
+                        && !code.ends_with(':')
+                        && !code.starts_with("using ")
+                        && !code.starts_with("typedef ")
+                        && !code.starts_with("friend ")
+                        && !code.starts_with("static ")
+                    {
+                        let lhs = code.split('=').next().unwrap_or(code).trim_end_matches(';').trim();
+                        if !lhs.contains('(') {
+                            lhs.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                                .rev()
+                                .find(|s| !s.is_empty())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else if is_rust {
+                    let s = code.strip_prefix("pub(crate) ")
+                        .or_else(|| code.strip_prefix("pub "))
+                        .unwrap_or(code)
+                        .trim();
+                    s.split_once(':').and_then(|(lhs, _)| first_ident(lhs))
+                } else if is_go {
+                    if !code.starts_with('}') {
+                        first_ident(code)
+                    } else {
+                        None
+                    }
+                } else if is_ts {
+                    let s = code.strip_prefix("readonly ").unwrap_or(code).trim();
+                    if !s.contains('(') {
+                        s.split_once(':').and_then(|(lhs, _)| first_ident(lhs.trim_end_matches('?')))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(fname) = field {
+                    if fname.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+                        out.insert(format!("{rel}::{tname}.{fname}"));
+                    }
+                }
+            }
+        }
+        brace_depth += opens - closes;
+        if brace_depth <= 0 {
+            cur_type = None;
+            brace_depth = 0;
+        }
+    }
 }
 
 /// Scan current code files (using `SourceView` when provided, else preferring `baseline_root` on disk).
@@ -1900,8 +2036,11 @@ fn scan_repo_surface_with_source(g: &OntologyGraph, source: Option<&dyn SourceVi
                 }
             }
         }
-        if !is_test && sync_n > 0 {
-            surf.sync_counts.insert(rel, sync_n);
+        if !is_test {
+            extract_public_struct_fields(&rel, &txt, &mut surf.public_struct_fields);
+            if sync_n > 0 {
+                surf.sync_counts.insert(rel, sync_n);
+            }
         }
     }
     surf
@@ -1914,6 +2053,7 @@ struct RepoDiff {
     new_test_imports: Vec<String>,
     new_files: Vec<String>,
     sync_drift: Vec<String>,
+    added_public_struct_fields: Vec<String>,
 }
 
 fn diff_repo_surface(g: &OntologyGraph) -> RepoDiff {
@@ -1981,6 +2121,20 @@ fn diff_repo_surface_with_source(g: &OntologyGraph, source: Option<&dyn SourceVi
             }
         }
     }
+    if let Some(psf_csv) = g.meta.get("baseline_public_struct_fields") {
+        let base_fields: BTreeSet<&str> = psf_csv.split(',').filter(|s| !s.is_empty()).collect();
+        let base_types: BTreeSet<&str> = base_fields
+            .iter()
+            .filter_map(|e| e.rsplit_once('.').map(|(ty, _)| ty))
+            .collect();
+        for cur in &surf.public_struct_fields {
+            if let Some((ty, _)) = cur.rsplit_once('.') {
+                if base_types.contains(ty) && !base_fields.contains(cur.as_str()) {
+                    d.added_public_struct_fields.push(cur.clone());
+                }
+            }
+        }
+    }
     d
 }
 
@@ -2003,6 +2157,10 @@ fn save_baseline_if_absent_with_source(
         g.meta.insert("baseline_files".into(), surf.files.into_iter().collect::<Vec<_>>().join(","));
         let sc: Vec<String> = surf.sync_counts.iter().map(|(f, n)| format!("{f}:{n}")).collect();
         g.meta.insert("baseline_sync_counts".into(), sc.join(","));
+        g.meta.insert(
+            "baseline_public_struct_fields".into(),
+            surf.public_struct_fields.into_iter().collect::<Vec<_>>().join(","),
+        );
     }
     if !allow_host_meta {
         return;
@@ -2848,6 +3006,12 @@ pub fn compute_receipt_with_source(
         // P0-05: never suppress sync drift via lexical keyword matching on proof names.
         trust_items.push(format!("WARN|SYNC_TOPOLOGY_DRIFT: {:?}", &rdiff.sync_drift[..rdiff.sync_drift.len().min(6)]));
         taints.push(format!("sync_topology_drift_unproved:{}", rdiff.sync_drift.len()));
+    }
+    for entry in &rdiff.added_public_struct_fields {
+        trust_items.push(format!(
+            "WARN|PUBLIC_STRUCT_FIELD_ADDED: {entry} (verify direct default-init callers on BOTH safety and resource/bound invariants)"
+        ));
+        unknowns.push(format!("public_struct_field_added:{entry}"));
     }
     if let Some(contam) = g.meta.get("contaminated_gpu") {
         trust_items.push(format!("CONTAMINATED_GPU_MEASUREMENT: {contam}"));
