@@ -710,12 +710,14 @@ mod tests {
     fn b3_invalid_line_anchors_and_non_host_axiom_skip_git() {
         let mut src = MemorySourceView::new("mem://nonhost");
         src.insert("src/lib.rs", "\npub fn f() -> i32 {\n    1\n}\n");
+        src.insert("Makefile", "test:\n\techo ok\n");
 
         let mut oracle = Oracle::new();
         oracle.init_from_source(&src).unwrap();
         oracle
             .note_with_source(
                 "@bad_zero = plan(\"zero line\", src/lib.rs:L0)\n\
+                 @bad_zero_plain = plan(\"zero plain\", src/lib.rs:0)\n\
                  @bad_str = plan(\"bogus line\", src/lib.rs:Lbogus)\n\
                  @bad_rev = plan(\"reversed range\", src/lib.rs:L5-2)\n\
                  @bad_rev_l = plan(\"reversed L range\", src/lib.rs:L5-L2)\n\
@@ -723,11 +725,15 @@ mod tests {
                  @bad_blank = plan(\"single blank line\", src/lib.rs:L1)\n\
                  @ok_range = plan(\"plain range\", src/lib.rs:L2-4)\n\
                  @ok_lrange = plan(\"L-prefixed range\", src/lib.rs:L1-L4)\n\
+                 @ok_plain_line = plan(\"plain colon line\", src/lib.rs:2)\n\
+                 @ok_plain_range = plan(\"plain colon range\", src/lib.rs:2-4)\n\
+                 @ok_makefile = plan(\"makefile anchor\", Makefile:1)\n\
                  @ax_ok = axiom(\"documented\", src/lib.rs:L2)",
                 &src,
             )
             .unwrap();
         assert_eq!(oracle.graph().nodes["bad_zero"].status, "UNVERIFIED");
+        assert_eq!(oracle.graph().nodes["bad_zero_plain"].status, "UNVERIFIED");
         assert_eq!(oracle.graph().nodes["bad_str"].status, "UNVERIFIED");
         assert_eq!(oracle.graph().nodes["bad_rev"].status, "UNVERIFIED");
         assert_eq!(oracle.graph().nodes["bad_rev_l"].status, "UNVERIFIED");
@@ -735,6 +741,9 @@ mod tests {
         assert_eq!(oracle.graph().nodes["bad_blank"].status, "UNVERIFIED");
         assert_eq!(oracle.graph().nodes["ok_range"].status, "ANCHORED_LINE");
         assert_eq!(oracle.graph().nodes["ok_lrange"].status, "ANCHORED_LINE");
+        assert_eq!(oracle.graph().nodes["ok_plain_line"].status, "ANCHORED_LINE");
+        assert_eq!(oracle.graph().nodes["ok_plain_range"].status, "ANCHORED_LINE");
+        assert_eq!(oracle.graph().nodes["ok_makefile"].status, "ANCHORED_LINE");
         let ax = &oracle.graph().nodes["ax_ok"];
         assert!(ax.proof.contains("file_hash="), "got {:?}", ax.proof);
         assert!(!ax.proof.contains("commit="), "non-host axiom must not invoke host git: {:?}", ax.proof);

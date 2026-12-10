@@ -164,8 +164,18 @@ fn resolve_anchor<'a>(g: &'a OntologyGraph, id: &str) -> Option<&'a Anchor> {
     None
 }
 
+fn split_anchor_line_suffix(anchor: &str) -> Option<(&str, &str)> {
+    let (aid, spec) = anchor.rsplit_once(':')?;
+    // Do not confuse symbol anchors (`file::sym`) or empty/path suffixes with line specs.
+    if aid.is_empty() || aid.ends_with(':') || spec.is_empty() || spec.contains('/') || spec.contains('\\') {
+        return None;
+    }
+    Some((aid, spec))
+}
+
 fn parse_line_range_checked(anchor: &str) -> Result<(String, Option<(usize, usize)>), String> {
-    if let Some((aid, lspec)) = anchor.rsplit_once(":L") {
+    if let Some((aid, raw_spec)) = split_anchor_line_suffix(anchor) {
+        let lspec = raw_spec.strip_prefix('L').unwrap_or(raw_spec);
         let mut parts = lspec.split('-');
         let start_s = parts.next().unwrap_or("");
         let start = start_s
@@ -201,7 +211,7 @@ fn parse_line_anchor(anchor: &str) -> (String, Option<usize>) {
     match parse_line_anchor_checked(anchor) {
         Ok(v) => v,
         Err(_) => {
-            if let Some((aid, _)) = anchor.rsplit_once(":L") {
+            if let Some((aid, _)) = split_anchor_line_suffix(anchor) {
                 (aid.to_string(), None)
             } else {
                 (anchor.to_string(), None)
@@ -650,6 +660,29 @@ fn is_code_ext(ext: &str) -> bool {
     )
 }
 
+fn is_anchorable_repo_file(rel: &str, ext: &str) -> bool {
+    if is_code_ext(ext) {
+        return true;
+    }
+    if matches!(ext, "sh" | "bash" | "mk" | "cmake" | "sql" | "proto") {
+        return true;
+    }
+    let fname = Path::new(rel).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    matches!(
+        fname,
+        "Makefile"
+            | "GNUmakefile"
+            | "Dockerfile"
+            | "Justfile"
+            | "CMakeLists.txt"
+            | "Cargo.toml"
+            | "pyproject.toml"
+            | "package.json"
+            | "tsconfig.json"
+            | "go.mod"
+    )
+}
+
 fn is_skip_dir(name: &str) -> bool {
     name.starts_with('.')
         || matches!(
@@ -993,7 +1026,7 @@ pub fn ingest_code_from_source(g: &mut OntologyGraph, view: &dyn SourceView, qui
             continue;
         }
         let ext = Path::new(&rel).extension().and_then(|s| s.to_str()).unwrap_or("").to_string();
-        if !is_code_ext(&ext) {
+        if !is_anchorable_repo_file(&rel, &ext) {
             continue;
         }
         let txt = view.read(&rel)?;
@@ -4954,7 +4987,7 @@ pub fn dispatch_with_source(
             let mut line_hash = String::new();
             let (base_anchor, (status, verified_date, conflict)) = match parsed_anchor {
                 Err(msg) => (
-                    anchor.rsplit_once(":L").map(|(a, _)| a.to_string()).unwrap_or_else(|| anchor.clone()),
+                    split_anchor_line_suffix(&anchor).map(|(a, _)| a.to_string()).unwrap_or_else(|| anchor.clone()),
                     ("UNVERIFIED".into(), String::new(), Some(msg)),
                 ),
                 Ok((base_anchor, range_opt)) => {
