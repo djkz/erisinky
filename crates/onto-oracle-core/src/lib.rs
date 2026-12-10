@@ -705,4 +705,28 @@ mod tests {
 
         let _ = fs::remove_dir_all(&td);
     }
+
+    #[test]
+    fn b3_invalid_line_anchors_and_non_host_axiom_skip_git() {
+        let mut src = MemorySourceView::new("mem://nonhost");
+        src.insert("src/lib.rs", "pub fn f() -> i32 { 1 }\n");
+
+        let mut oracle = Oracle::new();
+        oracle.init_from_source(&src).unwrap();
+        oracle
+            .note_with_source(
+                "@bad_zero = plan(\"zero line\", src/lib.rs:L0)\n\
+                 @bad_str = plan(\"bogus line\", src/lib.rs:Lbogus)\n\
+                 @bad_rev = plan(\"reversed range\", src/lib.rs:L5-2)\n\
+                 @ax_ok = axiom(\"documented\", src/lib.rs:L1)",
+                &src,
+            )
+            .unwrap();
+        assert_eq!(oracle.graph().nodes["bad_zero"].status, "UNVERIFIED");
+        assert_eq!(oracle.graph().nodes["bad_str"].status, "UNVERIFIED");
+        assert_eq!(oracle.graph().nodes["bad_rev"].status, "UNVERIFIED");
+        let ax = &oracle.graph().nodes["ax_ok"];
+        assert!(ax.proof.contains("file_hash="), "got {:?}", ax.proof);
+        assert!(!ax.proof.contains("commit="), "non-host axiom must not invoke host git: {:?}", ax.proof);
+    }
 }
