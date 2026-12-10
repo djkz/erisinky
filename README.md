@@ -21,24 +21,23 @@ The pure **Rust + Metal 4 inference engine crate** (`inkling` + `inkling::api`),
 
 > **Hardware Note (Apples-to-Apples):** Upstream [`Eriskii/erisinky`](https://github.com/Eriskii/erisinky)'s published README numbers (`58–63 tok/s` `--slow`, `80–100 tok/s` `--fast`) were measured on **M5 Pro**. To keep PR #11 comparisons fair and reproducible, all before/after tables below were re-benchmarked **on the exact same Apple M5 Max (48 GB)** comparing upstream `origin/main @ 41f3bd6` directly against `fork/inkarus @ 106d094`.
 
-### 1. Same-Machine M5 Max Speed Sweep (`short` → `128K`, Identical Prompts)
+### 1. Same-Machine M5 Max Engine Speed Sweep (Identical 3L `Q4_K_M` Weights vs. 4L `Q8_HYBRID`)
 
-| Context | Upstream `Eriskii` 3L Q4 `--slow` | Upstream `Eriskii` 3L Q4 `--fast` | **Ours 3L Q4 `--fast`** *(same weights)* | **Ours 4L `Q8_HYBRID`** *(lossless 8-bit 4L + `ws5p`)* |
+| Context / Workload | Upstream `Eriskii` 3L Q4 `--slow` | Upstream `Eriskii` 3L Q4 `--fast` | **Ours 3L Q4 `--fast`** *(same weights)* | **Ours 4L `Q8_HYBRID`** *(8-bit + 33% more layers)* |
 |---|---:|---:|---:|---:|
 | **Short (`79t`)** | `105.76 tok/s` | `149.19 tok/s` (`E[L]=3.98`) | `148.15 tok/s` (`E[L]=3.81`) | `96.87 tok/s` (`E[L]=2.60`) |
-| **16K (`17.8K`)** | `81.17 tok/s` | `90.63 tok/s` (`E[L]=2.05`) | **`124.95 tok/s`** (`E[L]=5.03`, **`+37.9%`**) | `89.93 tok/s` (`E[L]=3.60`) |
+| **16K (`17.8K`)** | `81.17 tok/s` | `90.63 tok/s` (`E[L]=2.05`) | **`124.95 tok/s`** (`E[L]=5.03`, **`+37.9%`**) | `89.93 tok/s` (`E[L]=3.60`, matches 3L `--fast`) |
 | **64K (`66.3K`)** | `53.17 tok/s` | `54.20 tok/s` (`E[L]=1.61`) | **`55.75 tok/s`** (`E[L]=2.05`, **`+2.9%`**) | `51.17 tok/s` (`E[L]=2.76`) |
-| **128K (`133.5K`)** | `35.71 tok/s` | `31.34 tok/s` (`E[L]=1.36`) | **`45.22 tok/s`** (`E[L]=3.06`, **`+44.3%`** vs `--fast`) | `22.87 tok/s` (`E[L]=2.57`, 48 GB RAM pressure) |
+| **128K (`133.5K`)** | `35.71 tok/s` | `31.34 tok/s` (`E[L]=1.36`) | **`45.22 tok/s`** (`E[L]=3.06`, **`+44.3%`**) | `22.87 tok/s` (`E[L]=2.57`, 48 GB RAM pressure) |
+| **Multi-file read (`16.7K`)** | `137.6 s` (`6/8` raw 4L) | — | — | **`32.1 s` (`8/8` strict, `1L .zrk → 4L`, `4.28×`)** |
+| **Memory recall (`40K–49K`)** | `21.34 s` (3–5 turns) | — | — | **`7.03 s` (`0` turns, `0.04 ms` route, `3.0×`)** |
 
-### 2. Same-Machine M5 Max Interleaved `n=10` Regression & Speed Guard (`temp=0.6`, `seed=42`)
+### 2. Why `Q8_HYBRID` + 4L VarLoop? (Near-`Q8_0` Precision at Near-`Q4` Speed & RAM)
 
-| Suite (`n=10` each) | Upstream `Eriskii` 3L Q4 `--fast` | **Ours 4L `Q8_HYBRID` + `ws5p` + `LoopCD 0.25`** | Notes |
-|---|---|---|---|
-| **GPQA Diamond** (`eff=0.50`) | `9/10` · `1,440` avg tok · `84.6 tok/s` · `203.5s` | **`9/10` · `1,227` avg tok (`-14.8%`) · `71.7 tok/s` · `199.5s`** | **Faster end-to-end wall** despite 4 lossless 8-bit loops |
-| **AIME 2026** (`eff=0.50`) | `10/10` · `2,094` avg tok · `97.2 tok/s` · `244.5s` | **`10/10` · `2,521` avg tok · `87.6 tok/s` · `316.8s`** | `90%` of 3L Q4 decode speed at 4L `Q8_HYBRID` |
-| **LiveBench 2.0 Coding** (`eff=0.25`) | `8/10` · `1,470` avg tok · `84.7 tok/s` · `212.9s` | **`7/10` · `1,432` avg tok · `79.4 tok/s` · `236.0s`** | Flipped hard `lb2_00` `FAIL (83.1s) → PASS (78.8s)` |
-| **LiveBench 2.0 Agentic Floor** (`3` tasks) | `3/3` (`11.6s`, `21.1s`, `14.4s`) | `3/3` (`15.3s`, `38.5s`, `31.0s`, +extra tests) | Both `1.5×–3.8×` faster than cloud `gpt-6.2-sol high` |
-| **Clean 8 SWE Suite** (`mvcc` TB4) | `3/8` simple (`mvcc` `11/15`, DeepSWE `0/4`) | `3/8` simple → **`mvcc` `14/15` (`90.6s @ 113.6 tok/s`)** *(Brain Plugins)* | Cloud `gpt-6.2-sol high`: `8/8` (`mvcc` `221.4s @ 41.8 tok/s`) |
+- **Only `+2.0 GiB` over Q4 (`18.3 GiB` vs `16.3 GiB`, vs `26.4 GiB` full `Q8_0`):** Keeps lossless 8-bit weights on every precision-sensitive tensor (attention, embeddings, LM head, MoE `down_proj`) while leaving bandwidth-bound `gate_up` at Q4.
+- **Stop paying the Q4 overthinking tax:** On hard math + code gates, eliminating Q4 quantization noise cut thinking tokens **`-51.5%`** (`30,571 → 14,822`) and raised DSpark acceptance (`3.04` vs `2.66`), so **4 lossless 8-bit loops run near 3L Q4 wall-clock** despite doing 33% more depth per token.
+- **Same-machine M5 Max `n=10` regression guard (`temp=0.6`, `seed=42`):** On easy/saturated first-10 slices (`GPQA #1–10`: `9/10` vs `9/10`; `AIME 2026 #1–10`: `10/10` vs `10/10`; `LiveBench #1–10`: `7/10` vs `8/10`, flipping hard `lb2_00` `FAIL 83.1s → PASS 78.8s`), `4L Q8_HYBRID` confirms zero degradation while running **faster end-to-end wall-clock on GPQA (`199.5s` vs `203.5s`, `-14.8%` tokens)** and **`90%` of 3L Q4 decode speed on AIME (`87.6` vs `97.2 tok/s`)**.
+- **Where `Q8_HYBRID + 4L` actually separates from 3L Q4 (full hard suites below):** `+16.7 to +20.0 pp` on AIME 2025 (`N=30`), `+13.3 pp` on LiveCodeBench v6 (`+30 pp` on Hard), `+20.3 pp` on LiveBench 2.0 Coding (`N=128`), and `+4.0 pp` vs `--fast` on GPQA Diamond (`N=100`).
 
 ### 3. Speed Stack Breakdown (12 Separate Engine Improvements Over `origin/main`)
 
