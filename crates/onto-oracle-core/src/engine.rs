@@ -1352,7 +1352,8 @@ fn ingest_code_entries(
         snap.insert(rel.clone(), txt.clone());
     }
     let snap_ref: Option<&dyn SourceView> = if source.is_some() { Some(&snap) } else { None };
-    save_baseline_if_absent_with_source(g, snap_ref);
+    let allow_host_meta = source.map(|v| v.host_root().is_some()).unwrap_or(true);
+    save_baseline_if_absent_with_source(g, snap_ref, allow_host_meta);
     let (relocated, staled) = refresh_working_anchors_with_source(g, snap_ref);
     if !quiet {
         println!(
@@ -1917,10 +1918,14 @@ fn diff_repo_surface_with_source(g: &OntologyGraph, source: Option<&dyn SourceVi
 }
 
 fn save_baseline_if_absent(g: &mut OntologyGraph) {
-    save_baseline_if_absent_with_source(g, None);
+    save_baseline_if_absent_with_source(g, None, true);
 }
 
-fn save_baseline_if_absent_with_source(g: &mut OntologyGraph, source: Option<&dyn SourceView>) {
+fn save_baseline_if_absent_with_source(
+    g: &mut OntologyGraph,
+    source: Option<&dyn SourceView>,
+    allow_host_meta: bool,
+) {
     if !g.meta.contains_key("baseline_tests") {
         let surf = scan_repo_surface_with_source(g, source);
         let mut all_imports: BTreeSet<String> = surf.app_imports.keys().cloned().collect();
@@ -1931,6 +1936,9 @@ fn save_baseline_if_absent_with_source(g: &mut OntologyGraph, source: Option<&dy
         g.meta.insert("baseline_files".into(), surf.files.into_iter().collect::<Vec<_>>().join(","));
         let sc: Vec<String> = surf.sync_counts.iter().map(|(f, n)| format!("{f}:{n}")).collect();
         g.meta.insert("baseline_sync_counts".into(), sc.join(","));
+    }
+    if !allow_host_meta {
+        return;
     }
     if !g.meta.contains_key("git_head") {
         if let Some(rd) = infer_repo_dir(g, None) {
