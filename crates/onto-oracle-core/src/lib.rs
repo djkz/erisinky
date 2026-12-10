@@ -6,11 +6,14 @@
 
 pub mod calendar;
 pub mod engine;
+pub mod native_graph;
 pub mod store;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+pub use native_graph::BoundaryCutReport;
 
 pub use engine::{
     cmd_dsl, cmd_dsl_with_source, cmd_prove_in_dir, cmd_prove_quiet, compute_plan_slices,
@@ -770,7 +773,7 @@ mod tests {
             r0.unknowns
         );
 
-        // Mutate existing public structs to add new fields.
+        // Mutate existing public structs to add new fields (non-optional with 0 direct tests -> HARD TAINT).
         src.insert(
             "include/api.h",
             "struct Config {\n  std::vector<uint64_t> items;\n  uint64_t threshold = 0;\n};\n",
@@ -787,6 +790,12 @@ mod tests {
             r1.unknowns
         );
         assert!(
+            r1.taints.iter().any(|t| t == "untested_public_struct_field_added:include/api.h::Config.threshold"),
+            "expected hard taint for untested non-optional public struct field, got {:?}",
+            r1.taints
+        );
+        assert_eq!(r1.verdict, "TAINTED", "untested non-optional public struct field must taint verdict");
+        assert!(
             r1.unknowns.iter().any(|u| u == "public_struct_field_added:src/model.rs::Options.floor"),
             "expected Rust public_struct_field_added surface, got {:?}",
             r1.unknowns
@@ -796,5 +805,84 @@ mod tests {
             "expected trust item warning, got {:?}",
             r1.trust_items
         );
+
+        // Switching to std::optional / Option OR adding a direct struct test clears the hard taint!
+        src.insert(
+            "include/api.h",
+            "struct Config {\n  std::vector<uint64_t> items;\n  std::optional<uint64_t> threshold;\n};\n",
+        );
+        src.insert(
+            "tests/options_test.rs",
+            "fn test_default_options() { let _o = Options{ limit: 1, floor: 0 }; }\n",
+        );
+        oracle.refresh(&src, 2).unwrap();
+        let r2 = oracle.ask_receipt_with_source(None, &src);
+        assert!(
+            !r2.taints.iter().any(|t| t.starts_with("untested_public_struct_field_added:")),
+            "optional field + directly tested struct must clear hard taint, got {:?}",
+            r2.taints
+        );
+    }
+
+    #[test]
+    fn v012_mount_prefix_normalization_boundary_cut_and_async_edges() {
+        let mut src = MemorySourceView::new("mem://v012_cut");
+        src.insert(
+            "src/producer.rs",
+            "use crate::queue;\npub fn enqueue(msg: u32) {\n    std::thread::spawn(move || { inbox.send(msg).ok(); });\n}\n",
+        );
+        src.insert(
+            "src/consumer.rs",
+            "pub fn drain_once() {\n    let _ = inbox.try_recv();\n}\n",
+        );
+        src.insert(
+            "src/queue.rs",
+            "pub fn helper() -> usize { 1 }\n",
+        );
+        src.insert(
+            "tests/unit_test.rs",
+            "fn test_helper() { let _ = helper(); }\n",
+        );
+
+        let mut oracle = Oracle::new();
+        oracle.init_from_source(&src).unwrap();
+        // Leading /app/ mount prefix normalizes cleanly to `src/producer.rs:L2`
+        oracle
+            .note_with_source("@p1 = plan(\"check enqueue\", /app/src/producer.rs:L2)", &src)
+            .unwrap();
+        assert_eq!(oracle.graph().nodes["p1"].status, "ANCHORED_LINE");
+        assert_eq!(oracle.graph().nodes["p1"].anchor, "src/producer.rs:L2");
+
+        // Scale-invariant cut around `src/producer.rs`:
+        // - `src/consumer.rs` appears via explicit `async_boundary` (`shared:inbox`)!
+        // - `src/queue.rs` appears via `imports`!
+        // - `sym:producer::enqueue` appears in `untested_public_entries` (0 test callers), while `helper` is tested!
+        let core: std::collections::BTreeSet<String> = ["src/producer.rs".to_string()].into_iter().collect();
+        let cut = crate::native_graph::compute_boundary_cut(oracle.graph(), &core, |p| p.starts_with("tests/"));
+        assert!(
+            cut.outside_boundaries.iter().any(|(f, _, _)| f == "src/consumer.rs"),
+            "expected async sibling src/consumer.rs in outside_boundaries: {:?}",
+            cut.outside_boundaries
+        );
+        assert!(
+            cut.outside_boundaries.iter().any(|(f, _, _)| f == "src/queue.rs"),
+            "expected imported src/queue.rs in outside_boundaries: {:?}",
+            cut.outside_boundaries
+        );
+        assert!(
+            cut.untested_public_entries.iter().any(|s| s.contains("enqueue")),
+            "expected untested PUBLIC_ENTRY enqueue: {:?}",
+            cut.untested_public_entries
+        );
+        assert!(
+            cut.async_boundaries.iter().any(|a| a.contains("shared:inbox")),
+            "expected explicit shared:inbox async_boundary edge: {:?}",
+            cut.async_boundaries
+        );
+
+        // Worker packet `ask src/producer.rs` surfaces `[BOUNDARIES]` within budget!
+        let pkt = oracle.ask_packet_with_source("src/producer.rs", 599, &src);
+        assert!(pkt.contains("[BOUNDARIES]"), "packet missing [BOUNDARIES]:\n{pkt}");
+        assert!(pkt.contains("src/consumer.rs"), "packet missing async outside boundary:\n{pkt}");
     }
 }

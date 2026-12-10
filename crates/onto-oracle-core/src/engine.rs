@@ -149,14 +149,18 @@ fn parse_header_line(first_line: &str, fallback_id: &str) -> (String, String, St
 }
 
 fn resolve_anchor<'a>(g: &'a OntologyGraph, id: &str) -> Option<&'a Anchor> {
+    let norm = crate::native_graph::normalize_anchor_path(id);
+    if let Some(a) = g.anchors.get(&norm) {
+        return Some(a);
+    }
     if let Some(a) = g.anchors.get(id) {
         return Some(a);
     }
-    let suffix = format!("/{id}");
+    let suffix = format!("/{norm}");
     let mut matches: Vec<&Anchor> = g
         .anchors
         .values()
-        .filter(|a| a.id.ends_with(&suffix) || a.id == id)
+        .filter(|a| a.id.ends_with(&suffix) || a.id == norm)
         .collect();
     if matches.len() == 1 {
         return matches.pop();
@@ -1198,24 +1202,26 @@ fn ingest_code_entries(
                 }
             }
 
-            // Concurrency / sync / ordering / durability sites
-            if let Some(tag) = detect_sync_tag(line) {
-                if syncs < 450 {
-                    let sid = format!("sync:{stem}:L{lno}");
-                    g.nodes.insert(
-                        sid.clone(),
-                        Node {
-                            id: sid,
-                            kind: "sync_site".into(),
-                            value: format!("[{tag}] {}", t.chars().take(120).collect::<String>()),
-                            anchor: format!("{rel}:L{lno}"),
-                            date: String::new(),
-                            status: "VERIFIED".into(),
-                            proof: String::new(),
-                            hash: fnv1a_12(line),
-                        },
-                    );
-                    syncs += 1;
+            // Concurrency / sync / ordering / durability sites (production code only — never let test mocks eat the sync cap)
+            if !is_test_path(rel) {
+                if let Some(tag) = detect_sync_tag(line) {
+                    if syncs < 450 {
+                        let sid = format!("sync:{stem}:L{lno}");
+                        g.nodes.insert(
+                            sid.clone(),
+                            Node {
+                                id: sid,
+                                kind: "sync_site".into(),
+                                value: format!("[{tag}] {}", t.chars().take(120).collect::<String>()),
+                                anchor: format!("{rel}:L{lno}"),
+                                date: String::new(),
+                                status: "VERIFIED".into(),
+                                proof: String::new(),
+                                hash: fnv1a_12(line),
+                            },
+                        );
+                        syncs += 1;
+                    }
                 }
             }
 
@@ -1239,6 +1245,7 @@ fn ingest_code_entries(
                 let bare = sym_name.rsplit("::").next().unwrap_or(&sym_name).to_string();
                 let nid = format!("sym:{stem}::{sym_name}");
                 if !g.nodes.contains_key(&nid) {
+                    let is_pub = crate::native_graph::is_public_entry_line(rel, ext, line);
                     g.nodes.insert(
                         nid.clone(),
                         Node {
@@ -1248,7 +1255,7 @@ fn ingest_code_entries(
                             anchor: format!("{rel}:L{lno}"),
                             date: String::new(),
                             status: "VERIFIED".into(),
-                            proof: String::new(),
+                            proof: if is_pub { "PUBLIC_ENTRY".into() } else { String::new() },
                             hash: fnv1a_12(line),
                         },
                     );
@@ -1410,6 +1417,60 @@ fn ingest_code_entries(
                 }
             }
         }
+    }
+
+    // Pass 3: Explicit async/concurrency/channel/lock boundary edges across files & shared resources
+    let mut resource_sites: BTreeMap<String, Vec<(String, String, usize)>> = BTreeMap::new();
+    for (_, rel, ext, txt) in entries {
+        if is_test_path(rel) {
+            continue;
+        }
+        for (tag, res, lno, _) in crate::native_graph::extract_async_interactions(ext, txt) {
+            resource_sites.entry(res).or_default().push((rel.clone(), tag, lno));
+        }
+    }
+    for (res, sites) in resource_sites {
+        let distinct_files: BTreeSet<&str> = sites.iter().map(|(f, _, _)| f.as_str()).collect();
+        if distinct_files.len() >= 2 && distinct_files.len() <= 8 {
+            // Link every producer/sender/lock side to sibling files sharing the same channel/lock resource.
+            let files_vec: Vec<&str> = distinct_files.into_iter().collect();
+            for i in 0..files_vec.len() {
+                for j in (i + 1)..files_vec.len() {
+                    let fa = files_vec[i];
+                    let fb = files_vec[j];
+                    let lno = sites.iter().find(|(f, _, _)| f == fa).map(|(_, _, l)| *l).unwrap_or(1);
+                    let _ = push_unique_edge(
+                        g,
+                        format!("file:{fa}"),
+                        "async_boundary".into(),
+                        format!("file:{fb}"),
+                        format!("{fa}:L{lno}"),
+                        format!("shared:{res}"),
+                    );
+                }
+            }
+        } else if let Some((fa, tag, lno)) = sites.first() {
+            // Single-file spawn/channel/lock site: still make the async/concurrency boundary explicit.
+            let has_multi_role = sites.iter().any(|(_, t, _)| t == "SPAWN")
+                || (sites.iter().any(|(_, t, _)| t == "CHAN_SEND") && sites.iter().any(|(_, t, _)| t == "CHAN_RECV"));
+            if has_multi_role {
+                let _ = push_unique_edge(
+                    g,
+                    format!("file:{fa}"),
+                    "async_boundary".into(),
+                    format!("async:{res}"),
+                    format!("{fa}:L{lno}"),
+                    format!("{tag}:{res}"),
+                );
+            }
+        }
+    }
+
+    // Pass 4: Native compiler/AST toolchain enrichment (cargo metadata, python ast, go list, ts compiler API)
+    if let Some(root) = source.and_then(|v| v.host_root()).filter(|p| p.is_dir()) {
+        let existing_files: BTreeSet<String> = entries.iter().map(|(_, rel, _, _)| rel.clone()).collect();
+        let tc = crate::native_graph::harvest_native_toolchains(root, &existing_files);
+        crate::native_graph::merge_toolchain_facts(g, &tc);
     }
 
     // Build an in-memory snapshot of the already-read entries so baseline scanning & anchor refresh
@@ -1791,9 +1852,18 @@ struct RepoSurface {
     files: BTreeSet<String>,
     sync_counts: BTreeMap<String, usize>,
     public_struct_fields: BTreeSet<String>,
+    /// Maps `{rel}::{Type}.{field}` -> true if declared optional/neutral (e.g. `std::optional`, `Option<`, `::max()`).
+    public_struct_field_opt: BTreeMap<String, bool>,
+    /// Public struct type names directly referenced/constructed in test files (`tests/*`).
+    tested_struct_types: BTreeSet<String>,
 }
 
-fn extract_public_struct_fields(rel: &str, txt: &str, out: &mut BTreeSet<String>) {
+fn extract_public_struct_fields(
+    rel: &str,
+    txt: &str,
+    out: &mut BTreeSet<String>,
+    opt_map: &mut BTreeMap<String, bool>,
+) {
     let ext = Path::new(rel).extension().and_then(|s| s.to_str()).unwrap_or("");
     let is_c_like = matches!(ext, "h" | "hpp" | "hh" | "c" | "cc" | "cpp" | "cxx");
     let is_rust = ext == "rs";
@@ -1915,7 +1985,10 @@ fn extract_public_struct_fields(rel: &str, txt: &str, out: &mut BTreeSet<String>
                 };
                 if let Some(fname) = field {
                     if fname.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
-                        out.insert(format!("{rel}::{tname}.{fname}"));
+                        let key = format!("{rel}::{tname}.{fname}");
+                        let is_opt = crate::native_graph::is_optional_or_neutral_field_decl(raw);
+                        out.insert(key.clone());
+                        opt_map.insert(key, is_opt);
                     }
                 }
             }
@@ -1970,7 +2043,7 @@ fn scan_repo_surface_with_source(g: &OntologyGraph, source: Option<&dyn SourceVi
         out
     };
 
-    for (rel, txt) in entries {
+    for (rel, txt) in &entries {
         surf.files.insert(rel.clone());
         let is_test = is_test_path(&rel);
         let is_go = rel.ends_with(".go");
@@ -2037,9 +2110,38 @@ fn scan_repo_surface_with_source(g: &OntologyGraph, source: Option<&dyn SourceVi
             }
         }
         if !is_test {
-            extract_public_struct_fields(&rel, &txt, &mut surf.public_struct_fields);
+            extract_public_struct_fields(
+                &rel,
+                &txt,
+                &mut surf.public_struct_fields,
+                &mut surf.public_struct_field_opt,
+            );
             if sync_n > 0 {
-                surf.sync_counts.insert(rel, sync_n);
+                surf.sync_counts.insert(rel.clone(), sync_n);
+            }
+        }
+    }
+    // Second quick pass over test files to detect direct struct construction/references (`Type{`, `Type(`, `Type::`).
+    let known_struct_names: BTreeSet<String> = surf
+        .public_struct_fields
+        .iter()
+        .filter_map(|e| {
+            let (ty_part, _) = e.rsplit_once('.')?;
+            let (_, tname) = ty_part.rsplit_once("::")?;
+            Some(tname.to_string())
+        })
+        .collect();
+    if !known_struct_names.is_empty() {
+        for (rel, txt) in &entries {
+            if is_test_path(rel) {
+                for tname in &known_struct_names {
+                    let direct_pat1 = format!("{tname}{{");
+                    let direct_pat2 = format!("{tname}(");
+                    let direct_pat3 = format!("{tname} ");
+                    if txt.contains(&direct_pat1) || txt.contains(&direct_pat2) || txt.contains(&direct_pat3) {
+                        surf.tested_struct_types.insert(tname.clone());
+                    }
+                }
             }
         }
     }
@@ -2054,6 +2156,7 @@ struct RepoDiff {
     new_files: Vec<String>,
     sync_drift: Vec<String>,
     added_public_struct_fields: Vec<String>,
+    untested_non_optional_struct_fields: Vec<String>,
 }
 
 fn diff_repo_surface(g: &OntologyGraph) -> RepoDiff {
@@ -2131,6 +2234,12 @@ fn diff_repo_surface_with_source(g: &OntologyGraph, source: Option<&dyn SourceVi
             if let Some((ty, _)) = cur.rsplit_once('.') {
                 if base_types.contains(ty) && !base_fields.contains(cur.as_str()) {
                     d.added_public_struct_fields.push(cur.clone());
+                    let is_opt = surf.public_struct_field_opt.get(cur).copied().unwrap_or(false);
+                    let tname = ty.rsplit_once("::").map(|(_, n)| n).unwrap_or(ty);
+                    let directly_tested = surf.tested_struct_types.contains(tname);
+                    if !is_opt && !directly_tested {
+                        d.untested_non_optional_struct_fields.push(cur.clone());
+                    }
                 }
             }
         }
@@ -3013,6 +3122,12 @@ pub fn compute_receipt_with_source(
         ));
         unknowns.push(format!("public_struct_field_added:{entry}"));
     }
+    for entry in &rdiff.untested_non_optional_struct_fields {
+        trust_items.push(format!(
+            "TAINT|UNTESTED_PUBLIC_STRUCT_FIELD_ADDED: {entry} (non-optional default on existing public struct with 0 direct struct-construction tests — use optional/neutral default OR add direct PublicFn(items, Struct{{}}) test)"
+        ));
+        taints.push(format!("untested_public_struct_field_added:{entry}"));
+    }
     if let Some(contam) = g.meta.get("contaminated_gpu") {
         trust_items.push(format!("CONTAMINATED_GPU_MEASUREMENT: {contam}"));
         taints.push("contaminated_gpu_measurement".into());
@@ -3258,6 +3373,26 @@ fn format_worker_packet_impl(
             format!("  [NO_KV]    {t}")
         };
         if !push_capped(&mut out, &ln, max_chars, budget_toks) { break; }
+    }
+    // 4. BOUNDARIES: scale-invariant cut around <target> (outside interacting files, untested PUBLIC_ENTRY, async edges)
+    if !mount_targets.is_empty() {
+        let cut = crate::native_graph::compute_boundary_cut(g, &mount_targets, is_test_path);
+        if !cut.outside_boundaries.is_empty() || !cut.untested_public_entries.is_empty() || !cut.async_boundaries.is_empty() {
+            if push_capped(&mut out, "[BOUNDARIES]", max_chars, budget_toks) {
+                for (f, cnt, why) in cut.outside_boundaries.iter().take(4) {
+                    let ln = format!("  +OUTSIDE {f} ({cnt}e: {why})");
+                    if !push_capped(&mut out, &ln, max_chars, budget_toks) { break; }
+                }
+                for pe in cut.untested_public_entries.iter().take(3) {
+                    let ln = format!("  !PUBLIC_ENTRY(0_tests) {pe}");
+                    if !push_capped(&mut out, &ln, max_chars, budget_toks) { break; }
+                }
+                for ae in cut.async_boundaries.iter().take(3) {
+                    let ln = format!("  ~ASYNC {ae}");
+                    if !push_capped(&mut out, &ln, max_chars, budget_toks) { break; }
+                }
+            }
+        }
     }
     out
 }
@@ -4200,6 +4335,78 @@ fn cmd_query_with_source(
                 if !uncovered_siblings.is_empty() {
                     println!("  UNCOVERED_IMPORT_SIBLINGS ({}): {:?}", uncovered_siblings.len(), uncovered_siblings);
                 }
+                let core_set: BTreeSet<String> = slices.iter().flat_map(|s| s.editable.iter().cloned()).collect();
+                let cut = crate::native_graph::compute_boundary_cut(g, &core_set, is_test_path);
+                if !cut.outside_boundaries.is_empty() {
+                    let preview: Vec<String> = cut
+                        .outside_boundaries
+                        .iter()
+                        .take(12)
+                        .map(|(f, c, w)| format!("{f} ({c}e:{w})"))
+                        .collect();
+                    println!("  HIDDEN_BOUNDARIES ({} outside files): {:?}", cut.outside_boundaries.len(), preview);
+                }
+                if !cut.untested_public_entries.is_empty() {
+                    println!(
+                        "  UNTESTED_PUBLIC_ENTRIES ({}): {:?}",
+                        cut.untested_public_entries.len(),
+                        &cut.untested_public_entries[..cut.untested_public_entries.len().min(10)]
+                    );
+                }
+                if !cut.async_boundaries.is_empty() {
+                    println!(
+                        "  ASYNC_BOUNDARIES ({}): {:?}",
+                        cut.async_boundaries.len(),
+                        &cut.async_boundaries[..cut.async_boundaries.len().min(10)]
+                    );
+                }
+            }
+            false
+        }
+        "boundaries" => {
+            let mut core_set: BTreeSet<String> = BTreeSet::new();
+            for raw in rest {
+                if raw.starts_with('-') {
+                    continue;
+                }
+                let norm = crate::native_graph::normalize_anchor_path(raw);
+                if let Some(a) = resolve_anchor(g, &norm) {
+                    core_set.insert(a.id.clone());
+                } else {
+                    for k in g.anchors.keys() {
+                        if k.contains(&norm) {
+                            core_set.insert(k.clone());
+                        }
+                    }
+                }
+            }
+            if core_set.is_empty() {
+                for n in g.nodes.values().filter(|n| !is_raw_code_node(n) && n.kind != "proof") {
+                    let (base, _) = parse_line_anchor(&n.anchor);
+                    if let Some(a) = resolve_anchor(g, &base) {
+                        core_set.insert(a.id.clone());
+                    }
+                }
+            }
+            let cut = crate::native_graph::compute_boundary_cut(g, &core_set, is_test_path);
+            let tc = g.meta.get("native_toolchains").map(String::as_str).unwrap_or("scanner-only");
+            println!(
+                "=== GRAPH BOUNDARY CUT (core={} files | outside={} files | untested_public={} | async={} | toolchains={}) ===",
+                cut.core_files.len(),
+                cut.outside_boundaries.len(),
+                cut.untested_public_entries.len(),
+                cut.async_boundaries.len(),
+                tc
+            );
+            println!("  CORE_FILES: {:?}", cut.core_files);
+            for (f, cnt, why) in cut.outside_boundaries.iter().take(25) {
+                println!("  OUTSIDE_EDGE  [{cnt}e | {why}] {f}");
+            }
+            for pe in cut.untested_public_entries.iter().take(25) {
+                println!("  UNTESTED_PUB  {pe}");
+            }
+            for ae in cut.async_boundaries.iter().take(25) {
+                println!("  ASYNC_EDGE    {ae}");
             }
             false
         }
@@ -4669,7 +4876,7 @@ pub fn dispatch_with_source(
                     let _ = dispatch(g, &["status".into()])?;
                     if dispatch(g, &["query".into(), "check".into()])? { dirty = true; }
                 }
-            } else if matches!(q, "locks" | "files" | "symbols" | "timeline" | "latest" | "absent" | "checklist" | "assumptions" | "render" | "plan" | "diff" | "unused" | "research" | "draft") {
+            } else if matches!(q, "locks" | "files" | "symbols" | "timeline" | "latest" | "absent" | "checklist" | "assumptions" | "render" | "plan" | "diff" | "unused" | "research" | "draft" | "boundaries") {
                 let sub_args: Vec<String> = args[i..].to_vec();
                 let mut qv = vec!["query".into()];
                 qv.extend(sub_args);
@@ -5139,6 +5346,10 @@ pub fn dispatch_with_source(
                     _ => {}
                 }
                 j += 2;
+            }
+            // Canonicalize mount/leading prefixes (`/app/`, `/workspace/`, `./`, `/`) on anchors.
+            if !anchor.is_empty() {
+                anchor = crate::native_graph::normalize_anchor_path(&anchor);
             }
             // Support symbol-name anchoring (`calendar.rs::is_leap_year` or `::is_leap_year`) -> resolved `file:L#`.
             if anchor.contains("::") {
