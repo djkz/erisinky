@@ -270,6 +270,11 @@ struct TInfo {
 }
 
 impl PersonaAdapter {
+    #[inline]
+    pub fn has_moe_lora(&self) -> bool {
+        self.moe_scale != 0.0 && self.layers.iter().any(|l| l.moe.present())
+    }
+
     pub fn empty(eng: &Engine, name: &str) -> Self {
         let mut layers = Vec::with_capacity(N_PHYS);
         for _ in 0..N_PHYS {
@@ -697,9 +702,32 @@ impl PersonaHook {
 
     /// `encode_lin` on rows `[r0, r0 + t)` of the specs' inputs and outputs (row 0 at their offsets).
     pub(crate) fn encode_lin_at(&self, eng: &Engine, e: &Enc, r0: usize, t: usize, tmp_base: u32, specs: &[LinSpec]) {
+        let Some(a) = self.lin_args(r0, t, tmp_base, specs) else { return };
+        Self::encode_lin_a(eng, e, &a);
+        e.barrier();
+        Self::encode_lin_b(eng, e, &a);
+        e.barrier();
+    }
+
+    /// Stage A of a linear LoRA (`tmp = A . x`, it reads only `x`), no barrier.
+    pub(crate) fn encode_lin_a(eng: &Engine, e: &Enc, a: &PLoraArgs) {
+        e.pso(&eng.gpu.pso("k_plora_lin_a"));
+        e.bytes(a, 5);
+        e.dispatch((a.t as usize, a.nseg as usize, 1), 256);
+    }
+
+    /// Stage B (`y += B . tmp`), after stage A and after whatever writes `y`; no barrier.
+    pub(crate) fn encode_lin_b(eng: &Engine, e: &Enc, a: &PLoraArgs) {
+        e.pso(&eng.gpu.pso("k_plora_lin_b"));
+        e.bytes(a, 5);
+        e.dispatch((a.max_out_blocks as usize, a.t as usize, a.nseg as usize), 256);
+    }
+
+    /// The arguments of `encode_lin_at` (its tmp rows from `tmp_base`), or `None` when it has nothing to run.
+    pub(crate) fn lin_args(&self, r0: usize, t: usize, tmp_base: u32, specs: &[LinSpec]) -> Option<PLoraArgs> {
         let (s0, s1) = self.attn_scales();
         if (s0 == 0.0 && s1 == 0.0) || specs.is_empty() || t == 0 {
-            return;
+            return None;
         }
         let mut a = PLoraArgs { t: t as u32, ..Default::default() };
         let mut nseg = 0usize;
@@ -742,20 +770,11 @@ impl PersonaHook {
             nseg += 1;
         }
         if nseg == 0 {
-            return;
+            return None;
         }
         a.nseg = nseg as u32;
         a.max_out_blocks = max_out.div_ceil(256);
-
-        e.pso(&eng.gpu.pso("k_plora_lin_a"));
-        e.bytes(&a, 5);
-        e.dispatch((t, nseg, 1), 256);
-        e.barrier();
-
-        e.pso(&eng.gpu.pso("k_plora_lin_b"));
-        e.bytes(&a, 5);
-        e.dispatch((a.max_out_blocks as usize, t, nseg), 256);
-        e.barrier();
+        Some(a)
     }
 
     pub(crate) fn encode_moe_a_dec(

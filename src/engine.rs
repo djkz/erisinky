@@ -81,7 +81,7 @@ pub(crate) const C_MIXF: u32 = 6; pub(crate) const C_ROUTER: u32 = 7; pub(crate)
 pub(crate) const C_OMIX: u32 = 12; pub(crate) const C_LMHEAD: u32 = 13; pub(crate) const C_ARGMAX: u32 = 14;
 
 pub const KERNELS: &[&str] = &[
-    "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine",
+    "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine", "k_pack_k_i8", "k_attn_far_kpack_i8",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm",
     "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
@@ -252,6 +252,7 @@ struct DenseVerifyAttnArgs {
     v_base: u32, window: u32, qp_off: u32, rp_off: u32,
     sink_off: u32, gate_off: u32, part_off: u32, out_off: u32,
     relbias_w: u32, nsplit: u32, kps: u32, kpos0: i32,
+    first_key: u32, key_end: u32, vs_mode: u32, vs_tau: f32,
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct TopkMergeArgs { pub slice_off: u32, pub vstart: u32, pub vcount: u32, pub topk_off: u32, pub top_k: u32, pub first_slice: u32, pub pad0: u32, pub pad1: u32 }
@@ -355,7 +356,7 @@ pub struct BArena {
     xh: [u32; 3], agh: u32, xgh: u32, acth: u32, cath: [u32; 4], gh: [u32; 4],
     tl: [u32; NTC], tl2: u32, ind: u32, aw: u32, fh: u32, sk: u32, sv: u32,
     wo_y: u32, ffn_y: u32, rlog: u32, sel: u32, perm: u32, inv: u32, tiles: u32, ntiles: u32, act: u32, yd: u32, plora_tmp: u32,
-    ver_part: u32, ver_lm_slice: u32, ver_topk: u32, ver_topk_cand: u32, ver_fout: u32, ver_fout_h: u32,
+    ver_part: u32, ver_lm_slice: u32, ver_topk: u32, ver_topk_cand: u32, ver_fout: u32, ver_fout_h: u32, ver_xsum: u32,
     end: u32,
     /// tokens this layout was sized for (0: no batch arena allocated)
     cap: usize,
@@ -400,6 +401,7 @@ impl BArena {
         b.ver_topk_cand = take(8 * 2048);
         b.ver_fout = take(8 * E);
         b.ver_fout_h = take(8 * E / 2);
+        b.ver_xsum = take(8 * (E / 32));
         b.end = o;
         b
     }
@@ -711,6 +713,14 @@ pub struct Engine {
     pub amateur_coda_moe: std::cell::Cell<Option<VerifyMoeOpt>>,
     /// Opt-in: when `n_pass_override == 2`, read/write `slot_of(2, ip)` on pass 1 (matches 3-pass Pass-2 `.ikv` KV!).
     pub use_pass2_slot_for_2p: std::cell::Cell<bool>,
+    /// Opt-in Local-1024 Pre-Pass + Per-Key `simd_ballot` Zero-V-Load Skipping threshold (`0.0` = exact off).
+    pub vskip_tau: std::cell::Cell<f32>,
+    /// Opt-in far split-K count target for V-skipping (`0` = stock `split_kps`; `96` recommended for 64K-256K).
+    pub far_splits: std::cell::Cell<usize>,
+    /// Opt-in SIMD-interleaved INT8 Far-K tile packing (`INK_KPACK_INT8=1`, default `false` = zero extra VRAM).
+    pub kpack_int8: std::cell::Cell<bool>,
+    /// Lazily allocated SIMD-interleaved INT8 Far-K tile cache (`(buf, cap_tiles, packed_tiles_per_full_slot)`).
+    far_kpack: RefCell<Option<(Buf, usize, Vec<usize>)>>,
     /// Opt-in Warm-Start 2-Pass (`WS2P-P0`): skip Pass 0, warm-start `(b0_p0, b1_p0)` from `prelude` (zero-weight or P0-Bridge),
     /// then run FULL Pass 1 (`slot_of(1)`) + Pass 2 (`slot_of(2)`) + Coda (36 visits, 100% `.ikv` & DSpark tap compatible!).
     pub skip_pass0: std::cell::Cell<bool>,
@@ -932,6 +942,13 @@ impl Engine {
             per_pass_moe: std::cell::Cell::new(None),
             skip_visit_mask: std::cell::Cell::new(0), skip_moe_mask: std::cell::Cell::new(0),
             per_stage_moe: std::cell::Cell::new(None), amateur_coda_moe: std::cell::Cell::new(None), use_pass2_slot_for_2p: std::cell::Cell::new(false),
+            vskip_tau: std::cell::Cell::new(std::env::var("INK_VSKIP_TAU").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)),
+            far_splits: std::cell::Cell::new({
+                let kpack_on = std::env::var("INK_KPACK_INT8").map(|v| v != "0" && !v.is_empty()).unwrap_or(false);
+                std::env::var("INK_FAR_SPLITS").ok().and_then(|s| s.parse().ok()).unwrap_or(if kpack_on { 96 } else { 0 })
+            }),
+            kpack_int8: std::cell::Cell::new(std::env::var("INK_KPACK_INT8").map(|v| v != "0" && !v.is_empty()).unwrap_or(false)),
+            far_kpack: RefCell::new(None),
             skip_pass0: std::cell::Cell::new(false),
             stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
@@ -1779,8 +1796,12 @@ impl Engine {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         let n_full = self.n_slot - n_swa;
         assert!(n_full * 2 * NKV * n * HD < u32::MAX as usize, "single-stream dense KV cache ({n} tok) exceeds 32-bit offsets; use 64-bit Kv256kPool for 256K+");
+        let old_full_cap = self.full_cap.get();
         grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
         grow(&self.kv_full, &self.full_cap, n, self.max_ctx, n_full);
+        if self.full_cap.get() != old_full_cap {
+            self.invalidate_far_kpack();
+        }
     }
     /// Allocate (or enlarge) the batch arena for a prefill of `t` tokens. Nothing may be in flight on the GPU.
     pub fn ensure_batch(&self, t: usize) {
@@ -1817,6 +1838,7 @@ impl Engine {
         *self.kv_full.borrow_mut() = self.gpu.buffer((self.n_slot - n_swa) * 2 * NKV * cap0 * HD * self.kvb);
         self.swa_cap.set(cap0);
         self.full_cap.set(cap0);
+        self.invalidate_far_kpack();
     }
     /// Give the batch arena back (the decode arena and the last logits stay). Nothing may be in flight on the GPU.
     pub fn release_batch(&self) {
@@ -2195,6 +2217,7 @@ impl Engine {
         (g(&self.cs), g(&self.kv_swa.borrow()))
     }
     pub fn restore(&self, s: &(Vec<u8>, Vec<u8>)) {
+        self.invalidate_far_kpack();
         unsafe {
             std::ptr::copy_nonoverlapping(s.0.as_ptr(), self.cs.contents().as_ptr() as *mut u8, s.0.len());
             std::ptr::copy_nonoverlapping(s.1.as_ptr(), self.kv_swa.borrow().contents().as_ptr() as *mut u8, s.1.len());
@@ -2378,7 +2401,58 @@ impl Engine {
 
     pub fn reset(&self) {
         self.tier_reset();
+        self.invalidate_far_kpack();
         unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
+    }
+
+    /// Invalidate cached SIMD-interleaved INT8 Far-K tiles (call whenever full-attention KV is rewritten or reset).
+    pub fn invalidate_far_kpack(&self) {
+        if let Some((_, _, ref mut packed)) = *self.far_kpack.borrow_mut() {
+            for p in packed.iter_mut() { *p = 0; }
+        }
+    }
+
+    /// Lazily allocate and pre-pack immutable far keys `[0 .. (n_far / 8) * 8)` across all full-attention slots
+    /// into SIMD-interleaved INT8 tiles (`1,056 B` per 8-key tile). Returns `(bytes, gpu_ms)`.
+    pub fn prepack_far_k(&self, n_far: usize) -> (usize, f64) {
+        if self.kv8 || n_far < 8 { return (0, 0.0); }
+        let want_tiles = n_far / 8;
+        let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
+        let cap_tiles = (self.max_ctx / 8).max(want_tiles);
+        let mut guard = self.far_kpack.borrow_mut();
+        if guard.is_none() || guard.as_ref().unwrap().1 < want_tiles {
+            let bytes = n_full * NKV * cap_tiles * 1056;
+            *guard = Some((self.gpu.buffer(bytes), cap_tiles, vec![0usize; n_full]));
+        }
+        let (buf, cap_t, packed) = guard.as_mut().unwrap();
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        e.buf(&self.kv_full.borrow(), 0, 3);
+        e.pso(&self.gpu.pso("k_pack_k_i8"));
+        let mut dispatched = false;
+        for slot in 0..self.n_slot {
+            let (is_swa, fi) = self.slot_kind[slot];
+            if is_swa { continue; }
+            if want_tiles < packed[fi] { packed[fi] = 0; }
+            let t0 = packed[fi];
+            if want_tiles > t0 {
+                let (kb, _, cap) = self.kv_slot(slot);
+                let nt = want_tiles - t0;
+                e.buf(buf, fi * NKV * *cap_t * 1056, 10);
+                e.bytes(&[kb, cap, t0 as u32, *cap_t as u32], 5);
+                e.dispatch((nt, NKV, 1), 256);
+                packed[fi] = want_tiles;
+                dispatched = true;
+            }
+        }
+        e.end();
+        if dispatched {
+            cb.commit();
+            cb.waitUntilCompleted();
+            (buf.length(), (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3)
+        } else {
+            (buf.length(), 0.0)
+        }
     }
 
     /// Copy loop-pass KV cache (Full positions `0..n_toks` + full SWA ring) and conv state `cs`
@@ -2386,6 +2460,7 @@ impl Engine {
     pub fn copy_loop_pass_state(&self, src_pass: usize, dst_pass: usize, n_toks: usize) {
         assert!(src_pass < N_PASS && dst_pass < N_PASS && src_pass != dst_pass);
         assert!(!self.tier_on(), "copy_loop_pass_state requires in-memory KV");
+        self.invalidate_far_kpack();
         let kvb = self.kvb;
         let full_buf = self.kv_full.borrow();
         let swa_buf = self.kv_swa.borrow();
@@ -3414,6 +3489,7 @@ impl Engine {
             kconv_w: l.k_conv, vconv_w: l.v_conv, qclip_w: l.q_clip, relclip_w: l.rel_clip, relbias_w: l.rel_bias, tau,
             ctr: 0, gate_off: ar.gate, out_off: ar.attn_g, gstr: kcap * HD as u32, istr: HD as u32, ..Default::default()
         };
+        let mut used_vskip = false;
         let nsplit;
         if self.tier_on() {
             // disk tier: the keys older than the hot ring come from the file (staged in chunks, each its own dispatch writing
@@ -3456,17 +3532,85 @@ impl Engine {
             self.go(e, C_ATTN, "k_attn", &a, (n2, NKV, 1), 128);
             nsplit = n1 + n2;
         } else {
-            // ---- attention (split-K) with the split combine + output gate fused into the last split per kv group
+            // ---- attention (split-K) with optional Local-1024 Pre-Pass + Per-Key Zero-V-Load Skipping
+            static VSKIP_CERT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+            let cert_eps = *VSKIP_CERT.get_or_init(|| {
+                std::env::var("INK_VSKIP_CERT").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)
+            });
+            static VSKIP_RENORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let renorm = *VSKIP_RENORM.get_or_init(|| std::env::var("INK_VSKIP_RENORM").is_ok());
+            let tau = self.vskip_tau.get();
+            let (vs_mode, vs_param) = if tau > 0.0 { (if renorm { 4u32 } else { 2u32 }, tau) } else if cert_eps > 0.0 { (3u32, cert_eps) } else { (0u32, 0.0) };
             self.bind_kv(e, l.swa);
             let nkeys = if l.swa { (pos + 1).min(EXT) } else { pos + 1 };
-            let kps = Self::split_kps(nkeys);
-            nsplit = nkeys.div_ceil(kps);
-            let aa = AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32, kps: kps as u32, nsplit: nsplit as u32,
-                                pad: self.sep_comb as u32, ..base };
-            self.go(e, C_ATTN, "k_attn", &aa, (nsplit, NKV, 1), 128);
+            if !l.swa && vs_mode != 0 && nkeys > EXT + 1024 {
+                let n_loc = EXT;
+                let n_far = nkeys - n_loc;
+                let fsp = self.far_splits.get();
+                let kps_f = if fsp == 0 {
+                    Self::split_kps(n_far)
+                } else {
+                    KPS_CHUNK * n_far.div_ceil(KPS_CHUNK * fsp.min(MAX_SPLIT - 1))
+                };
+                let nsp_f = n_far.div_ceil(kps_f);
+                nsplit = nsp_f + 1;
+                // Stage 1: Exact Local-1024 pre-pass (updates CS + stores current K/V + writes M_loc, L_loc into split nsp_f)
+                let a_loc = AttnArgs {
+                    nkeys: n_loc as u32, first_pos: n_far as u32, ring: 0,
+                    kps: n_loc as u32, nsplit: nsplit as u32, sp0: nsp_f as u32,
+                    noown: 0, pad: 1, ..base
+                };
+                self.go(e, C_ATTN, "k_attn", &a_loc, (1, NKV, 1), 128);
+                // Stage 2: Far splits [0..n_far) seeded with (M_loc, L_loc) -> per-key V-skipping (+ optional INT8 Far-K)
+                let use_kpack = self.kpack_int8.get() && !self.kv8 && (vs_mode == 2u32 || vs_mode == 4u32) && n_far >= 8;
+                if use_kpack {
+                    let want_tiles = n_far / 8;
+                    let fi = self.slot_kind[slot].1;
+                    let mut guard = self.far_kpack.borrow_mut();
+                    if guard.is_none() || guard.as_ref().unwrap().1 < want_tiles {
+                        let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
+                        let cap_tiles = (self.max_ctx / 8).max(want_tiles);
+                        *guard = Some((self.gpu.buffer(n_full * NKV * cap_tiles * 1056), cap_tiles, vec![0usize; n_full]));
+                    }
+                    let (buf, cap_t, packed) = guard.as_mut().unwrap();
+                    if want_tiles < packed[fi] { packed[fi] = 0; }
+                    let t0 = packed[fi];
+                    if want_tiles > t0 {
+                        let (kb, _, cap) = self.kv_slot(slot);
+                        e.buf(buf, fi * NKV * *cap_t * 1056, 10);
+                        e.pso(&self.gpu.pso("k_pack_k_i8"));
+                        e.bytes(&[kb, cap, t0 as u32, *cap_t as u32], 5);
+                        e.dispatch((want_tiles - t0, NKV, 1), 256);
+                        e.barrier();
+                        packed[fi] = want_tiles;
+                    }
+                    e.buf(buf, fi * NKV * *cap_t * 1056, 10);
+                    let a_far = AttnArgs {
+                        nkeys: n_far as u32, first_pos: 0, ring: *cap_t as u32,
+                        kps: kps_f as u32, nsplit: nsplit as u32, sp0: 0,
+                        ctr: (want_tiles * 8) as u32,
+                        noown: 1, pad: vs_mode, lastbias: vs_param, ..base
+                    };
+                    self.go(e, C_ATTN, "k_attn_far_kpack_i8", &a_far, (nsp_f, NKV, 1), 128);
+                } else {
+                    let a_far = AttnArgs {
+                        nkeys: n_far as u32, first_pos: 0, ring: 0,
+                        kps: kps_f as u32, nsplit: nsplit as u32, sp0: 0,
+                        noown: 1, pad: vs_mode, lastbias: vs_param, ..base
+                    };
+                    self.go(e, C_ATTN, "k_attn", &a_far, (nsp_f, NKV, 1), 128);
+                }
+                used_vskip = true;
+            } else {
+                let kps = Self::split_kps(nkeys);
+                nsplit = nkeys.div_ceil(kps);
+                let aa = AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32, kps: kps as u32, nsplit: nsplit as u32,
+                                    pad: self.sep_comb as u32, ..base };
+                self.go(e, C_ATTN, "k_attn", &aa, (nsplit, NKV, 1), 128);
+            }
         }
         let e = &cx.e;
-        if self.sep_comb || self.tier_on() || self.prune.borrow().is_some() {
+        if self.sep_comb || self.tier_on() || self.prune.borrow().is_some() || used_vskip {
             let ca = CombineArgs { part_off: ar.part, nsplit: nsplit as u32, gate_off: ar.gate, out_off: ar.attn_g };
             self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
         }
@@ -3646,6 +3790,67 @@ impl Engine {
                        else { CtrlBJob { u_off: u, m_off: m, g_off: b.gain_o[c], f_off: b.forget_o[c], out_off: out, norm_w: nw, h_off: h, nof32: nof } };
         }
         self.go(e, C_CTRLN, "k_ctrl_apply_b", &a, (t, jobs.len(), 1), 256);
+    }
+
+    /// `ctrl_b_rows` for every row group of a verify block under several adapter hooks, stage by stage: each stage
+    /// dispatches once per group (its rows, under its parameter buffer), so the groups of a stage run concurrently and
+    /// one barrier follows them (3 in all, not 3 per group). Per group the same dispatches as `ctrl_b_rows`'s fp16 path:
+    /// `k_mv_t_bf16` (down), `k_ctrl_gf_verify`, `k_ctrl_apply_b`. The base's buffer is bound after.
+    fn ctrl_b_groups(&self, e: &Enc, lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], groups: &[PGroup], hout: &[(u32, bool)]) {
+        assert!(self.hgemm && jobs.len() <= 4 && groups.iter().all(|g| g.2 <= 8), "ctrl_b_groups: fp16 verify block");
+        let b = self.ba.get();
+        let on = |cls: u32| self.skip.get() & (1 << cls) == 0;
+        // row shifts in f32 units, as in ctrl_b_rows
+        let sh = |r0: usize| ((r0 * E) as u32, (r0 * 32) as u32);
+        if on(C_CTRLD) {
+            for &(h, r0, n) in groups {
+                let (f, gh) = sh(r0);
+                let mut a = GemmHArgs { nseg: jobs.len() as u32, t: n as u32, ..Default::default() };
+                let mut tiles = 0u32;
+                for (i, &(c, _, _, _, _)) in jobs.iter().enumerate() {
+                    let mut s = Self::hseg_pb(lw.down[c], 64, (2 * E) as u32, b.cath[c] + f, b.gh[c] + gh);
+                    s.hout = 1;
+                    s.tile_start = tiles;
+                    tiles += s.nrows.div_ceil(4);
+                    a.seg[i] = s;
+                }
+                self.bind_pb(e, h);
+                e.pso(&self.gpu.pso(if n <= 4 { "k_mv_t_bf16_4" } else { "k_mv_t_bf16_8" }));
+                e.bytes(&a, 5);
+                e.dispatch((tiles as usize, 1, 1), 128);
+            }
+            e.barrier();
+        }
+        if on(C_CTRLA) {
+            e.pso(&self.gpu.pso("k_ctrl_gf_verify"));
+            for &(h, r0, n) in groups {
+                let (f, gh) = sh(r0);
+                let mut ga = CtrlGfArgs { t: n as u32, njobs: jobs.len() as u32, ..Default::default() };
+                for (i, &(c, u, m, _, _)) in jobs.iter().enumerate() {
+                    ga.job[i] = CtrlGfJob { gain_w: lw.gain[c], forget_w: lw.forget[c], gh_off: b.gh[c] + gh, u_off: u + f, m_off: m + f, raw_off: b.gain_o[c] + f, pad: [0; 2] };
+                }
+                self.bind_pb(e, h);
+                e.bytes(&ga, 5);
+                e.dispatch((E / 32, jobs.len(), 1), 256);
+            }
+            e.barrier();
+        }
+        if on(C_CTRLN) {
+            e.pso(&self.gpu.pso("k_ctrl_apply_b"));
+            for &(h, r0, n) in groups {
+                let (f, _) = sh(r0);
+                let mut a = CtrlBArgs { n: jobs.len() as u32, ..Default::default() };
+                for (i, &(c, _, _, out, nw)) in jobs.iter().enumerate() {
+                    let (ho, nof) = hout.get(i).map(|&(h, n)| ((h + f / 2) as i32, n as u32)).unwrap_or((-1, 0));
+                    a.job[i] = CtrlBJob { u_off: b.gain_o[c] + f, m_off: u32::MAX, g_off: 0, f_off: 0, out_off: out + f, norm_w: nw, h_off: ho, nof32: nof };
+                }
+                self.bind_pb(e, h);
+                e.bytes(&a, 5);
+                e.dispatch((n, jobs.len(), 1), 256);
+            }
+            e.barrier();
+        }
+        self.bind_pb(e, None);
     }
 
     /// f32 [rows][k] (row stride src_stride, optional row gather) -> half [rows][dst_stride] at dst
@@ -4677,23 +4882,34 @@ impl Engine {
         let mixed = groups.len() > 1;
         let ctrl = |lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], ho: &[(u32, bool)]| {
             if !mixed { return self.ctrl_b(e, lw, jobs, t, ho); }
-            for &(h, r0, n) in &groups {
-                self.bind_pb(e, h);
-                self.ctrl_b_rows(e, lw, jobs, r0, n, ho);
-            }
-            self.bind_pb(e, None);
+            self.ctrl_b_groups(e, lw, jobs, &groups, ho);
         };
-        let lora = |specs: &dyn Fn(&PersonaHook) -> Vec<crate::persona::LinSpec>| {
+        // a base GEMM (it ends in a barrier) and the LoRA deltas on its outputs. Under several hooks: each group's stage
+        // A beside the GEMM (it reads only the GEMM's input) in tmp rows of its own (8 segments of 32 per block row, from
+        // the group's first row; `plora_tmp` holds 256 per batch row), then every group's stage B, one barrier
+        let lora = |gemm: &dyn Fn(), specs: &dyn Fn(&PersonaHook) -> Vec<crate::persona::LinSpec>| {
             if !mixed {
+                gemm();
                 if let Some(p) = groups[0].0.filter(|p| p.has_attn_lora()) { p.encode_lin(self, e, t, b.plora_tmp, &specs(p)); }
                 return;
             }
-            for &(h, r0, n) in &groups {
-                let Some(p) = h.filter(|p| p.has_attn_lora()) else { continue };
+            let plans: Vec<(&PersonaHook, crate::persona::PLoraArgs)> = groups.iter().filter_map(|&(h, r0, n)| {
+                let p = h.filter(|p| p.has_attn_lora())?;
+                Some((p, p.lin_args(r0, n, b.plora_tmp + (r0 * 256) as u32, &specs(p))?))
+            }).collect();
+            for (p, a) in &plans {
                 self.bind_pb(e, Some(p));
-                p.encode_lin_at(self, e, r0, n, b.plora_tmp, &specs(p));
+                PersonaHook::encode_lin_a(self, e, a);
+            }
+            if !plans.is_empty() { self.bind_pb(e, None); }
+            gemm();
+            if plans.is_empty() { return; }
+            for (p, a) in &plans {
+                self.bind_pb(e, Some(p));
+                PersonaHook::encode_lin_b(self, e, a);
             }
             self.bind_pb(e, None);
+            e.barrier();
         };
 
         // 1. Attention input mix (+ optional loop controller)
@@ -4736,8 +4952,7 @@ impl Engine {
             hs.push(Self::hseg(kp, b.xh[xi[1]], b.kdyn));
             hs.push(Self::hseg(vp, b.xh[xi[2]], b.vdyn));
         }
-        self.gemm_h(e, C_QKV, &hs, t);
-        lora(&|p| {
+        lora(&|| self.gemm_h(e, C_QKV, &hs, t), &|p| {
             let (l0, l1) = (&p.ad0.layers[ip], &p.ad1.layers[ip]);
             use crate::persona::LinSpec;
             vec![
@@ -4780,30 +4995,76 @@ impl Engine {
         // 4. Query-tiled Split-K causal attention reading SWA history directly from kv_swa + verify keys from SWA_VER!
         //    Fixed kps=256 (SWA, max 5 splits) / kps=128 (Full, up to 32 splits) guarantees bit-exact T=1..8 invariance!
         //    Per sequence; its split-K partials start at its first row's place for the most splits (32).
+        static VER_VSKIP_RENORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ver_vskip_renorm = *VER_VSKIP_RENORM.get_or_init(|| std::env::var("INK_VSKIP_RENORM").is_ok());
+        let ver_vskip_tau = self.vskip_tau.get();
+        let use_ver_vskip = |r: &VerRow| !is_swa && ver_vskip_tau > 0.0 && r.p0 > EXT + 1024;
         let attn_args = |r: &VerRow| {
             let (kb, vb_kv, kcap) = self.kv_slot_of(r.st, slot);
             let (p0, t) = (r.p0, r.t);
+            let o = r.off as u32;
+            if use_ver_vskip(r) {
+                let n_far = p0 - EXT;
+                let nsp_f = n_far.div_ceil(128).clamp(1, 31);
+                let kps_f = if nsp_f < 31 { 128 } else { n_far.div_ceil(nsp_f).div_ceil(32) * 32 };
+                let nsplit = nsp_f + 1;
+                let da = DenseVerifyAttnArgs {
+                    t: t as u32, p0: p0 as u32, cap: kcap, k_base: kb, v_base: vb_kv,
+                    window: 0,
+                    qp_off: b.qp + o * hrow, rp_off: b.rp + o * (NH * NREL) as u32, sink_off: b.sink + o * NH as u32, gate_off: b.gate + o * hrow,
+                    part_off: b.ver_part + o * (NH * 32 * (HD + 2)) as u32, out_off: b.agh + o * hrow, relbias_w: l.rel_bias,
+                    nsplit: nsplit as u32, kps: kps_f as u32, kpos0: swa_idx as i32,
+                    first_key: 0, key_end: n_far as u32,
+                    vs_mode: if ver_vskip_renorm { 4u32 } else { 2u32 }, vs_tau: ver_vskip_tau,
+                };
+                return (da, nsplit);
+            }
             let first_pos = if is_swa { (p0 + 1).saturating_sub(EXT) } else { 0 };
             let nkeys = (p0 + t) - first_pos;
             let (max_sp, base_kps) = if is_swa { (6usize, 256usize) } else { (32usize, 128usize) };
             let nsplit = nkeys.div_ceil(base_kps).clamp(1, max_sp);
             let kps = if nsplit < max_sp { base_kps } else { nkeys.div_ceil(nsplit).div_ceil(32) * 32 };
-            let o = r.off as u32;
             let da = DenseVerifyAttnArgs {
                 t: t as u32, p0: p0 as u32, cap: kcap, k_base: kb, v_base: vb_kv,
                 window: if is_swa { EXT as u32 } else { 0 },
                 qp_off: b.qp + o * hrow, rp_off: b.rp + o * (NH * NREL) as u32, sink_off: b.sink + o * NH as u32, gate_off: b.gate + o * hrow,
                 part_off: b.ver_part + o * (NH * 32 * (HD + 2)) as u32, out_off: b.agh + o * hrow, relbias_w: l.rel_bias,
                 nsplit: nsplit as u32, kps: kps as u32, kpos0: swa_idx as i32,
+                first_key: 0, key_end: 0, vs_mode: 0, vs_tau: 0.0,
             };
             (da, nsplit)
         };
-        self.go_rows(e, C_ATTN, "k_attn_verify_dense_4", rows, 128, |r| {
-            self.bind_kv_of(e, r.st, is_swa);
-            e.buf(&r.vb.swa_ver, 0, 9);
-            let (da, nsplit) = attn_args(r);
-            Some((da, (nsplit, NH, r.t.div_ceil(4))))
-        });
+        if rows.iter().any(&use_ver_vskip) {
+            // Stage 1: Exact Local-(1024+T) pre-pass -> writes (M_loc, L_loc, O_loc) into split nsplit-1
+            self.go_rows(e, C_ATTN, "k_attn_verify_dense_4", rows, 128, |r| {
+                if !use_ver_vskip(r) { return None; }
+                self.bind_kv_of(e, r.st, false);
+                e.buf(&r.vb.swa_ver, 0, 9);
+                let (mut da, _nsplit) = attn_args(r);
+                let n_far = r.p0 - EXT;
+                let n_loc = EXT + r.t;
+                da.first_key = n_far as u32;
+                da.key_end = (r.p0 + r.t) as u32;
+                da.kps = n_loc as u32;
+                da.vs_mode = 1;
+                Some((da, (1, NH, r.t.div_ceil(4))))
+            });
+            // Stage 2: Far splits [0..n_far) seeded with (M_loc, L_loc) -> per-key simd_ballot V-skipping!
+            self.go_rows(e, C_ATTN, "k_attn_verify_dense_4", rows, 128, |r| {
+                self.bind_kv_of(e, r.st, is_swa);
+                e.buf(&r.vb.swa_ver, 0, 9);
+                let (da, nsplit) = attn_args(r);
+                let g_x = if use_ver_vskip(r) { nsplit - 1 } else { nsplit };
+                Some((da, (g_x, NH, r.t.div_ceil(4))))
+            });
+        } else {
+            self.go_rows(e, C_ATTN, "k_attn_verify_dense_4", rows, 128, |r| {
+                self.bind_kv_of(e, r.st, is_swa);
+                e.buf(&r.vb.swa_ver, 0, 9);
+                let (da, nsplit) = attn_args(r);
+                Some((da, (nsplit, NH, r.t.div_ceil(4))))
+            });
+        }
         self.go_rows(e, C_COMB, "k_attn_combine_verify", rows, 128, |r| {
             let (da, nsplit) = attn_args(r);
             if nsplit > 1 { Some((da, (r.t, NH, 1))) } else { None }
@@ -4811,8 +5072,7 @@ impl Engine {
 
         // 5. Output projection (Split-K=4) + fused post-conv & CS stash (1 dispatch, 1 barrier!)
         let wo_sk = 4u32;
-        self.gemm_h_sk(e, C_WO, &[Self::hseg(&l.wo, b.agh, b.wo_y)], t, wo_sk);
-        lora(&|p| {
+        lora(&|| self.gemm_h_sk(e, C_WO, &[Self::hseg(&l.wo, b.agh, b.wo_y)], t, wo_sk), &|p| {
             let (l0, l1) = (&p.ad0.layers[ip], &p.ad1.layers[ip]);
             vec![crate::persona::LinSpec { p0: l0.wo, p1: l1.wo, x_off: b.agh, y_off: b.wo_y, in_half: true, out_half: false }]
         });
@@ -4872,7 +5132,7 @@ impl Engine {
             aw_off: b.aw, ind_off: b.ind, tiles_off: b.tl[0],
             gu_y: (FF / 8) as u32, dn_y: (E / 16) as u32,
             ctr: 12, pad0: moe_eff.pack(), pad1: moe_eff.pack_renorm() | ((self.moe_sticky_eps_u8.get() as u32) << 24),
-            wscale: self.wscale, pad2: 0, pad3: 0, pad4: 0,
+            wscale: self.wscale, pad2: b.ver_xsum, pad3: 0, pad4: 0,
         };
         e.buf(&self.ctr, 0, 8);
         self.go(e, C_TOPK, "k_router_topk_route_verify", &ra, (32, 1, 1), 128);
@@ -4883,7 +5143,7 @@ impl Engine {
                 wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es,
                 xh_off: b.fh, tiles_off: b.tl[0], ntiles_off: b.ind,
                 out_off: b.acth, ldo: b.perm,
-                situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                situ: b.ver_xsum, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
             };
             e.pso(&self.gpu.pso("k_moe_u_gu_p"));
             e.bytes(&g, 5);

@@ -1416,6 +1416,10 @@ fn write_swa_kv_slots(kv: &KvHost, pos0: usize, len: usize, data: &[u16], keep: 
 /// sliding-window tail, and its end conv state, for the slots `keep` accepts.
 fn paste_block_host(kv: &KvHost, blk: ZeroRopeKvRef<'_>, cur_pos: usize, keep: &dyn Fn(usize) -> bool) {
     let len = blk.toks.len();
+    if !blk.full_q8.is_empty() {
+        paste_rows_host(kv, blk, 0, len, cur_pos, keep, true);
+        return;
+    }
     write_full_kv_slots(kv, cur_pos, len, blk.full_kv, keep);
     let tail_pos = cur_pos + len.saturating_sub(blk.swa_tail_len);
     if blk.swa_tail_len > 0 {
@@ -1425,7 +1429,7 @@ fn paste_block_host(kv: &KvHost, blk: ZeroRopeKvRef<'_>, cur_pos: usize, keep: &
 }
 
 /// The host part of pasting rows `[a, b)` of a block at `pos` (`Inkling::paste_ranges`), for the slots `keep` accepts:
-/// - full-attention K/V of every row;
+/// - full-attention K/V of every row (supports both `ZRK1` fp16 and `ZRK2` symmetric Q8 + scales);
 /// - sliding-window rows of the ring's last `swa_cap` positions: the block's own row where its stored tail has it
 ///   (the tail is the block's last `swa_tail_len` rows), zero elsewhere (a stale row is worse than none);
 /// - the block's end conv state when `end_cs` (the caller sets it only when `b` is the block's end).
@@ -1443,19 +1447,57 @@ pub(crate) fn paste_rows_host(
     let n = blk.toks.len();
     assert!(a <= b && b <= n, "paste_rows_host: rows [{a}, {b}) of a {n}-row block");
     let rows = b - a;
+    let is_q8 = !blk.full_q8.is_empty();
     for (fi, &slot) in kv.slots(false).iter().enumerate().filter(|(_, &s)| keep(s)) {
-        let (kb, vb, cap) = kv.bases(slot);
-        for (is_v, base) in [(0usize, kb), (1usize, vb)] {
-            for g in 0..NKV {
-                let s_off = (((fi * 2 + is_v) * NKV + g) * n + a) * HD;
-                let d_off = base + (g * cap + pos) * HD;
-                unsafe { std::ptr::copy_nonoverlapping(blk.full_kv.as_ptr().add(s_off), kv.full.add(d_off), rows * HD) };
+        if is_q8 {
+            if fi >= blk.n_full_slots {
+                continue;
+            }
+            let (kb, vb, cap) = kv.bases(slot);
+            for (is_v, base) in [(0usize, kb), (1usize, vb)] {
+                for g in 0..NKV {
+                    let row0 = ((fi * 2 + is_v) * NKV + g) * n + a;
+                    assert!(
+                        row0 + rows <= blk.full_scales.len() && (row0 + rows) * HD <= blk.full_q8.len(),
+                        "paste_rows_host(ZRK2): row range [{row0}..{}) exceeds mapped Q8 slab",
+                        row0 + rows
+                    );
+                    let d_off = base + (g * cap + pos) * HD;
+                    for r in 0..rows {
+                        let ri = row0 + r;
+                        let sc = crate::bank::h2f(blk.full_scales[ri]);
+                        let q_off = ri * HD;
+                        let dst_r = d_off + r * HD;
+                        for c in 0..HD {
+                            let v = f32_to_f16(blk.full_q8[q_off + c] as f32 * sc);
+                            unsafe { *kv.full.add(dst_r + c) = v };
+                        }
+                    }
+                }
+            }
+        } else {
+            let (kb, vb, cap) = kv.bases(slot);
+            for (is_v, base) in [(0usize, kb), (1usize, vb)] {
+                for g in 0..NKV {
+                    let s_off = (((fi * 2 + is_v) * NKV + g) * n + a) * HD;
+                    assert!(
+                        s_off + rows * HD <= blk.full_kv.len(),
+                        "paste_rows_host(ZRK1): slice [{s_off}..{}) exceeds full_kv len {}",
+                        s_off + rows * HD,
+                        blk.full_kv.len()
+                    );
+                    let d_off = base + (g * cap + pos) * HD;
+                    unsafe { std::ptr::copy_nonoverlapping(blk.full_kv.as_ptr().add(s_off), kv.full.add(d_off), rows * HD) };
+                }
             }
         }
     }
     let tl = blk.swa_tail_len;
     let tail0 = n - tl;
     for (si, &slot) in kv.slots(true).iter().enumerate().filter(|(_, &s)| keep(s)) {
+        if blk.n_swa_slots > 0 && si >= blk.n_swa_slots {
+            continue;
+        }
         let (kb, vb, cap) = kv.bases(slot);
         // Only the last `cap` positions stay in the ring.
         let r0 = a.max(b.saturating_sub(cap));
@@ -1465,7 +1507,7 @@ pub(crate) fn paste_rows_host(
                 for r in r0..b {
                     let d_off = base + (g * cap + (pos + r - a) % cap) * HD;
                     unsafe {
-                        if r >= tail0 {
+                        if r >= tail0 && tl > 0 {
                             let s = blk.swa_tail_kv.as_ptr().add(t_base + (r - tail0) * HD);
                             std::ptr::copy_nonoverlapping(s, kv.swa.add(d_off), HD);
                         } else {
@@ -1481,23 +1523,27 @@ pub(crate) fn paste_rows_host(
     }
 }
 
-/// One copy of a mount (`plan_mount`): `len` bytes from byte `src` of a block's `.zrk` file (zeros when `None`) to byte
-/// `dst` of the full-attention buffer, or of the sliding-window buffer when `swa`.
+/// One copy of a mount (`plan_mount`): `len` dst bytes from byte `src` of a block's `.zrk` file (zeros when `None`) to
+/// byte `dst` of the full-attention buffer, or of the sliding-window buffer when `swa`.
+/// When `q8_scale_off` is `Some(sc_off)` (`ZRK2` NoPE Q8 full KV), `src` holds `len / 2` bytes of `i8` and `sc_off`
+/// holds `(len / 2) / HD` fp16 scales (`u16`), dequantized on-the-fly into fp16 at `dst`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MountOp {
     pub swa: bool,
     pub src: Option<usize>,
     pub dst: usize,
     pub len: usize,
+    pub q8_scale_off: Option<usize>,
 }
 
 /// Where a block's sections sit in its `.zrk` file (`MappedZrk::off`): its rows, stored tail rows, and the slots of
-/// each kind its full K/V and tail hold.
+/// each kind its full K/V and tail hold. `full_scales_off` is `Some` for `ZRK2` (NoPE Q8 full KV).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ZrkLayout {
     pub n: usize,
     pub tail: usize,
     pub full_off: usize,
+    pub full_scales_off: Option<usize>,
     pub swa_off: usize,
     pub taps_off: usize,
     pub full_slots: usize,
@@ -1542,26 +1588,46 @@ pub(crate) fn plan_mount(
     for (blk, r, src_of) in parts {
         let (n, tl) = (blk.n, blk.tail);
         assert!(r.start <= r.end && r.end <= n && tl <= n, "plan_mount: rows {r:?} of a {n}-row block, tail {tl}");
-        if blk.full_slots != full.len() || (tl > 0 && blk.swa_slots != swa.len()) {
-            return Err(format!(
-                "plan_mount: the block holds {} full-attention and {} sliding-window slots, the engine has {} and {}",
-                blk.full_slots,
-                blk.swa_slots,
-                full.len(),
-                swa.len()
-            ));
-        }
         let mut ops = Vec::new();
         for &s in &full {
             let si = kv.slot_kind[src_of[s]];
             if si.0 {
                 return Err(format!("plan_mount: full-attention slot {s} sourced from sliding-window slot {}", src_of[s]));
             }
+            if si.1 >= blk.full_slots {
+                if blk.full_scales_off.is_some() {
+                    // ZRK2 only stores active pack passes; slots belonging to passes >= loops are not executed.
+                    continue;
+                }
+                return Err(format!(
+                    "plan_mount: full-attention slot {} needs block full slot {}, block only holds {}",
+                    s, si.1, blk.full_slots
+                ));
+            }
             let (kb, vb, cap) = kv.bases(s);
             for (is_v, base) in [(0usize, kb), (1usize, vb)] {
                 for g in 0..NKV {
-                    let src = blk.full_off + (((si.1 * 2 + is_v) * NKV + g) * n + r.start) * row;
-                    ops.push(MountOp { swa: false, src: Some(src), dst: (base + (g * cap + pos) * HD) * 2, len: r.len() * row });
+                    let row_idx = ((si.1 * 2 + is_v) * NKV + g) * n + r.start;
+                    if let Some(sc_base) = blk.full_scales_off {
+                        let src = blk.full_off + row_idx * HD;
+                        let sc = sc_base + row_idx * 2;
+                        ops.push(MountOp {
+                            swa: false,
+                            src: Some(src),
+                            dst: (base + (g * cap + pos) * HD) * 2,
+                            len: r.len() * row,
+                            q8_scale_off: Some(sc),
+                        });
+                    } else {
+                        let src = blk.full_off + row_idx * row;
+                        ops.push(MountOp {
+                            swa: false,
+                            src: Some(src),
+                            dst: (base + (g * cap + pos) * HD) * 2,
+                            len: r.len() * row,
+                            q8_scale_off: None,
+                        });
+                    }
                 }
             }
         }
@@ -1573,6 +1639,15 @@ pub(crate) fn plan_mount(
             if !si.0 {
                 return Err(format!("plan_mount: sliding-window slot {s} sourced from full-attention slot {}", src_of[s]));
             }
+            if tl > 0 && si.1 >= blk.swa_slots {
+                if blk.full_scales_off.is_some() {
+                    continue;
+                }
+                return Err(format!(
+                    "plan_mount: sliding-window slot {} needs block swa slot {}, block only holds {}",
+                    s, si.1, blk.swa_slots
+                ));
+            }
             let (kb, vb, cap) = kv.bases(s);
             for (is_v, base) in [(0usize, kb), (1usize, vb)] {
                 for g in 0..NKV {
@@ -1582,11 +1657,11 @@ pub(crate) fn plan_mount(
                         let dst = |rr: usize| (base + (g * cap + ring_row + rr - ra) * HD) * 2;
                         let mid = tail0.clamp(ra, rb);
                         if mid > ra {
-                            ops.push(MountOp { swa: true, src: None, dst: dst(ra), len: (mid - ra) * row });
+                            ops.push(MountOp { swa: true, src: None, dst: dst(ra), len: (mid - ra) * row, q8_scale_off: None });
                         }
                         if rb > mid {
                             let src = t_base + (mid - tail0) * row;
-                            ops.push(MountOp { swa: true, src: Some(src), dst: dst(mid), len: (rb - mid) * row });
+                            ops.push(MountOp { swa: true, src: Some(src), dst: dst(mid), len: (rb - mid) * row, q8_scale_off: None });
                         }
                     }
                 }
@@ -1603,9 +1678,23 @@ fn run_ops(full: usize, swa: usize, file: usize, ops: &[MountOp]) {
     for op in ops {
         let dst = (if op.swa { swa } else { full }) as *mut u8;
         unsafe {
-            match op.src {
-                Some(s) => std::ptr::copy_nonoverlapping((file as *const u8).add(s), dst.add(op.dst), op.len),
-                None => std::ptr::write_bytes(dst.add(op.dst), 0, op.len),
+            match (op.src, op.q8_scale_off) {
+                (Some(s), Some(sc_off)) => {
+                    let rows = op.len / (HD * 2);
+                    let q_ptr = (file as *const i8).add(s);
+                    let sc_ptr = (file as *const u8).add(sc_off) as *const u16;
+                    let d_ptr = dst.add(op.dst) as *mut u16;
+                    for r in 0..rows {
+                        let sc = crate::bank::h2f(*sc_ptr.add(r));
+                        let qr = q_ptr.add(r * HD);
+                        let dr = d_ptr.add(r * HD);
+                        for c in 0..HD {
+                            *dr.add(c) = f32_to_f16(*qr.add(c) as f32 * sc);
+                        }
+                    }
+                }
+                (Some(s), None) => std::ptr::copy_nonoverlapping((file as *const u8).add(s), dst.add(op.dst), op.len),
+                (None, _) => std::ptr::write_bytes(dst.add(op.dst), 0, op.len),
             }
         }
     }
@@ -3623,6 +3712,10 @@ pub struct CachedZeroRopeKv {
 pub struct ZeroRopeKvRef<'a> {
     pub toks: &'a [u32],
     pub full_kv: &'a [u16],
+    pub full_q8: &'a [i8],
+    pub full_scales: &'a [u16],
+    pub n_full_slots: usize,
+    pub n_swa_slots: usize,
     pub swa_tail_kv: &'a [u16],
     pub swa_tail_len: usize,
     pub end_cs: &'a [u8],
@@ -3632,9 +3725,16 @@ pub struct ZeroRopeKvRef<'a> {
 
 impl CachedZeroRopeKv {
     pub fn as_ref(&self) -> ZeroRopeKvRef<'_> {
+        let n = self.toks.len();
+        let n_full_slots = if n > 0 { self.full_kv.len() / (2 * NKV * n * HD) } else { 0 };
+        let n_swa_slots = if self.swa_tail_len > 0 { self.swa_tail_kv.len() / (2 * NKV * self.swa_tail_len * HD) } else { 0 };
         ZeroRopeKvRef {
             toks: &self.toks,
             full_kv: &self.full_kv,
+            full_q8: &[],
+            full_scales: &[],
+            n_full_slots,
+            n_swa_slots,
             swa_tail_kv: &self.swa_tail_kv,
             swa_tail_len: self.swa_tail_len,
             end_cs: &self.end_cs,
@@ -3650,8 +3750,13 @@ impl CachedZeroRopeKv {
 pub(crate) struct MappedZrk {
     pub(crate) ptr: *mut u8,
     pub(crate) len: usize,
-    /// Byte offsets of toks, full K/V, sliding-window tail, conv state, taps (and the end).
+    /// Byte offsets of toks, full K/V (fp16 for ZRK1, i8 for ZRK2), sliding-window tail, conv state, taps (and the end).
     pub(crate) off: [usize; 6],
+    /// For `ZRK2` (NoPE Q8 full KV): byte offset of fp16 per-(slot,kv,g,t) scales (`None` for `ZRK1`).
+    pub(crate) full_scales_off: Option<usize>,
+    /// Number of stored full / swa slots (for `ZRK2` slot-deduped blocks this is `4 * pack_loops` / `20 * pack_loops`).
+    pub(crate) n_full_slots: usize,
+    pub(crate) n_swa_slots: usize,
     swa_tail_len: usize,
 }
 
@@ -3667,6 +3772,7 @@ impl Drop for MappedZrk {
 
 impl MappedZrk {
     /// Map `path` and check its header against its length; `None` for a missing or malformed file.
+    /// Supports both `ZRK1` (fp16 all-slot) and `ZRK2` (MSA2-style NoPE Q8 + slot-deduped compact slabs).
     pub(crate) fn open(path: &std::path::Path) -> Option<MappedZrk> {
         use std::os::fd::AsRawFd;
         let f = std::fs::File::open(path).ok()?;
@@ -3678,49 +3784,124 @@ impl MappedZrk {
         if ptr == libc::MAP_FAILED {
             return None;
         }
-        let mut m = MappedZrk { ptr: ptr as *mut u8, len, off: [0; 6], swa_tail_len: 0 };
+        let mut m = MappedZrk {
+            ptr: ptr as *mut u8,
+            len,
+            off: [0; 6],
+            full_scales_off: None,
+            n_full_slots: 0,
+            n_swa_slots: 0,
+            swa_tail_len: 0,
+        };
         let raw = unsafe { std::slice::from_raw_parts(m.ptr, len) };
         let u = |off: usize| u64::from_le_bytes(raw[off..off + 8].try_into().unwrap()) as usize;
-        if &raw[0..4] != b"ZRK1" {
-            return None;
+        if &raw[0..4] == b"ZRK1" {
+            let n = u(8);
+            let sizes = [n * 4, u(16) * 2, u(24) * 2, u(40), u(48) * 2];
+            m.swa_tail_len = u(32);
+            m.off[0] = 56;
+            for i in 0..5 {
+                m.off[i + 1] = m.off[i] + sizes[i];
+            }
+            let per_full = (2 * NKV * n * HD * 2).max(1);
+            let per_swa = (2 * NKV * m.swa_tail_len * HD * 2).max(1);
+            m.n_full_slots = sizes[1] / per_full;
+            m.n_swa_slots = if m.swa_tail_len > 0 { sizes[2] / per_swa } else { 0 };
+            return (m.off[5] == len && m.off[4] % 2 == 0).then_some(m);
         }
-        let sizes = [u(8) * 4, u(16) * 2, u(24) * 2, u(40), u(48) * 2];
-        m.swa_tail_len = u(32);
-        m.off[0] = 56;
-        for i in 0..5 {
-            m.off[i + 1] = m.off[i] + sizes[i];
+        if &raw[0..4] == b"ZRK2" && len >= 64 {
+            let n = u(8);
+            let n_full_slots = u(16);
+            let n_swa_slots = u(24);
+            m.swa_tail_len = u(32);
+            let cs_bytes = u(40);
+            let taps_elems = u(48);
+            let full_rows = n_full_slots * 2 * NKV * n;
+            let full_q8_bytes = full_rows * HD;
+            let full_sc_bytes = full_rows * 2;
+            let swa_bytes = n_swa_slots * 2 * NKV * m.swa_tail_len * HD * 2;
+            let taps_bytes = taps_elems * 2;
+            // Layout: [64 hdr] [toks] [full_q8] [full_scales] [swa_tail] [end_cs] [dspark_taps]
+            m.off[0] = 64;
+            m.off[1] = m.off[0] + n * 4;
+            let sc_off = m.off[1] + full_q8_bytes;
+            m.full_scales_off = Some(sc_off);
+            m.off[2] = sc_off + full_sc_bytes;
+            m.off[3] = m.off[2] + swa_bytes;
+            m.off[4] = m.off[3] + cs_bytes;
+            m.off[5] = m.off[4] + taps_bytes;
+            m.n_full_slots = n_full_slots;
+            m.n_swa_slots = n_swa_slots;
+            return (m.off[5] == len && sc_off % 2 == 0 && m.off[4] % 2 == 0).then_some(m);
         }
-        // The u16 sections start at even offsets in every file `write_disk` makes (the conv state is whole u32s).
-        (m.off[5] == len && m.off[4] % 2 == 0).then_some(m)
+        None
+    }
+
+    pub(crate) fn is_zrk2(&self) -> bool {
+        self.full_scales_off.is_some()
+    }
+
+    pub(crate) fn n_toks(&self) -> usize {
+        (self.off[1] - self.off[0]) / 4
+    }
+
+    /// Read one slot-0 K vector `[HD]` as `f32` (works transparently for both `ZRK1` fp16 and `ZRK2` Q8).
+    #[inline]
+    pub(crate) fn read_slot0_key_f32(&self, g: usize, t: usize, out: &mut [f32; HD]) {
+        let n = self.n_toks();
+        if let Some(sc_off) = self.full_scales_off {
+            let row_idx = g * n + t;
+            let sc = unsafe { crate::bank::h2f(*(self.ptr.add(sc_off) as *const u16).add(row_idx)) };
+            let q = unsafe { std::slice::from_raw_parts((self.ptr.add(self.off[1]) as *const i8).add(row_idx * HD), HD) };
+            for c in 0..HD {
+                out[c] = q[c] as f32 * sc;
+            }
+        } else {
+            let base = (g * n + t) * HD;
+            let ks = unsafe { std::slice::from_raw_parts((self.ptr.add(self.off[1]) as *const u16).add(base), HD) };
+            for c in 0..HD {
+                out[c] = crate::bank::h2f(ks[c]);
+            }
+        }
     }
 
     pub(crate) fn as_ref(&self) -> ZeroRopeKvRef<'_> {
         let o = &self.off;
         let sec = |i: usize| unsafe { std::slice::from_raw_parts(self.ptr.add(o[i]), o[i + 1] - o[i]) };
         let u16s = |i: usize| unsafe { std::slice::from_raw_parts(self.ptr.add(o[i]) as *const u16, (o[i + 1] - o[i]) / 2) };
+        let (full_kv, full_q8, full_scales) = if let Some(sc_off) = self.full_scales_off {
+            let q8 = unsafe { std::slice::from_raw_parts(self.ptr.add(o[1]) as *const i8, sc_off - o[1]) };
+            let sc = unsafe { std::slice::from_raw_parts(self.ptr.add(sc_off) as *const u16, (o[2] - sc_off) / 2) };
+            (&[][..], q8, sc)
+        } else {
+            (u16s(1), &[][..], &[][..])
+        };
         ZeroRopeKvRef {
             toks: unsafe { std::slice::from_raw_parts(self.ptr.add(o[0]) as *const u32, (o[1] - o[0]) / 4) },
-            full_kv: u16s(1),
+            full_kv,
+            full_q8,
+            full_scales,
+            n_full_slots: self.n_full_slots,
+            n_swa_slots: self.n_swa_slots,
             swa_tail_kv: u16s(2),
             swa_tail_len: self.swa_tail_len,
             end_cs: sec(3),
             dspark_taps: u16s(4),
-            bytes_used: self.len - 56,
+            bytes_used: self.len.saturating_sub(self.off[0]),
         }
     }
 
     /// The sections `plan_mount` copies from, as offsets into the file.
     pub(crate) fn layout(&self) -> ZrkLayout {
-        let (n, tail) = ((self.off[1] - self.off[0]) / 4, self.swa_tail_len);
-        let per_slot = |rows: usize| (2 * NKV * rows * HD * 2).max(1);
         ZrkLayout {
-            n,
-            tail,
+            n: self.n_toks(),
+            tail: self.swa_tail_len,
             full_off: self.off[1],
+            full_scales_off: self.full_scales_off,
             swa_off: self.off[2],
             taps_off: self.off[4],
-            full_slots: (self.off[2] - self.off[1]) / per_slot(n),
-            swa_slots: (self.off[3] - self.off[2]) / per_slot(tail),
+            full_slots: self.n_full_slots,
+            swa_slots: self.n_swa_slots,
         }
     }
 }
@@ -3748,6 +3929,18 @@ pub struct ZeroRopeKvCache {
     total_bytes: usize,
     max_bytes: usize,
     disk_dir: Option<std::path::PathBuf>,
+}
+
+/// Write a cold `.zrk` file with `F_NOCACHE` on macOS so multi-GiB slab packing never evicts mmap'd GGUF weights from UBC.
+fn write_file_nocache(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe { libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1) };
+    }
+    f.write_all(data)
 }
 
 impl ZeroRopeKvCache {
@@ -3784,7 +3977,78 @@ impl ZeroRopeKvCache {
         if dst.exists() {
             return;
         }
-        let tmp = dst.with_extension(format!("zrk.tmp.{}", std::process::id()));
+        let zrk2_env = std::env::var("ERISINKY_ZRK2").ok().unwrap_or_default();
+        let use_zrk2 = !zrk2_env.is_empty() && zrk2_env != "0";
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dst.with_extension(format!("zrk.tmp.{}.{seq}", std::process::id()));
+        if use_zrk2 {
+            let n = blk.toks.len();
+            let pack_loops = key.2.max(1);
+            let total_full = if n > 0 { blk.full_kv.len() / (2 * NKV * n * HD) } else { 0 };
+            let total_swa = if blk.swa_tail_len > 0 { blk.swa_tail_kv.len() / (2 * NKV * blk.swa_tail_len * HD) } else { 0 };
+            let keep_full = (4 + (pack_loops - 1) * 2).min(total_full);
+            let keep_swa = (20 + (pack_loops - 1) * 10).min(total_swa);
+            let omit_taps = zrk2_env == "notaps"
+                || std::env::var("ERISINKY_ZRK2_NOTAPS").is_ok_and(|v| !v.is_empty() && v != "0");
+            let taps_slice: &[u16] = if omit_taps { &[] } else { &blk.dspark_taps };
+            let full_rows = keep_full * 2 * NKV * n;
+            let swa_elems = keep_swa * 2 * NKV * blk.swa_tail_len * HD;
+            let total_bytes = 64 + n * 4 + full_rows * HD + full_rows * 2 + swa_elems * 2 + blk.end_cs.len() + taps_slice.len() * 2;
+            let mut buf: Vec<u8> = Vec::with_capacity(total_bytes);
+            let flags: u32 = 1u32 | if omit_taps { 2u32 } else { 0u32 } | 4u32;
+            buf.extend_from_slice(b"ZRK2");
+            buf.extend_from_slice(&flags.to_le_bytes());
+            buf.extend_from_slice(&(n as u64).to_le_bytes());
+            buf.extend_from_slice(&(keep_full as u64).to_le_bytes());
+            buf.extend_from_slice(&(keep_swa as u64).to_le_bytes());
+            buf.extend_from_slice(&(blk.swa_tail_len as u64).to_le_bytes());
+            buf.extend_from_slice(&(blk.end_cs.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&(taps_slice.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&((full_rows * HD) as u64).to_le_bytes());
+            unsafe {
+                buf.extend_from_slice(std::slice::from_raw_parts(blk.toks.as_ptr() as *const u8, n * 4));
+            }
+            // Quantize NoPE Full KV rows (only the `keep_full` unique pass slots!) to symmetric INT8 + fp16 scale.
+            let q8_start = buf.len();
+            buf.resize(q8_start + full_rows * HD, 0);
+            let mut scales: Vec<u16> = vec![0u16; full_rows];
+            let q8_dst = &mut buf[q8_start..q8_start + full_rows * HD];
+            for row in 0..full_rows {
+                let src = &blk.full_kv[row * HD..(row + 1) * HD];
+                let mut amax = 0f32;
+                let mut tmp_f = [0f32; HD];
+                for c in 0..HD {
+                    let v = crate::bank::h2f(src[c]);
+                    tmp_f[c] = v;
+                    let a = v.abs();
+                    if a > amax { amax = a; }
+                }
+                if amax > 1e-8 {
+                    let sc = amax / 127.0;
+                    let inv = 127.0 / amax;
+                    scales[row] = f32_to_f16(sc);
+                    let dst_r = &mut q8_dst[row * HD..(row + 1) * HD];
+                    for c in 0..HD {
+                        dst_r[c] = (tmp_f[c] * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+                    }
+                }
+            }
+            unsafe {
+                buf.extend_from_slice(std::slice::from_raw_parts(scales.as_ptr() as *const u8, scales.len() * 2));
+                buf.extend_from_slice(std::slice::from_raw_parts(blk.swa_tail_kv.as_ptr() as *const u8, swa_elems * 2));
+                buf.extend_from_slice(&blk.end_cs);
+                buf.extend_from_slice(std::slice::from_raw_parts(taps_slice.as_ptr() as *const u8, taps_slice.len() * 2));
+            }
+            if write_file_nocache(&tmp, &buf).is_ok() {
+                if std::fs::rename(&tmp, &dst).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            return;
+        }
         let mut buf: Vec<u8> = Vec::with_capacity(64 + blk.bytes_used);
         buf.extend_from_slice(b"ZRK1");
         buf.extend_from_slice(&1u32.to_le_bytes());
@@ -3801,8 +4065,10 @@ impl ZeroRopeKvCache {
             buf.extend_from_slice(&blk.end_cs);
             buf.extend_from_slice(std::slice::from_raw_parts(blk.dspark_taps.as_ptr() as *const u8, blk.dspark_taps.len() * 2));
         }
-        if std::fs::write(&tmp, &buf).is_ok() {
-            let _ = std::fs::rename(&tmp, &dst);
+        if write_file_nocache(&tmp, &buf).is_ok() {
+            if std::fs::rename(&tmp, &dst).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         } else {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -4078,11 +4344,20 @@ pub fn paste_zero_rope_block(
     // Ask for every section the paste reads up front, so a mapped block's file is read ahead of the copies.
     let (full_run, swa_run) = (2 * NKV * len * HD, 2 * NKV * blk.swa_tail_len * HD);
     let kinds = |swa: bool| (0..eng.n_slot).filter(move |&s| eng.slot_kind[s].0 == swa);
-    for (fi, _) in kinds(false).enumerate().filter(|&(_, s)| keep(s)) {
-        willneed(&blk.full_kv[fi * full_run..(fi + 1) * full_run]);
+    if !blk.full_q8.is_empty() {
+        willneed(blk.full_q8);
+        willneed(blk.full_scales);
+    } else {
+        for (fi, _) in kinds(false).enumerate().filter(|&(_, s)| keep(s)) {
+            if (fi + 1) * full_run <= blk.full_kv.len() {
+                willneed(&blk.full_kv[fi * full_run..(fi + 1) * full_run]);
+            }
+        }
     }
     for (si, _) in kinds(true).enumerate().filter(|&(_, s)| keep(s)) {
-        willneed(&blk.swa_tail_kv[si * swa_run..(si + 1) * swa_run]);
+        if swa_run > 0 && (si + 1) * swa_run <= blk.swa_tail_kv.len() {
+            willneed(&blk.swa_tail_kv[si * swa_run..(si + 1) * swa_run]);
+        }
     }
     willneed(blk.end_cs);
     willneed(blk.dspark_taps);
@@ -4095,7 +4370,9 @@ pub fn paste_zero_rope_block(
         eng.mirror_pass_kv_cs_range(cur_pos, len, pack_loops - 1, n_loops, true);
     }
     laps.lap("mirror");
-    ds.ingest_context_kv_host(eng, blk.dspark_taps, len, cur_pos);
+    if !blk.dspark_taps.is_empty() {
+        ds.ingest_context_kv_host(eng, blk.dspark_taps, len, cur_pos);
+    }
     laps.lap("ingest");
     laps.print();
 }
@@ -4511,7 +4788,7 @@ mod zrk_tests {
                 }
                 // A row block's first copy: slot 5 (full 0), K, group 0, from the block's first range row to `p0`.
                 let first = ops[0][0];
-                assert_eq!(first, MountOp { swa: false, src: Some(lay[ranges[0].0].full_off + ranges[0].1.start * HD * 2), dst: p0 * HD * 2, len: ranges[0].1.len() * HD * 2 });
+                assert_eq!(first, MountOp { swa: false, src: Some(lay[ranges[0].0].full_off + ranges[0].1.start * HD * 2), dst: p0 * HD * 2, len: ranges[0].1.len() * HD * 2, q8_scale_off: None });
             }
         }
         // A block of another slot count is refused, not read past.
@@ -4543,5 +4820,119 @@ mod zrk_tests {
                 assert_eq!(src[s], want, "pass {pass} layer {ip}");
             }
         }
+    }
+
+    #[test]
+    fn zrk2_round_trip_dedups_slots_and_dequantizes_q8_full_kv() {
+        let dir = std::env::temp_dir().join(format!("zrk2-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let kinds: Vec<(bool, usize)> = {
+            let mut fi = 0usize;
+            let mut si = 0usize;
+            let n_slot = N_PHYS + 4 * (LOOP_END - LOOP_START);
+            (0..n_slot)
+                .map(|s| {
+                    let phys = if s < N_PHYS { s } else { LOOP_START + (s - N_PHYS) % (LOOP_END - LOOP_START) };
+                    let is_swa = (phys + 1) % 6 != 0;
+                    if is_swa {
+                        let idx = si;
+                        si += 1;
+                        (true, idx)
+                    } else {
+                        let idx = fi;
+                        fi += 1;
+                        (false, idx)
+                    }
+                })
+                .collect()
+        };
+        let n_full = kinds.iter().filter(|k| !k.0).count();
+        let n_swa = kinds.iter().filter(|k| k.0).count();
+        assert_eq!(n_full, 12);
+        assert_eq!(n_swa, 60);
+        let n = 32usize;
+        let tail = 16usize;
+        let mut full_kv = vec![0u16; n_full * 2 * NKV * n * HD];
+        let mut x = 12345u64;
+        for v in full_kv.iter_mut() {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let f = (((x >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * 1.5;
+            *v = f32_to_f16(f);
+        }
+        let swa_tail_kv = vec![f32_to_f16(0.25); n_swa * 2 * NKV * tail * HD];
+        let blk = CachedZeroRopeKv {
+            toks: (0..n as u32).collect(),
+            full_kv: full_kv.clone(),
+            swa_tail_kv,
+            swa_tail_len: tail,
+            end_cs: vec![0u8; 8],
+            dspark_taps: vec![f32_to_f16(0.5); 4 * n * 16],
+            bytes_used: full_kv.len() * 2,
+        };
+        let d1 = dir.join("z1");
+        let d2 = dir.join("z2");
+        let _ = std::fs::create_dir_all(&d1);
+        let _ = std::fs::create_dir_all(&d2);
+        let key = (0xdeadbeefu64, kinds.len(), 1usize);
+        std::env::set_var("ERISINKY_ZRK2", "0");
+        ZeroRopeKvCache::with_disk_dir(1 << 30, &d1).insert(key, CachedZeroRopeKv {
+            toks: blk.toks.clone(),
+            full_kv: blk.full_kv.clone(),
+            swa_tail_kv: blk.swa_tail_kv.clone(),
+            swa_tail_len: blk.swa_tail_len,
+            end_cs: blk.end_cs.clone(),
+            dspark_taps: blk.dspark_taps.clone(),
+            bytes_used: blk.bytes_used,
+        });
+        std::env::set_var("ERISINKY_ZRK2", "notaps");
+        ZeroRopeKvCache::with_disk_dir(1 << 30, &d2).insert(key, blk);
+        std::env::remove_var("ERISINKY_ZRK2");
+
+        let p1 = d1.join(format!("{:016x}_s{}_l1.zrk", key.0, kinds.len()));
+        let p2 = d2.join(format!("{:016x}_s{}_l1.zrk", key.0, kinds.len()));
+        let m1 = MappedZrk::open(&p1).expect("open zrk1");
+        let m2 = MappedZrk::open(&p2).expect("open zrk2");
+        assert!(!m1.is_zrk2());
+        assert!(m2.is_zrk2());
+        assert_eq!(m2.n_full_slots, 4);
+        assert_eq!(m2.n_swa_slots, 20);
+        assert!(m2.len * 3 < m1.len, "zrk2 ({}) should be >3x smaller than zrk1 ({})", m2.len, m1.len);
+
+        // Verify slot-0 key dequant matches within symmetric INT8 precision (< 0.02 max abs err on [-1.5, 1.5]).
+        let mut r1 = [0f32; HD];
+        let mut r2 = [0f32; HD];
+        let mut max_err = 0f32;
+        for g in 0..NKV {
+            for t in 0..n {
+                m1.read_slot0_key_f32(g, t, &mut r1);
+                m2.read_slot0_key_f32(g, t, &mut r2);
+                for c in 0..HD {
+                    max_err = max_err.max((r1[c] - r2[c]).abs());
+                }
+            }
+        }
+        assert!(max_err < 0.02, "max Q8 dequant error too high: {max_err}");
+
+        // Regression for Astra Audit Rank-1 (Critical): verify host range paste & whole-block paste on mapped ZRK2!
+        let mut h1 = Host::with(kinds.clone(), n + 4, 8, 77);
+        let mut h2 = Host::with(kinds.clone(), n + 4, 8, 77);
+        let keep_pass0 = |s: usize| s < 24;
+        paste_rows_host(&h1.kv(), m1.as_ref(), 1, n - 1, 2, &keep_pass0, false);
+        paste_rows_host(&h2.kv(), m2.as_ref(), 1, n - 1, 2, &keep_pass0, false);
+        let mut host_err = 0f32;
+        for (a, b) in h1.full.iter().zip(h2.full.iter()) {
+            host_err = host_err.max((crate::bank::h2f(*a) - crate::bank::h2f(*b)).abs());
+        }
+        assert!(host_err < 0.02, "ZRK2 host range paste error too high: {host_err}");
+        let mut hb1 = Host::with(kinds.clone(), n + 4, 8, 99);
+        let mut hb2 = Host::with(kinds.clone(), n + 4, 8, 99);
+        paste_block_host(&hb1.kv(), m1.as_ref(), 0, &keep_pass0);
+        paste_block_host(&hb2.kv(), m2.as_ref(), 0, &keep_pass0);
+        let mut blk_err = 0f32;
+        for (a, b) in hb1.full.iter().zip(hb2.full.iter()) {
+            blk_err = blk_err.max((crate::bank::h2f(*a) - crate::bank::h2f(*b)).abs());
+        }
+        assert!(blk_err < 0.02, "ZRK2 host block paste error too high: {blk_err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

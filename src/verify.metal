@@ -682,6 +682,7 @@ struct DenseVerifyAttnArgs {
     uint v_base, window, qp_off, rp_off;
     uint sink_off, gate_off, part_off, out_off;
     uint relbias_w, nsplit, kps; int kpos0;
+    uint first_key, key_end, vs_mode; float vs_tau;
 };
 
 template <int MAX_T>
@@ -702,18 +703,26 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
     const uint sp = tgp.x, H = tgp.y, t0 = tgp.z * (uint) MAX_T, g = H / 3u;
     if (t0 >= a.T) return;
     const uint T = min(a.T - t0, (uint) MAX_T);
+    const bool vskip_loc = (a.vs_mode == 1u);
+    const bool vskip_far = (a.vs_mode == 2u || a.vs_mode == 4u);
+    const bool vskip_renorm = (a.vs_mode == 4u);
+    const uint sp_dst = vskip_loc ? (a.nsplit - 1u) : sp;
 
-    // Keys visible to ANY query in [p0 .. p0 + a.T - 1]: [first_pos .. p0 + a.T - 1]
+    // Keys visible to ANY query in [p0 .. p0 + a.T - 1]: [first_pos .. max_pos]
     const uint max_pos = a.p0 + a.T - 1u;
-    const uint first_pos = (a.window > 0u && a.p0 + 1u > a.window) ? (a.p0 + 1u - a.window) : 0u;
-    const uint nkeys = max_pos + 1u - first_pos;
+    const uint first_pos = (vskip_loc || vskip_far)
+        ? a.first_key
+        : ((a.window > 0u && a.p0 + 1u > a.window) ? (a.p0 + 1u - a.window) : 0u);
+    const uint nkeys = (vskip_loc || vskip_far)
+        ? (a.key_end - a.first_key)
+        : (max_pos + 1u - first_pos);
     const uint j0 = sp * a.kps;
     const uint j1 = min(nkeys, j0 + a.kps);
 
     if (j0 >= nkeys) {
         device float * P = A + a.part_off;
         for (uint t = 0u; t < T; t++) {
-            device float * Ph = P + ((ulong) ((t0 + t) * NH + H) * a.nsplit + sp) * (HD + 2u);
+            device float * Ph = P + ((ulong) ((t0 + t) * NH + H) * a.nsplit + sp_dst) * (HD + 2u);
             if (tid == 0) { Ph[0] = SPARSE_NEG_INF; Ph[1] = 0.0f; }
             Ph[2u + tid] = 0.0f;
         }
@@ -737,13 +746,24 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
     device const half * swa_v_ver = SWA_VER + (((ulong) swa_idx * 2ul + 1ul) * NKV + g) * VER_MAX_T * HD;
 
     const ushort kk = lane / 4, pp = lane % 4;
-    float m[MAX_T], l[MAX_T];
+    float m[MAX_T], l[MAX_T], l_ref[MAX_T];
     float4 o[MAX_T];
     #pragma unroll
     for (uint t = 0u; t < (uint) MAX_T; t++) {
         m[t] = SPARSE_NEG_INF;
         l[t] = 0.0f;
+        l_ref[t] = 0.0f;
         o[t] = 0.0f;
+    }
+    if (vskip_far) {
+        device const float * P = A + a.part_off;
+        for (uint t = 0u; t < T; t++) {
+            device const float * Pl = P + ((ulong) ((t0 + t) * NH + H) * a.nsplit + (a.nsplit - 1u)) * (HD + 2u);
+            const float ml = Pl[0], ll = Pl[1];
+            const float m0 = (ml > SPARSE_NEG_THR) ? max(0.0f, ml) : 0.0f;
+            m[t] = m0;
+            l_ref[t] = exp(-m0) + ((ml > SPARSE_NEG_THR) ? (ll * exp(ml - m0)) : 0.0f);
+        }
     }
 
     for (uint jb = j0 + sg * 8u; jb < j1; jb += 32u) {
@@ -770,15 +790,17 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
                     if (t < T) acc[t] += dot(float4(qs4[t][pp * 8 + c]), kf);
                 }
             }
-            #pragma unroll
-            for (uint t = 0u; t < (uint) MAX_T; t++) {
-                if (t < T) {
-                    const uint qp_pos = a.p0 + t0 + t;
-                    if (p <= qp_pos) {
-                        const uint d = qp_pos - p;
-                        if (d < EXT) {
-                            const float4 bb = *(device const float4 *) (relb + d * NREL + pp * 4u);
-                            acc[t] += dot(*(threadgroup const float4 *) (&rs[t][pp * 4]), bb);
+            if (!vskip_far) {
+                #pragma unroll
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    if (t < T) {
+                        const uint qp_pos = a.p0 + t0 + t;
+                        if (p <= qp_pos) {
+                            const uint d = qp_pos - p;
+                            if (d < EXT) {
+                                const float4 bb = *(device const float4 *) (relb + d * NREL + pp * 4u);
+                                acc[t] += dot(*(threadgroup const float4 *) (&rs[t][pp * 4]), bb);
+                            }
                         }
                     }
                 }
@@ -803,25 +825,57 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
                     l[t] = l[t] * sc + simd_sum(pr[t]) * 0.25f;
                     m[t] = mx;
                     o[t] *= sc;
+                    if (vskip_far) l_ref[t] *= sc;
                 }
             }
         }
 
-        for (ushort q2 = 0; q2 < 8; q2++) {
-            const uint jq = jb + q2;
-            if (jq >= j1) break;
-            const uint pq = first_pos + jq;
-            float4 v;
-            if (a.window > 0u) {
-                v = (pq < a.p0)
-                    ? float4(*(device const half4 *) (vbase + (ulong) (pq % a.cap) * HD + lane * 4u))
-                    : float4(*(device const half4 *) (swa_v_ver + (ulong) (pq - a.p0) * HD + lane * 4u));
-            } else {
-                v = float4(*(device const half4 *) (vbase + (ulong) pq * HD + lane * 4u));
-            }
+        if (vskip_far) {
+            const float tau = a.vs_tau;
+            bool keep_k = false;
             #pragma unroll
             for (uint t = 0u; t < (uint) MAX_T; t++) {
-                if (t < T) o[t] += simd_shuffle(pr[t], q2 * 4) * v;
+                if (t < T && jvalid && pr[t] > tau * (l[t] + l_ref[t])) keep_k = true;
+            }
+            if (vskip_renorm) {
+                #pragma unroll
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    if (t < T) {
+                        const float dropped = (jvalid && !keep_k) ? pr[t] : 0.0f;
+                        l[t] = max(0.0f, l[t] - simd_sum(dropped) * 0.25f);
+                    }
+                }
+            }
+            uint kmask = (uint) (simd_vote::vote_t) simd_ballot(pp == 0u && keep_k);
+            while (kmask != 0u) {
+                const ushort bit = ctz(kmask);
+                kmask &= kmask - 1u;
+                const ushort q2 = bit >> 2;
+                const uint jq = jb + q2;
+                const uint pq = first_pos + jq;
+                const float4 v = float4(*(device const half4 *) (vbase + (ulong) pq * HD + lane * 4u));
+                #pragma unroll
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    if (t < T) o[t] += simd_shuffle(pr[t], q2 * 4) * v;
+                }
+            }
+        } else {
+            for (ushort q2 = 0; q2 < 8; q2++) {
+                const uint jq = jb + q2;
+                if (jq >= j1) break;
+                const uint pq = first_pos + jq;
+                float4 v;
+                if (a.window > 0u) {
+                    v = (pq < a.p0)
+                        ? float4(*(device const half4 *) (vbase + (ulong) (pq % a.cap) * HD + lane * 4u))
+                        : float4(*(device const half4 *) (swa_v_ver + (ulong) (pq - a.p0) * HD + lane * 4u));
+                } else {
+                    v = float4(*(device const half4 *) (vbase + (ulong) pq * HD + lane * 4u));
+                }
+                #pragma unroll
+                for (uint t = 0u; t < (uint) MAX_T; t++) {
+                    if (t < T) o[t] += simd_shuffle(pr[t], q2 * 4) * v;
+                }
             }
         }
     }
@@ -881,7 +935,7 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
                     }
                 }
             }
-            device float * Ph = P + ((ulong) ((t0 + t) * NH + H) * a.nsplit + sp) * (HD + 2u);
+            device float * Ph = P + ((ulong) ((t0 + t) * NH + H) * a.nsplit + sp_dst) * (HD + 2u);
             if (tid == 0) { Ph[0] = M; Ph[1] = L; }
             Ph[2u + tid] = O;
         }
@@ -4447,6 +4501,15 @@ kernel void k_router_topk_route_verify(device const uchar * PB [[buffer(1)]], de
     device const ushort * wp = (device const ushort *) (PB + a.w_off) + (ulong) row * E;
     device const half * X = (device const half *) (A + a.xh_off);
 
+    // Precompute exact Q4_K 32-element FP16 activation block sums once per token (0 extra dispatches, 2,304 B).
+    // Uses identical pairwise tree order as UGUP_ACC so Q4_K gate/up stays 0.000000 bit-exact.
+    if (a.pad2 != 0u && tg < T && tid < E / 32u) {
+        device const half4 * x = (device const half4 *) (X + (ulong) tg * E + tid * 32u);
+        const float4 z = ((float4(x[0]) + float4(x[1])) + (float4(x[2]) + float4(x[3])))
+                       + ((float4(x[4]) + float4(x[5])) + (float4(x[6]) + float4(x[7])));
+        A[a.pad2 + tg * (E / 32u) + tid] = (z.x + z.y) + (z.z + z.w);
+    }
+
     float s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, s6 = 0, s7 = 0;
     const uint t1 = min(1u, T - 1u), t2 = min(2u, T - 1u), t3 = min(3u, T - 1u);
     const uint t4 = min(4u, T - 1u), t5 = min(5u, T - 1u), t6 = min(6u, T - 1u), t7 = min(7u, T - 1u);
@@ -4458,6 +4521,19 @@ kernel void k_router_topk_route_verify(device const uchar * PB [[buffer(1)]], de
             const float4 wb = float4(bf16f(b4.x), bf16f(b4.y), bf16f(b4.z), bf16f(b4.w));
             #define RT_ACC(ti, sf) do { device const half * xt = X + (ulong) (ti) * E + k; (sf) += dot(wa, float4(*(device const half4 *) xt)) + dot(wb, float4(*(device const half4 *) (xt + 4u))); } while (0)
             RT_ACC(0u, s0); if (T > 1u) RT_ACC(t1, s1); if (T > 2u) RT_ACC(t2, s2); if (T > 3u) RT_ACC(t3, s3);
+            #undef RT_ACC
+        }
+    } else if (T < 8u) {
+        // 5..7 rows (main's K+1 and riders): only the rows present, no padded ones
+        for (uint k = lane * 8u; k < E; k += 256u) {
+            const ushort4 a4 = *(device const ushort4 *) (wp + k);
+            const ushort4 b4 = *(device const ushort4 *) (wp + k + 4u);
+            const float4 wa = float4(bf16f(a4.x), bf16f(a4.y), bf16f(a4.z), bf16f(a4.w));
+            const float4 wb = float4(bf16f(b4.x), bf16f(b4.y), bf16f(b4.z), bf16f(b4.w));
+            #define RT_ACC(ti, sf) do { device const half * xt = X + (ulong) (ti) * E + k; (sf) += dot(wa, float4(*(device const half4 *) xt)) + dot(wb, float4(*(device const half4 *) (xt + 4u))); } while (0)
+            RT_ACC(0u, s0); RT_ACC(1u, s1); RT_ACC(2u, s2); RT_ACC(3u, s3); RT_ACC(4u, s4);
+            if (T > 5u) RT_ACC(5u, s5);
+            if (T > 6u) RT_ACC(6u, s6);
             #undef RT_ACC
         }
     } else {
@@ -4760,14 +4836,12 @@ kernel void k_router_topk_route_verify(device const uchar * PB [[buffer(1)]], de
     const float4 x4 = float4(xp[4]), x5 = float4(xp[5]), x6 = float4(xp[6]), x7 = float4(xp[7]); \
     const float slo = ((dot(x0, float4(l0)) + dot(x1, float4(l1))) + (dot(x2, float4(l2)) + dot(x3, float4(l3)))) \
                     + ((dot(x4, float4(l4)) + dot(x5, float4(l5))) + (dot(x6, float4(l6)) + dot(x7, float4(l7)))); \
-    const float4 s4lo = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7)); \
-    const float sxlo = (s4lo.x + s4lo.y) + (s4lo.z + s4lo.w); \
+    const float sxlo = xsum[tok_id[(ti)] * (E / 32u) + xoff / 32u]; \
     const float4 y0 = float4(xp[8]),  y1 = float4(xp[9]),  y2 = float4(xp[10]), y3 = float4(xp[11]); \
     const float4 y4 = float4(xp[12]), y5 = float4(xp[13]), y6 = float4(xp[14]), y7 = float4(xp[15]); \
     const float shi = ((dot(y0, float4(h0)) + dot(y1, float4(h1))) + (dot(y2, float4(h2)) + dot(y3, float4(h3)))) \
                     + ((dot(y4, float4(h4)) + dot(y5, float4(h5))) + (dot(y6, float4(h6)) + dot(y7, float4(h7)))); \
-    const float4 s4hi = ((y0 + y1) + (y2 + y3)) + ((y4 + y5) + (y6 + y7)); \
-    const float sxhi = (s4hi.x + s4hi.y) + (s4hi.z + s4hi.w); \
+    const float sxhi = xsum[tok_id[(ti)] * (E / 32u) + xoff / 32u + 1u]; \
     (acc_v) = precise::fma(1.0f, fma(slo, df0, -sxlo * mf0) + fma(shi, df1, -sxhi * mf1), (acc_v)); \
 } while (0)
 
@@ -4799,6 +4873,7 @@ kernel void k_moe_u_gu_p(device const uchar * W [[buffer(0)]], device float * A 
     const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
     device const block_q4_K * b = (device const block_q4_K *) (W + ebase + (ulong) wrow * a.row_bytes);
     device const half * X = (device const half *) (A + a.xh_off);
+    device const float * xsum = A + a.situ;
     device const uint * perm = (device const uint *) (A + a.ldo);
     device half * act = (device half *) (A + a.out_off);
 
@@ -4945,22 +5020,52 @@ kernel void k_moe_u_gu_p(device const uchar * W [[buffer(0)]], device float * A 
             }
             UGUP_STORE(0u, s0); UGUP_STORE(1u, s1); UGUP_STORE(2u, s2); UGUP_STORE(3u, s3);
         }
-    } else {
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
-        const uint t5 = min(5u, cnt - 1u), t6 = min(6u, cnt - 1u), t7 = min(7u, cnt - 1u);
+    } else if (cnt == 5u) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (uint ib = 0u; ib < nb; ib++, b++) {
+            float hd_c, hm_c; uint3 sc3_c; uint4 qa_c, qb_c;
+            UGUP_PRELOAD(b, hd_c, hm_c, sc3_c, qa_c, qb_c);
+            UGUP_UNPACK(hd_c, hm_c, sc3_c, qa_c, qb_c);
+            UGUP_ACC(0u, s0); UGUP_ACC(1u, s1); UGUP_ACC(2u, s2); UGUP_ACC(3u, s3); UGUP_ACC(4u, s4);
+        }
+        UGUP_STORE(0u, s0); UGUP_STORE(1u, s1); UGUP_STORE(2u, s2); UGUP_STORE(3u, s3); UGUP_STORE(4u, s4);
+    } else if (cnt == 6u) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f;
         #pragma clang loop unroll(disable)
         for (uint ib = 0u; ib < nb; ib++, b++) {
             float hd_c, hm_c; uint3 sc3_c; uint4 qa_c, qb_c;
             UGUP_PRELOAD(b, hd_c, hm_c, sc3_c, qa_c, qb_c);
             UGUP_UNPACK(hd_c, hm_c, sc3_c, qa_c, qb_c);
             UGUP_ACC(0u, s0); UGUP_ACC(1u, s1); UGUP_ACC(2u, s2); UGUP_ACC(3u, s3);
-            UGUP_ACC(4u, s4); UGUP_ACC(t5, s5); UGUP_ACC(t6, s6); UGUP_ACC(t7, s7);
+            UGUP_ACC(4u, s4); UGUP_ACC(5u, s5);
         }
         UGUP_STORE(0u, s0); UGUP_STORE(1u, s1); UGUP_STORE(2u, s2); UGUP_STORE(3u, s3);
-        UGUP_STORE(4u, s4);
-        if (cnt > 5u) UGUP_STORE(5u, s5);
-        if (cnt > 6u) UGUP_STORE(6u, s6);
-        if (cnt > 7u) UGUP_STORE(7u, s7);
+        UGUP_STORE(4u, s4); UGUP_STORE(5u, s5);
+    } else if (cnt == 7u) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (uint ib = 0u; ib < nb; ib++, b++) {
+            float hd_c, hm_c; uint3 sc3_c; uint4 qa_c, qb_c;
+            UGUP_PRELOAD(b, hd_c, hm_c, sc3_c, qa_c, qb_c);
+            UGUP_UNPACK(hd_c, hm_c, sc3_c, qa_c, qb_c);
+            UGUP_ACC(0u, s0); UGUP_ACC(1u, s1); UGUP_ACC(2u, s2); UGUP_ACC(3u, s3);
+            UGUP_ACC(4u, s4); UGUP_ACC(5u, s5); UGUP_ACC(6u, s6);
+        }
+        UGUP_STORE(0u, s0); UGUP_STORE(1u, s1); UGUP_STORE(2u, s2); UGUP_STORE(3u, s3);
+        UGUP_STORE(4u, s4); UGUP_STORE(5u, s5); UGUP_STORE(6u, s6);
+    } else {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (uint ib = 0u; ib < nb; ib++, b++) {
+            float hd_c, hm_c; uint3 sc3_c; uint4 qa_c, qb_c;
+            UGUP_PRELOAD(b, hd_c, hm_c, sc3_c, qa_c, qb_c);
+            UGUP_UNPACK(hd_c, hm_c, sc3_c, qa_c, qb_c);
+            UGUP_ACC(0u, s0); UGUP_ACC(1u, s1); UGUP_ACC(2u, s2); UGUP_ACC(3u, s3);
+            UGUP_ACC(4u, s4); UGUP_ACC(5u, s5); UGUP_ACC(6u, s6); UGUP_ACC(7u, s7);
+        }
+        UGUP_STORE(0u, s0); UGUP_STORE(1u, s1); UGUP_STORE(2u, s2); UGUP_STORE(3u, s3);
+        UGUP_STORE(4u, s4); UGUP_STORE(5u, s5); UGUP_STORE(6u, s6); UGUP_STORE(7u, s7);
     }
 }
 #undef UGUP_PRELOAD
@@ -6762,6 +6867,19 @@ kernel void k_ver_lmhead_q6k_mv_topk_t(device const uchar * W [[buffer(0)]], dev
                 VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1); VLM_INS(2u, s2, m2); VLM_INS(3u, s3, m3);
             }
         }
+    } else if (MAX_T == 6 && T == 5u) {
+        // exactly 5 rows (main's K+1 = 4 and one rider): no padded sixth row
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY, m4 = -INFINITY;
+        for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+            device const block_q6_K * wb = (device const block_q6_K *) (W + wbase + (ulong) row * a.row_bytes);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
+            for (uint ib = 0u; ib < nb; ib++) {
+                VLM_LOAD(ib);
+                VLM_ACC(0u, s0); VLM_ACC(1u, s1); VLM_ACC(2u, s2); VLM_ACC(3u, s3); VLM_ACC(4u, s4);
+            }
+            VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1); VLM_INS(2u, s2, m2); VLM_INS(3u, s3, m3);
+            VLM_INS(4u, s4, m4);
+        }
     } else if (MAX_T == 6) {
         const uint t5 = min(5u, T - 1u);
         float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY, m4 = -INFINITY, m5 = -INFINITY;
@@ -6776,6 +6894,21 @@ kernel void k_ver_lmhead_q6k_mv_topk_t(device const uchar * W [[buffer(0)]], dev
             VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1); VLM_INS(2u, s2, m2); VLM_INS(3u, s3, m3);
             VLM_INS(4u, s4, m4);
             if (T > 5u) VLM_INS(5u, s5, m5);
+        }
+    } else if (MAX_T == 8 && T == 7u) {
+        // exactly 7 rows: no padded eighth row
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
+        float m4 = -INFINITY, m5 = -INFINITY, m6 = -INFINITY;
+        for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+            device const block_q6_K * wb = (device const block_q6_K *) (W + wbase + (ulong) row * a.row_bytes);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f;
+            for (uint ib = 0u; ib < nb; ib++) {
+                VLM_LOAD(ib);
+                VLM_ACC(0u, s0); VLM_ACC(1u, s1); VLM_ACC(2u, s2); VLM_ACC(3u, s3);
+                VLM_ACC(4u, s4); VLM_ACC(5u, s5); VLM_ACC(6u, s6);
+            }
+            VLM_INS(0u, s0, m0); VLM_INS(1u, s1, m1); VLM_INS(2u, s2, m2); VLM_INS(3u, s3, m3);
+            VLM_INS(4u, s4, m4); VLM_INS(5u, s5, m5); VLM_INS(6u, s6, m6);
         }
     } else {
         const uint t5 = min(5u, T - 1u), t6 = min(6u, T - 1u), t7 = min(7u, T - 1u);
@@ -6914,6 +7047,19 @@ kernel void k_ver_lmhead_q8_mv_topk_t(device const uchar * W [[buffer(0)]], devi
                 VLM8_INS(0u, s0, m0); VLM8_INS(1u, s1, m1); VLM8_INS(2u, s2, m2); VLM8_INS(3u, s3, m3);
             }
         }
+    } else if (MAX_T == 6 && T == 5u) {
+        // exactly 5 rows (main's K+1 = 4 and one rider): no padded sixth row
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY, m4 = -INFINITY;
+        for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+            device const block_q8_0 * wb = (device const block_q8_0 *) (W + wbase + (ulong) row * a.row_bytes);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
+            for (uint ib = 0u; ib < nb; ib++) {
+                VLM8_LOAD(ib);
+                VLM8_ACC(0u, s0); VLM8_ACC(1u, s1); VLM8_ACC(2u, s2); VLM8_ACC(3u, s3); VLM8_ACC(4u, s4);
+            }
+            VLM8_INS(0u, s0, m0); VLM8_INS(1u, s1, m1); VLM8_INS(2u, s2, m2); VLM8_INS(3u, s3, m3);
+            VLM8_INS(4u, s4, m4);
+        }
     } else if (MAX_T == 6) {
         const uint t5 = min(5u, T - 1u);
         float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY, m4 = -INFINITY, m5 = -INFINITY;
@@ -6928,6 +7074,21 @@ kernel void k_ver_lmhead_q8_mv_topk_t(device const uchar * W [[buffer(0)]], devi
             VLM8_INS(0u, s0, m0); VLM8_INS(1u, s1, m1); VLM8_INS(2u, s2, m2); VLM8_INS(3u, s3, m3);
             VLM8_INS(4u, s4, m4);
             if (T > 5u) VLM8_INS(5u, s5, m5);
+        }
+    } else if (MAX_T == 8 && T == 7u) {
+        // exactly 7 rows: no padded eighth row
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
+        float m4 = -INFINITY, m5 = -INFINITY, m6 = -INFINITY;
+        for (uint row = tg * 8u + sg; row < a.n_vocab; row += 1024u) {
+            device const block_q8_0 * wb = (device const block_q8_0 *) (W + wbase + (ulong) row * a.row_bytes);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f;
+            for (uint ib = 0u; ib < nb; ib++) {
+                VLM8_LOAD(ib);
+                VLM8_ACC(0u, s0); VLM8_ACC(1u, s1); VLM8_ACC(2u, s2); VLM8_ACC(3u, s3);
+                VLM8_ACC(4u, s4); VLM8_ACC(5u, s5); VLM8_ACC(6u, s6);
+            }
+            VLM8_INS(0u, s0, m0); VLM8_INS(1u, s1, m1); VLM8_INS(2u, s2, m2); VLM8_INS(3u, s3, m3);
+            VLM8_INS(4u, s4, m4); VLM8_INS(5u, s5, m5); VLM8_INS(6u, s6, m6);
         }
     } else {
         const uint t5 = min(5u, T - 1u), t6 = min(6u, T - 1u), t7 = min(7u, T - 1u);
