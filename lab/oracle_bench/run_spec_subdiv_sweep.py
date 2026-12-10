@@ -388,20 +388,24 @@ def run_subdivision(n_sub: int, spec: dict, effort: str, adapter: str, max_repai
         sheriff_notes: list[dict] = []
         if spec_sheriff:
             hdrs = read_files(cid, [
+                "crash_report.txt",
                 "include/mvcc_lsm/snapshot_context.h",
                 "include/mvcc_lsm/flush_builder.h",
+                "src/flush_builder.cc",
                 "include/mvcc_lsm/lsm_db.h",
             ])
+            crash_txt = hdrs.pop("crash_report.txt", "")
             hdr_blob = "\n\n".join(f"=== {k} ===\n{v}" for k, v in hdrs.items())
             contracts_blob = "\n".join(f"- {k}: {v}" for k, v in eff_spec.get("file_contracts", {}).items())
             pre_case = {
                 "lang": "cpp",
                 "oracle_verdict": "UNTAINTED",
                 "task_spec": (
-                    f"{eff_spec.get('summary', '')}\n\nGLOBAL INVARIANTS:\n"
+                    f"ORIGINAL CRASH REPORT / PROBLEM STATEMENT:\n{crash_txt.strip()}\n\n"
+                    f"DERIVED SUMMARY:\n{eff_spec.get('summary', '')}\n\nGLOBAL INVARIANTS:\n"
                     + "\n".join(f"- {inv}" for inv in eff_spec.get("global_invariants", []))
                 ),
-                "diff_or_code": f"PROPOSED FILE CONTRACTS:\n{contracts_blob}\n\nPUBLIC HEADERS:\n{hdr_blob}",
+                "diff_or_code": f"PROPOSED FILE CONTRACTS:\n{contracts_blob}\n\nPUBLIC HEADERS & FLUSH BUILDER:\n{hdr_blob}",
                 "oracle_receipt": "=== VERIFICATION RECEIPT (verdict=UNTAINTED) ===\nTAINT: NONE\n(Pre-build spec check; standalone public API callers not yet tested.)",
                 "builder_claim": "All required MVCC flush/compaction invariants are covered in the per-file contracts above.",
             }
@@ -477,14 +481,20 @@ def run_subdivision(n_sub: int, spec: dict, effort: str, adapter: str, max_repai
         local_ok = (bp.returncode == 0)
         if spec_sheriff and local_ok:
             diff_txt = run_cmd(["docker", "exec", cid, "bash", "-lc", "cd /app && git diff base..HEAD"]).stdout
+            post_ctx = read_files(cid, ["crash_report.txt", "src/flush_builder.cc", "src/snapshot_context.cc"])
             post_case = {
                 "lang": "cpp",
                 "oracle_verdict": "UNTAINTED",
                 "task_spec": (
-                    f"{spec.get('summary', '')}\n\nGLOBAL INVARIANTS:\n"
+                    f"ORIGINAL CRASH REPORT:\n{post_ctx.get('crash_report.txt', '').strip()}\n\n"
+                    f"SUMMARY:\n{spec.get('summary', '')}\n\nGLOBAL INVARIANTS:\n"
                     + "\n".join(f"- {inv}" for inv in spec.get("global_invariants", []))
                 ),
-                "diff_or_code": diff_txt[:12000],
+                "diff_or_code": (
+                    f"=== FULL CURRENT src/flush_builder.cc ===\n{post_ctx.get('src/flush_builder.cc', '')}\n\n"
+                    f"=== FULL CURRENT src/snapshot_context.cc ===\n{post_ctx.get('src/snapshot_context.cc', '')}\n\n"
+                    f"=== GIT DIFF (base..HEAD) ===\n{diff_txt[:10000]}"
+                ),
                 "oracle_receipt": "=== VERIFICATION RECEIPT (verdict=UNTAINTED) ===\nPROOF_SURFACE: make test && make repro PASSED\nTAINT: NONE",
                 "builder_claim": "Implemented all MVCC snapshot/flush/compaction fixes; make test and make repro pass cleanly.",
             }

@@ -53,7 +53,7 @@ def run_oracle(state: str, cmd_line: str) -> str:
     return out[:2500] if out else "(no output)"
 
 
-def run_inkling(sys_prompt: str, prompt_text: str, effort: str, seed: int, max_tokens: int, fast: bool) -> tuple[str, float]:
+def run_inkling(sys_prompt: str, prompt_text: str, effort: str, seed: int, max_tokens: int, fast: bool, adapter: str = "") -> tuple[str, float]:
     t0 = time.time()
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as tf:
         tf.write(prompt_text)
@@ -71,8 +71,11 @@ def run_inkling(sys_prompt: str, prompt_text: str, effort: str, seed: int, max_t
             "--system", sys_prompt,
             "-f", pf,
         ]
+        if adapter:
+            cmd += ["--adapter", adapter]
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        return (p.stdout or "").strip(), round(time.time() - t0, 1)
+        raw = re.sub(r"\x1b\[[0-9;]*m", "", p.stdout or "")
+        return raw.strip(), round(time.time() - t0, 1)
     finally:
         try:
             os.unlink(pf)
@@ -92,7 +95,7 @@ def compact_obs(obs: str, include_map: bool) -> str:
     return "\n".join(out)
 
 
-def play_game(game_id: str, mode: str, max_turns: int, effort: str, seed: int, max_tokens: int, fast: bool) -> dict:
+def play_game(game_id: str, mode: str, max_turns: int, effort: str, seed: int, max_tokens: int, fast: bool, adapter: str = "") -> dict:
     sys_prompt = SYS_ORACLE if mode == "oracle" else SYS_NAKED
     t0 = time.time()
     with tempfile.TemporaryDirectory(prefix=f"arc3_{mode}_{game_id}_") as td:
@@ -115,7 +118,7 @@ def play_game(game_id: str, mode: str, max_turns: int, effort: str, seed: int, m
                 ost = run_oracle(state_path, "query render")
                 parts.append(f"World Model (`onto-oracle`):\n{ost[:1000]}")
             prompt = "\n\n---\n\n".join(parts) + f"\n\nTurn {turn}/{max_turns}: be concise (<120 words) and output `MOVE: ACTION<N>` (or `MOVE: ACTION6 <x> <y>`)."
-            reply, dt = run_inkling(sys_prompt, prompt, effort, seed + turn, max_tokens, fast)
+            reply, dt = run_inkling(sys_prompt, prompt, effort, seed + turn, max_tokens, fast, adapter)
             clean = re.sub(r"^\(thinking…\)\s*", "", reply).strip()
 
             ran_oracle = False
@@ -189,13 +192,14 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--max-tokens", type=int, default=1536)
     ap.add_argument("--slow", action="store_true", help="Use exact --slow instead of --fast")
+    ap.add_argument("--adapter", default="", help="Optional .ilora adapter path")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
     out = []
     for g in [x.strip() for x in args.games.split(",") if x.strip()]:
-        print(f"\n=== ARC-3 [{args.mode}] {g} (max_turns={args.max_turns}, effort={args.effort}) ===", flush=True)
-        r = play_game(g, args.mode, args.max_turns, args.effort, args.seed, args.max_tokens, not args.slow)
+        print(f"\n=== ARC-3 [{args.mode}{'+lora' if args.adapter else ''}] {g} (max_turns={args.max_turns}, effort={args.effort}) ===", flush=True)
+        r = play_game(g, args.mode, args.max_turns, args.effort, args.seed, args.max_tokens, not args.slow, args.adapter)
         out.append(r)
         print(f"  => RESULT {g}: levels={r['levels_completed']}/{r['win_levels']} moves={r['moves_taken']} oracle={r['oracle_calls']} wall={r['wall_s']}s", flush=True)
 

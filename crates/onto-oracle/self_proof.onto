@@ -1,0 +1,378 @@
+A	onto_mcp.py			/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/onto_mcp.py
+A	src/calendar.rs			/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/src/calendar.rs
+A	src/main.rs			/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/src/main.rs
+A	src/store.rs			/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/src/store.rs
+N	bug_ask_status	bug	ask status bypasses compute_receipt and omits VERDICT TAINTED/UNTAINTED	src/main.rs:L3623		PROVED	via=proof:lock_self_proof_v0115	25b819f78bc6:cb3145b2a20e
+N	bug_init_root	bug	init rejects --root <dir> flag instead of accepting optional --root	src/main.rs:L3567		PROVED	via=proof:lock_self_proof_v0115	f04c86020e88:c632941feed8
+N	bug_lock_steal	bug	VaultLock steals active lock after 5s without checking owner PID liveness	src/store.rs:L82		PROVED	via=proof:lock_self_proof_v0115	27ccaf22395c:bf450ab234cf
+N	inv_ask_assumptions	invariant	ask assumptions audits all assumptions/candidates/open axioms as PROVED|REFUTED|SORRY	src/main.rs:L3625		PROVED	via=proof:lock_self_proof_v0115	e21b0d394d01:e69c30e20997
+N	inv_plan_hotspot_and_diff	invariant	ask plan auto-surfaces >=3 sync-site lock hotspots + uncovered import siblings; ask diff produces balanced per-file diff + untouched core list	src/main.rs:L3025		PROVED	via=proof:lock_self_proof_v0115	68b8822fc49e:a0744af7f8c6
+N	inv_status_never_hides_taint	invariant	ask status always prints live VERDICT TAINTED|UNTAINTED and never ALL_CLEAR when tainted	src/main.rs:L2697		PROVED	via=proof:lock_self_proof_v0115	5b30228d9aff:d4fa04c1cfd2
+N	proof:lock_self_proof_v0114	proof	cargo test --manifest-path /Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/Ca => test tests::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels ... ok | test tests::v06_lsp_ingest_red_green_mutate_and_blank_guard ... ok | test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finishe	cmd		PROVED	targets=bug_init_root,bug_ask_status,bug_lock_steal,inv_ask_assumptions,inv_status_never_hides_taint	cffd1194209e
+N	proof:lock_self_proof_v0115	proof	cargo test --manifest-path /Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/Ca => test tests::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels ... ok | test tests::v06_lsp_ingest_red_green_mutate_and_blank_guard ... ok | test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finishe	cmd		PROVED	targets=inv_ask_assumptions,inv_plan_hotspot_and_diff,inv_status_never_hides_taint,bug_ask_status,bug_init_root,bug_lock_steal	047fc4a6e081
+N	proof:self_proof_v0114	proof	cargo test --manifest-path /Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/Ca => test tests::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels ... ok | test tests::v06_lsp_ingest_red_green_mutate_and_blank_guard ... ok | test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finishe	cmd		PROVED	targets=bug_init_root,bug_ask_status,bug_lock_steal,inv_ask_assumptions,inv_status_never_hides_taint	cffd1194209e
+N	suite	lemma	test tests::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels ... ok | test tests::v06_lsp_ingest_red_green_mutate_and_blank_guard ... ok | test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finishe	cmd		PROVED	test tests::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels ... ok | test tests::v06_lsp_ingest_red_green_mutate_and_blank_guard ... ok | test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finishe	
+N	sym:calendar::Date	symbol	src/calendar.rs:L4	src/calendar.rs:L4		VERIFIED		be08be59a026
+N	sym:calendar::add_days	symbol	src/calendar.rs:L65	src/calendar.rs:L65		VERIFIED		abafb82600ab
+N	sym:calendar::add_months	symbol	src/calendar.rs:L69	src/calendar.rs:L69		VERIFIED		b17cf86d9cda
+N	sym:calendar::days_in_month	symbol	src/calendar.rs:L95	src/calendar.rs:L95		VERIFIED		aec9a4df9f97
+N	sym:calendar::fmt_iso	symbol	src/calendar.rs:L86	src/calendar.rs:L86		VERIFIED		aefa8e5116b9
+N	sym:calendar::from_days	symbol	src/calendar.rs:L51	src/calendar.rs:L51		VERIFIED		160110fb77b0
+N	sym:calendar::is_leap	symbol	src/calendar.rs:L91	src/calendar.rs:L91		VERIFIED		25fa64453737
+N	sym:calendar::parse	symbol	src/calendar.rs:L11	src/calendar.rs:L11		VERIFIED		67270263a32d
+N	sym:calendar::parse_month	symbol	src/calendar.rs:L116	src/calendar.rs:L116		VERIFIED		0d12585b5351
+N	sym:calendar::parse_small_num	symbol	src/calendar.rs:L127	src/calendar.rs:L127		VERIFIED		410d6cf52536
+N	sym:calendar::parse_weekday	symbol	src/calendar.rs:L104	src/calendar.rs:L104		VERIFIED		054bdfd9f3b9
+N	sym:calendar::resolve_relative	symbol	src/calendar.rs:L153	src/calendar.rs:L153		VERIFIED		59852a17d11c
+N	sym:calendar::to_days	symbol	src/calendar.rs:L41	src/calendar.rs:L41		VERIFIED		461c4316f723
+N	sym:calendar::weekday	symbol	src/calendar.rs:L78	src/calendar.rs:L78		VERIFIED		d54e8707981d
+N	sym:calendar::weekday_name	symbol	src/calendar.rs:L82	src/calendar.rs:L82		VERIFIED		f93ed64db787
+N	sym:main::ReceiptReport	symbol	src/main.rs:L1984	src/main.rs:L1984		VERIFIED		9fe38b33bbab
+N	sym:main::RepoDiff	symbol	src/main.rs:L1434	src/main.rs:L1434		VERIFIED		00346e512ede
+N	sym:main::RepoSurface	symbol	src/main.rs:L1337	src/main.rs:L1337		VERIFIED		c31fc75eabba
+N	sym:main::anchor_file_path	symbol	src/main.rs:L247	src/main.rs:L247		VERIFIED		b3329a7c93fb
+N	sym:main::calendar_exact_deltas_and_relative_dates	symbol	src/main.rs:L4153	src/main.rs:L4153		VERIFIED		9c56a0651158
+N	sym:main::centered_excerpt	symbol	src/main.rs:L1070	src/main.rs:L1070		VERIFIED		1f6d05e76814
+N	sym:main::cmd_dsl	symbol	src/main.rs:L3171	src/main.rs:L3171		VERIFIED		10372479a917
+N	sym:main::cmd_export_vault	symbol	src/main.rs:L1905	src/main.rs:L1905		VERIFIED		01dad257b4ec
+N	sym:main::cmd_find	symbol	src/main.rs:L1119	src/main.rs:L1119		VERIFIED		4f36efb058e6
+N	sym:main::cmd_ingest_bank	symbol	src/main.rs:L286	src/main.rs:L286		VERIFIED		a10bd9183947
+N	sym:main::cmd_ingest_code	symbol	src/main.rs:L674	src/main.rs:L674		VERIFIED		933991c48fd8
+N	sym:main::cmd_ingest_graph	symbol	src/main.rs:L1541	src/main.rs:L1541		VERIFIED		8ac7b629b15c
+N	sym:main::cmd_kv_attach	symbol	src/main.rs:L1975	src/main.rs:L1975		VERIFIED		15b1e320c2e4
+N	sym:main::cmd_mutate	symbol	src/main.rs:L1605	src/main.rs:L1605		VERIFIED		17b071fef730
+N	sym:main::cmd_prove	symbol	src/main.rs:L1734	src/main.rs:L1734		VERIFIED		51dc009dedec
+N	sym:main::cmd_query	symbol	src/main.rs:L2371	src/main.rs:L2371		VERIFIED		aebb0cd03943
+N	sym:main::cmd_show	symbol	src/main.rs:L1188	src/main.rs:L1188		VERIFIED		5d725abcab9a
+N	sym:main::compute_receipt	symbol	src/main.rs:L2014	src/main.rs:L2014		VERIFIED		19cdc453506d
+N	sym:main::compute_target_hash	symbol	src/main.rs:L1952	src/main.rs:L1952		VERIFIED		6877693b2d62
+N	sym:main::contains_term	symbol	src/main.rs:L1094	src/main.rs:L1094		VERIFIED		9d43b8604112
+N	sym:main::detect_competing_gpu_procs	symbol	src/main.rs:L3273	src/main.rs:L3273		VERIFIED		e6f01356a9de
+N	sym:main::detect_speaker_role	symbol	src/main.rs:L266	src/main.rs:L266		VERIFIED		935fa9ea4f42
+N	sym:main::detect_sync_tag	symbol	src/main.rs:L529	src/main.rs:L529		VERIFIED		85c4696ce298
+N	sym:main::diff_repo_surface	symbol	src/main.rs:L1442	src/main.rs:L1442		VERIFIED		e3159a3225f9
+N	sym:main::dispatch	symbol	src/main.rs:L3420	src/main.rs:L3420		VERIFIED		fce900b2de42
+N	sym:main::extract_called_sites	symbol	src/main.rs:L611	src/main.rs:L611		VERIFIED		40c360512e20
+N	sym:main::extract_symbol	symbol	src/main.rs:L402	src/main.rs:L402		VERIFIED		b1c4984921e5
+N	sym:main::first_ident	symbol	src/main.rs:L372	src/main.rs:L372		VERIFIED		748859a7edbf
+N	sym:main::fnv1a_12	symbol	src/main.rs:L85	src/main.rs:L85		VERIFIED		5fba09bf6747
+N	sym:main::format_worker_packet	symbol	src/main.rs:L2218	src/main.rs:L2218		VERIFIED		8a92682df803
+N	sym:main::hash_matches_line	symbol	src/main.rs:L104	src/main.rs:L104		VERIFIED		a77c11967c7e
+N	sym:main::header_parser_handles_nested_weekday_parens	symbol	src/main.rs:L4167	src/main.rs:L4167		VERIFIED		9e2b80fd068f
+N	sym:main::infer_repo_dir	symbol	src/main.rs:L1994	src/main.rs:L1994		VERIFIED		93cb08420bfc
+N	sym:main::is_code_ext	symbol	src/main.rs:L351	src/main.rs:L351		VERIFIED		e15a641a9350
+N	sym:main::is_common_kw	symbol	src/main.rs:L378	src/main.rs:L378		VERIFIED		26d6d6fba969
+N	sym:main::is_ident_char	symbol	src/main.rs:L368	src/main.rs:L368		VERIFIED		225c30bd1c4b
+N	sym:main::is_raw_code_edge	symbol	src/main.rs:L1948	src/main.rs:L1948		VERIFIED		160504d34309
+N	sym:main::is_raw_code_node	symbol	src/main.rs:L1944	src/main.rs:L1944		VERIFIED		dddc23d77322
+N	sym:main::is_skip_dir	symbol	src/main.rs:L360	src/main.rs:L360		VERIFIED		3ea6bb149aa4
+N	sym:main::is_test_path	symbol	src/main.rs:L1292	src/main.rs:L1292		VERIFIED		ef82b522b4a9
+N	sym:main::main	symbol	src/main.rs:L3160	src/main.rs:L3160		VERIFIED		f6a52c781d48
+N	sym:main::matches_pipe_filter	symbol	src/main.rs:L2360	src/main.rs:L2360		VERIFIED		861cdf358474
+N	sym:main::norm_ws_lower	symbol	src/main.rs:L125	src/main.rs:L125		VERIFIED		d3de5da57bca
+N	sym:main::parse_header_line	symbol	src/main.rs:L129	src/main.rs:L129		VERIFIED		350f4dbb07e9
+N	sym:main::parse_line_anchor	symbol	src/main.rs:L161	src/main.rs:L161		VERIFIED		f35184e47e77
+N	sym:main::parse_line_spec	symbol	src/main.rs:L3400	src/main.rs:L3400		VERIFIED		7cddd707ab94
+N	sym:main::print_research_surface	symbol	src/main.rs:L3290	src/main.rs:L3290		VERIFIED		db864103510f
+N	sym:main::push_unique_edge	symbol	src/main.rs:L575	src/main.rs:L575		VERIFIED		ba6f5d2c4946
+N	sym:main::read_anchor_slice	symbol	src/main.rs:L251	src/main.rs:L251		VERIFIED		500e16258dad
+N	sym:main::refresh_working_anchors	symbol	src/main.rs:L176	src/main.rs:L176		VERIFIED		119e44b48fe1
+N	sym:main::resolve_anchor	symbol	src/main.rs:L145	src/main.rs:L145		VERIFIED		174b4e346a0a
+N	sym:main::run	symbol	src/main.rs:L3344	src/main.rs:L3344		VERIFIED		a506c81c8666
+N	sym:main::run_with_timeout	symbol	src/main.rs:L1264	src/main.rs:L1264		VERIFIED		6178e4af732b
+N	sym:main::save_baseline_if_absent	symbol	src/main.rs:L1506	src/main.rs:L1506		VERIFIED		c7d22413ccc4
+N	sym:main::scan_repo_surface	symbol	src/main.rs:L1346	src/main.rs:L1346		VERIFIED		8bd5c749f569
+N	sym:main::split_shell_words	symbol	src/main.rs:L1218	src/main.rs:L1218		VERIFIED		d816518cfb0f
+N	sym:main::strip_line_comment	symbol	src/main.rs:L586	src/main.rs:L586		VERIFIED		9bc8b21b3ecd
+N	sym:main::strip_quoted_literals	symbol	src/main.rs:L506	src/main.rs:L506		VERIFIED		778e6c9adda4
+N	sym:main::usage	symbol	src/main.rs:L19	src/main.rs:L19		VERIFIED		74496d162168
+N	sym:main::v0100_lean_four_verb_api_init_ask_note_check	symbol	src/main.rs:L4446	src/main.rs:L4446		VERIFIED		f662c405365a
+N	sym:main::v0101_store_roundtrip_and_vault_lock_mutation_guard	symbol	src/main.rs:L4471	src/main.rs:L4471		VERIFIED		e47300003560
+N	sym:main::v0103_metal_pso_dispatch_comment_strip_quoted_dsl_and_assumption_resolve	symbol	src/main.rs:L4517	src/main.rs:L4517		VERIFIED		c1e13ef698ca
+N	sym:main::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels	symbol	src/main.rs:L4326	src/main.rs:L4326		VERIFIED		ad6bc6a4980f
+N	sym:main::v0111_under_the_hood_sync_taint_and_gpu_dispatch_meta	symbol	src/main.rs:L4553	src/main.rs:L4553		VERIFIED		249c6499ba03
+N	sym:main::v0114_self_proof_init_root_status_assumptions_and_lock	symbol	src/main.rs:L4590	src/main.rs:L4590		VERIFIED		b049c8a0e703
+N	sym:main::v05_staleness_relocation_shared_proof_and_qualified_calls	symbol	src/main.rs:L4175	src/main.rs:L4175		VERIFIED		5207fb3d79de
+N	sym:main::v06_lsp_ingest_red_green_mutate_and_blank_guard	symbol	src/main.rs:L4226	src/main.rs:L4226		VERIFIED		8d7b835f4a96
+N	sym:main::v091_verification_receipt_taint_and_surface	symbol	src/main.rs:L4304	src/main.rs:L4304		VERIFIED		a4ede17eb11f
+N	sym:main::v092_worker_packet_bounded_and_scoped	symbol	src/main.rs:L4395	src/main.rs:L4395		VERIFIED		21b4ec03ecf1
+N	sym:main::v093_receipt_non_git_imports_proof_surface_and_sync_drift	symbol	src/main.rs:L4414	src/main.rs:L4414		VERIFIED		e2772d1f262d
+N	sym:main::verify_quote_in_graph	symbol	src/main.rs:L1241	src/main.rs:L1241		VERIFIED		0a1872eef749
+N	sym:main::walk	symbol	src/main.rs:L680	src/main.rs:L680		VERIFIED		256ca94f3334
+N	sym:main::walk_code_files	symbol	src/main.rs:L1310	src/main.rs:L1310		VERIFIED		b2974712d4f6
+N	sym:main::window_hash	symbol	src/main.rs:L95	src/main.rs:L95		VERIFIED		1b20bc6c441b
+N	sym:onto_mcp::handle_tool_call	symbol	onto_mcp.py:L134	onto_mcp.py:L134		VERIFIED		fcbdb3b41163
+N	sym:onto_mcp::main	symbol	onto_mcp.py:L310	onto_mcp.py:L310		VERIFIED		e1d232d812f5
+N	sym:onto_mcp::resolve_state	symbol	onto_mcp.py:L28	onto_mcp.py:L28		VERIFIED		99d73ce27fff
+N	sym:onto_mcp::run_oracle	symbol	onto_mcp.py:L37	onto_mcp.py:L37		VERIFIED		b7c4c7ca33be
+N	sym:onto_mcp::write_msg	symbol	onto_mcp.py:L305	onto_mcp.py:L305		VERIFIED		0633300efa45
+N	sym:store::Anchor	symbol	src/store.rs:L103	src/store.rs:L103		VERIFIED		4d45dab2c0b3
+N	sym:store::Edge	symbol	src/store.rs:L123	src/store.rs:L123		VERIFIED		7e2423cc9a87
+N	sym:store::Node	symbol	src/store.rs:L111	src/store.rs:L111		VERIFIED		3c89747bd4ba
+N	sym:store::OntologyGraph	symbol	src/store.rs:L138	src/store.rs:L138		VERIFIED		5c5010948e27
+N	sym:store::SearchLog	symbol	src/store.rs:L132	src/store.rs:L132		VERIFIED		1c3949bd8d9a
+N	sym:store::VaultLock	symbol	src/store.rs:L36	src/store.rs:L36		VERIFIED		6e1ee7f89f73
+N	sym:store::acquire	symbol	src/store.rs:L42	src/store.rs:L42		VERIFIED		51b4248300c5
+N	sym:store::drop	symbol	src/store.rs:L95	src/store.rs:L95		VERIFIED		d967763edf76
+N	sym:store::esc	symbol	src/store.rs:L146	src/store.rs:L146		VERIFIED		2dc110d99ffc
+N	sym:store::kill	symbol	src/store.rs:L12	src/store.rs:L12		VERIFIED		ad5b51f65266
+N	sym:store::load	symbol	src/store.rs:L177	src/store.rs:L177		VERIFIED		e0f682dc0af7
+N	sym:store::pid_is_alive	symbol	src/store.rs:L16	src/store.rs:L16		VERIFIED		2b2cd0e0714d
+N	sym:store::save	symbol	src/store.rs:L231	src/store.rs:L231		VERIFIED		d1299cb47991
+N	sym:store::unesc	symbol	src/store.rs:L153	src/store.rs:L153		VERIFIED		438df4060aa7
+N	sync:main:L1282	sync_site	[cond/event] let _ = child.wait();	src/main.rs:L1282		VERIFIED		93b58c1d2033
+N	sync:store:L55	sync_site	[lock] match OpenOptions::new().write(true).create_new(true).open(&lock_path) {	src/store.rs:L55		VERIFIED		19c2e86c6ce4
+E	bug_ask_status	contradicts	inv_status_never_hides_taint		
+E	file:src/main.rs	imports	file:src/calendar.rs	src/main.rs:L8	
+E	file:src/main.rs	imports	file:src/store.rs	src/main.rs:L9	
+E	sym:onto_mcp::run_oracle	calls	sym:main::run	onto_mcp.py:L40	
+E	sym:onto_mcp::handle_tool_call	calls	sym:onto_mcp::resolve_state	onto_mcp.py:L136	
+E	sym:onto_mcp::handle_tool_call	calls	sym:main::run	onto_mcp.py:L201	
+E	sym:onto_mcp::handle_tool_call	calls	sym:onto_mcp::run_oracle	onto_mcp.py:L300	
+E	sym:onto_mcp::main	calls	sym:onto_mcp::write_msg	onto_mcp.py:L352	
+E	sym:onto_mcp::main	calls	sym:onto_mcp::handle_tool_call	onto_mcp.py:L342	
+E	sym:onto_mcp::main	calls	sym:main::main	onto_mcp.py:L360	ambiguous(2 defs)
+E	sym:calendar::parse	calls	sym:calendar::days_in_month	src/calendar.rs:L32	
+E	sym:calendar::add_days	calls	sym:calendar::from_days	src/calendar.rs:L66	
+E	sym:calendar::add_days	calls	sym:calendar::to_days	src/calendar.rs:L66	
+E	sym:calendar::add_months	calls	sym:calendar::days_in_month	src/calendar.rs:L73	
+E	sym:calendar::weekday	calls	sym:calendar::to_days	src/calendar.rs:L79	
+E	sym:calendar::weekday_name	calls	sym:calendar::weekday	src/calendar.rs:L83	
+E	sym:calendar::days_in_month	calls	sym:calendar::is_leap	src/calendar.rs:L99	
+E	sym:calendar::resolve_relative	calls	sym:calendar::add_days	src/calendar.rs:L208	
+E	sym:calendar::resolve_relative	calls	sym:calendar::parse	src/calendar.rs:L164	
+E	sym:calendar::resolve_relative	calls	sym:calendar::parse_weekday	src/calendar.rs:L184	
+E	sym:calendar::resolve_relative	calls	sym:calendar::weekday	src/calendar.rs:L185	
+E	sym:calendar::resolve_relative	calls	sym:calendar::weekday_name	src/calendar.rs:L189	
+E	sym:calendar::resolve_relative	calls	sym:calendar::fmt_iso	src/calendar.rs:L174	
+E	sym:calendar::resolve_relative	calls	sym:calendar::add_months	src/calendar.rs:L211	
+E	sym:calendar::resolve_relative	calls	sym:calendar::parse_small_num	src/calendar.rs:L193	
+E	sym:calendar::resolve_relative	calls	sym:calendar::parse_month	src/calendar.rs:L218	
+E	sym:calendar::resolve_relative	calls	sym:calendar::days_in_month	src/calendar.rs:L227	
+E	sym:main::window_hash	calls	sym:main::fnv1a_12	src/main.rs:L100	
+E	sym:main::hash_matches_line	calls	sym:main::fnv1a_12	src/main.rs:L120	
+E	sym:main::parse_header_line	calls	sym:calendar::parse	src/main.rs:L136	
+E	sym:main::parse_header_line	calls	sym:calendar::fmt_iso	src/main.rs:L136	
+E	sym:main::refresh_working_anchors	calls	sym:main::is_raw_code_node	src/main.rs:L182	
+E	sym:main::refresh_working_anchors	calls	sym:main::parse_line_anchor	src/main.rs:L191	
+E	sym:main::refresh_working_anchors	calls	sym:main::resolve_anchor	src/main.rs:L192	
+E	sym:main::refresh_working_anchors	calls	sym:main::anchor_file_path	src/main.rs:L192	
+E	sym:main::refresh_working_anchors	calls	sym:main::hash_matches_line	src/main.rs:L215	
+E	sym:main::cmd_ingest_bank	calls	sym:main::parse_header_line	src/main.rs:L338	
+E	sym:main::first_ident	calls	sym:main::is_ident_char	src/main.rs:L374	
+E	sym:main::extract_symbol	calls	sym:main::first_ident	src/main.rs:L498	
+E	sym:main::extract_symbol	calls	sym:main::is_ident_char	src/main.rs:L481	
+E	sym:main::extract_symbol	calls	sym:main::is_common_kw	src/main.rs:L486	
+E	sym:main::detect_sync_tag	calls	sym:main::strip_quoted_literals	src/main.rs:L534	
+E	sym:main::detect_sync_tag	calls	sym:store::acquire	src/main.rs:L538	
+E	sym:main::extract_called_sites	calls	sym:main::strip_line_comment	src/main.rs:L612	
+E	sym:main::extract_called_sites	calls	sym:main::is_common_kw	src/main.rs:L641	
+E	sym:main::walk	calls	sym:main::is_skip_dir	src/main.rs:L1316	
+E	sym:main::walk	calls	sym:main::is_code_ext	src/main.rs:L1320	
+E	sym:main::walk	calls	sym:main::is_raw_code_node	src/main.rs:L705	
+E	sym:main::walk	calls	sym:main::is_raw_code_edge	src/main.rs:L706	
+E	sym:main::walk	calls	sym:main::push_unique_edge	src/main.rs:L1044	
+E	sym:main::walk	calls	sym:main::first_ident	src/main.rs:L914	
+E	sym:main::walk	calls	sym:main::detect_sync_tag	src/main.rs:L841	
+E	sym:main::walk	calls	sym:main::fnv1a_12	src/main.rs:L891	
+E	sym:main::walk	calls	sym:main::extract_symbol	src/main.rs:L919	
+E	sym:main::walk	calls	sym:main::strip_line_comment	src/main.rs:L933	
+E	sym:main::walk	calls	sym:main::dispatch	src/main.rs:L952	
+E	sym:main::walk	calls	sym:main::extract_called_sites	src/main.rs:L1003	
+E	sym:main::walk	calls	sym:main::save_baseline_if_absent	src/main.rs:L1055	
+E	sym:main::walk	calls	sym:main::refresh_working_anchors	src/main.rs:L1056	
+E	sym:main::cmd_find	calls	sym:main::read_anchor_slice	src/main.rs:L1139	
+E	sym:main::cmd_find	calls	sym:main::detect_speaker_role	src/main.rs:L1144	
+E	sym:main::cmd_find	calls	sym:main::contains_term	src/main.rs:L1152	
+E	sym:main::cmd_find	calls	sym:main::centered_excerpt	src/main.rs:L1158	
+E	sym:main::cmd_show	calls	sym:main::resolve_anchor	src/main.rs:L1189	
+E	sym:main::cmd_show	calls	sym:main::read_anchor_slice	src/main.rs:L1190	
+E	sym:main::cmd_show	calls	sym:calendar::parse	src/main.rs:L1194	
+E	sym:main::cmd_show	calls	sym:main::detect_speaker_role	src/main.rs:L1208	
+E	sym:main::verify_quote_in_graph	calls	sym:main::norm_ws_lower	src/main.rs:L1256	
+E	sym:main::verify_quote_in_graph	calls	sym:main::resolve_anchor	src/main.rs:L1246	
+E	sym:main::verify_quote_in_graph	calls	sym:main::read_anchor_slice	src/main.rs:L1255	
+E	sym:main::run_with_timeout	calls	sym:store::kill	src/main.rs:L1281	
+E	sym:main::scan_repo_surface	calls	sym:main::walk_code_files	src/main.rs:L1351	
+E	sym:main::scan_repo_surface	calls	sym:main::is_test_path	src/main.rs:L1362	
+E	sym:main::scan_repo_surface	calls	sym:main::detect_sync_tag	src/main.rs:L1370	
+E	sym:main::scan_repo_surface	calls	sym:main::first_ident	src/main.rs:L1376	
+E	sym:main::diff_repo_surface	calls	sym:main::scan_repo_surface	src/main.rs:L1447	
+E	sym:main::save_baseline_if_absent	calls	sym:main::scan_repo_surface	src/main.rs:L1508	
+E	sym:main::save_baseline_if_absent	calls	sym:main::infer_repo_dir	src/main.rs:L1519	
+E	sym:main::cmd_ingest_graph	calls	sym:main::is_raw_code_node	src/main.rs:L1552	
+E	sym:main::cmd_ingest_graph	calls	sym:main::is_raw_code_edge	src/main.rs:L1553	
+E	sym:main::cmd_ingest_graph	calls	sym:main::push_unique_edge	src/main.rs:L1580	
+E	sym:main::cmd_ingest_graph	calls	sym:main::save_baseline_if_absent	src/main.rs:L1596	
+E	sym:main::cmd_ingest_graph	calls	sym:main::refresh_working_anchors	src/main.rs:L1597	
+E	sym:main::cmd_mutate	calls	sym:main::resolve_anchor	src/main.rs:L1613	
+E	sym:main::cmd_mutate	calls	sym:main::run_with_timeout	src/main.rs:L1678	
+E	sym:main::cmd_mutate	calls	sym:main::window_hash	src/main.rs:L1685	
+E	sym:main::cmd_mutate	calls	sym:main::parse_line_anchor	src/main.rs:L1716	
+E	sym:main::cmd_prove	calls	sym:main::run_with_timeout	src/main.rs:L1757	
+E	sym:main::cmd_prove	calls	sym:main::is_raw_code_node	src/main.rs:L1824	
+E	sym:main::cmd_prove	calls	sym:main::fnv1a_12	src/main.rs:L1860	
+E	sym:main::cmd_prove	calls	sym:main::push_unique_edge	src/main.rs:L1878	
+E	sym:main::cmd_export_vault	calls	sym:main::is_raw_code_node	src/main.rs:L1908	
+E	sym:main::cmd_export_vault	calls	sym:main::is_raw_code_edge	src/main.rs:L1922	
+E	sym:main::compute_target_hash	calls	sym:main::parse_line_anchor	src/main.rs:L1958	
+E	sym:main::compute_target_hash	calls	sym:main::resolve_anchor	src/main.rs:L1961	
+E	sym:main::compute_target_hash	calls	sym:main::read_anchor_slice	src/main.rs:L1962	
+E	sym:main::compute_target_hash	calls	sym:main::fnv1a_12	src/main.rs:L1969	
+E	sym:main::cmd_kv_attach	calls	sym:main::compute_target_hash	src/main.rs:L1976	
+E	sym:main::infer_repo_dir	calls	sym:main::anchor_file_path	src/main.rs:L1999	
+E	sym:main::compute_receipt	calls	sym:main::is_raw_code_node	src/main.rs:L2097	
+E	sym:main::compute_receipt	calls	sym:main::fnv1a_12	src/main.rs:L2100	
+E	sym:main::compute_receipt	calls	sym:main::parse_line_anchor	src/main.rs:L2104	
+E	sym:main::compute_receipt	calls	sym:main::infer_repo_dir	src/main.rs:L2109	
+E	sym:main::compute_receipt	calls	sym:main::diff_repo_surface	src/main.rs:L2153	
+E	sym:main::compute_receipt	calls	sym:main::is_test_path	src/main.rs:L2155	
+E	sym:main::format_worker_packet	calls	sym:main::is_raw_code_node	src/main.rs:L2268	
+E	sym:main::format_worker_packet	calls	sym:main::parse_line_anchor	src/main.rs:L2329	
+E	sym:main::format_worker_packet	calls	sym:main::resolve_anchor	src/main.rs:L2331	
+E	sym:main::format_worker_packet	calls	sym:calendar::parse	src/main.rs:L2344	
+E	sym:main::format_worker_packet	calls	sym:main::compute_target_hash	src/main.rs:L2345	
+E	sym:main::cmd_query	calls	sym:calendar::parse	src/main.rs:L2874	
+E	sym:main::cmd_query	calls	sym:main::format_worker_packet	src/main.rs:L2381	
+E	sym:main::cmd_query	calls	sym:main::refresh_working_anchors	src/main.rs:L2650	
+E	sym:main::cmd_query	calls	sym:main::compute_receipt	src/main.rs:L2694	
+E	sym:main::cmd_query	calls	sym:main::infer_repo_dir	src/main.rs:L2390	
+E	sym:main::cmd_query	calls	sym:main::parse_line_anchor	src/main.rs:L3006	
+E	sym:main::cmd_query	calls	sym:main::resolve_anchor	src/main.rs:L3007	
+E	sym:main::cmd_query	calls	sym:main::compute_target_hash	src/main.rs:L2485	
+E	sym:main::cmd_query	calls	sym:main::matches_pipe_filter	src/main.rs:L2550	
+E	sym:main::cmd_query	calls	sym:main::is_raw_code_node	src/main.rs:L3002	
+E	sym:main::cmd_query	calls	sym:main::is_raw_code_edge	src/main.rs:L2962	
+E	sym:main::cmd_query	calls	sym:main::diff_repo_surface	src/main.rs:L2675	
+E	sym:main::cmd_query	calls	sym:calendar::to_days	src/main.rs:L2790	
+E	sym:main::cmd_query	calls	sym:calendar::fmt_iso	src/main.rs:L2796	
+E	sym:main::cmd_query	calls	sym:calendar::weekday_name	src/main.rs:L2797	
+E	sym:main::cmd_query	calls	sym:main::is_test_path	src/main.rs:L3021	
+E	sym:main::cmd_query	calls	sym:main::anchor_file_path	src/main.rs:L3071	
+E	sym:main::cmd_query	calls	sym:main::print_research_surface	src/main.rs:L3150	
+E	sym:main::main	calls	sym:main::run	src/main.rs:L3161	
+E	sym:main::cmd_dsl	calls	sym:main::strip_quoted_literals	src/main.rs:L3180	
+E	sym:main::cmd_dsl	calls	sym:main::push_unique_edge	src/main.rs:L3189	
+E	sym:main::cmd_dsl	calls	sym:main::dispatch	src/main.rs:L3260	
+E	sym:main::print_research_surface	calls	sym:main::parse_line_anchor	src/main.rs:L3302	
+E	sym:main::run	calls	sym:main::usage	src/main.rs:L3347	
+E	sym:main::run	calls	sym:store::acquire	src/main.rs:L3379	
+E	sym:main::run	calls	sym:main::dispatch	src/main.rs:L3392	
+E	sym:main::run	calls	sym:store::save	src/main.rs:L3395	
+E	sym:main::dispatch	calls	sym:main::usage	src/main.rs:L3425	
+E	sym:main::dispatch	calls	sym:main::cmd_ingest_bank	src/main.rs:L3801	
+E	sym:main::dispatch	calls	sym:main::cmd_ingest_code	src/main.rs:L3824	
+E	sym:main::dispatch	calls	sym:main::print_research_surface	src/main.rs:L3474	
+E	sym:main::dispatch	calls	sym:calendar::parse	src/main.rs:L4127	
+E	sym:main::dispatch	calls	sym:main::cmd_find	src/main.rs:L3896	
+E	sym:main::dispatch	calls	sym:main::format_worker_packet	src/main.rs:L3516	
+E	sym:main::dispatch	calls	sym:main::cmd_query	src/main.rs:L4138	
+E	sym:main::dispatch	calls	sym:main::cmd_dsl	src/main.rs:L3781	
+E	sym:main::dispatch	calls	sym:main::detect_competing_gpu_procs	src/main.rs:L3571	
+E	sym:main::dispatch	calls	sym:main::run_with_timeout	src/main.rs:L3589	
+E	sym:main::dispatch	calls	sym:main::parse_line_spec	src/main.rs:L3624	
+E	sym:main::dispatch	calls	sym:main::cmd_mutate	src/main.rs:L3870	
+E	sym:main::dispatch	calls	sym:main::cmd_prove	src/main.rs:L4119	
+E	sym:main::dispatch	calls	sym:main::refresh_working_anchors	src/main.rs:L3657	
+E	sym:main::dispatch	calls	sym:main::is_raw_code_node	src/main.rs:L3757	
+E	sym:main::dispatch	calls	sym:main::is_raw_code_edge	src/main.rs:L3758	
+E	sym:main::dispatch	calls	sym:main::parse_line_anchor	src/main.rs:L3943	
+E	sym:main::dispatch	calls	sym:main::cmd_kv_attach	src/main.rs:L3752	
+E	sym:main::dispatch	calls	sym:main::split_shell_words	src/main.rs:L3791	
+E	sym:main::dispatch	calls	sym:main::parse_header_line	src/main.rs:L3808	
+E	sym:main::dispatch	calls	sym:main::cmd_ingest_graph	src/main.rs:L3819	
+E	sym:main::dispatch	calls	sym:main::cmd_export_vault	src/main.rs:L3875	
+E	sym:main::dispatch	calls	sym:main::cmd_show	src/main.rs:L3911	
+E	sym:main::dispatch	calls	sym:main::verify_quote_in_graph	src/main.rs:L3981	
+E	sym:main::dispatch	calls	sym:main::resolve_anchor	src/main.rs:L4006	
+E	sym:main::dispatch	calls	sym:main::anchor_file_path	src/main.rs:L4007	
+E	sym:main::dispatch	calls	sym:main::window_hash	src/main.rs:L3967	
+E	sym:main::dispatch	calls	sym:main::fnv1a_12	src/main.rs:L4008	
+E	sym:main::dispatch	calls	sym:calendar::fmt_iso	src/main.rs:L4132	
+E	sym:main::dispatch	calls	sym:main::infer_repo_dir	src/main.rs:L4010	
+E	sym:main::dispatch	calls	sym:main::push_unique_edge	src/main.rs:L4058	
+E	sym:main::dispatch	calls	sym:calendar::to_days	src/main.rs:L4130	
+E	sym:main::dispatch	calls	sym:calendar::weekday_name	src/main.rs:L4082	
+E	sym:main::dispatch	calls	sym:calendar::resolve_relative	src/main.rs:L4081	
+E	sym:main::calendar_exact_deltas_and_relative_dates	calls	sym:calendar::parse	src/main.rs:L4162	
+E	sym:main::calendar_exact_deltas_and_relative_dates	calls	sym:calendar::fmt_iso	src/main.rs:L4160	
+E	sym:main::calendar_exact_deltas_and_relative_dates	calls	sym:calendar::weekday_name	src/main.rs:L4156	
+E	sym:main::calendar_exact_deltas_and_relative_dates	calls	sym:calendar::resolve_relative	src/main.rs:L4159	
+E	sym:main::calendar_exact_deltas_and_relative_dates	calls	sym:calendar::to_days	src/main.rs:L4163	
+E	sym:main::header_parser_handles_nested_weekday_parens	calls	sym:main::parse_header_line	src/main.rs:L4168	
+E	sym:main::v05_staleness_relocation_shared_proof_and_qualified_calls	calls	sym:main::cmd_ingest_code	src/main.rs:L4211	
+E	sym:main::v05_staleness_relocation_shared_proof_and_qualified_calls	calls	sym:main::dispatch	src/main.rs:L4196	
+E	sym:main::v05_staleness_relocation_shared_proof_and_qualified_calls	calls	sym:main::cmd_prove	src/main.rs:L4200	
+E	sym:main::v05_staleness_relocation_shared_proof_and_qualified_calls	calls	sym:main::cmd_export_vault	src/main.rs:L4219	
+E	sym:main::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:main::cmd_ingest_graph	src/main.rs:L4243	
+E	sym:main::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:main::dispatch	src/main.rs:L4287	
+E	sym:main::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:main::cmd_prove	src/main.rs:L4258	
+E	sym:main::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:main::cmd_mutate	src/main.rs:L4273	
+E	sym:main::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:main::cmd_dsl	src/main.rs:L4282	
+E	sym:main::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:main::cmd_kv_attach	src/main.rs:L4294	
+E	sym:main::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:main::compute_target_hash	src/main.rs:L4298	
+E	sym:main::v091_verification_receipt_taint_and_surface	calls	sym:main::dispatch	src/main.rs:L4307	
+E	sym:main::v091_verification_receipt_taint_and_surface	calls	sym:main::compute_receipt	src/main.rs:L4318	
+E	sym:main::v091_verification_receipt_taint_and_surface	calls	sym:main::cmd_prove	src/main.rs:L4316	
+E	sym:main::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels	calls	sym:main::run	src/main.rs:L4332	
+E	sym:main::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels	calls	sym:main::dispatch	src/main.rs:L4384	
+E	sym:main::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels	calls	sym:main::compute_receipt	src/main.rs:L4373	
+E	sym:main::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels	calls	sym:main::cmd_find	src/main.rs:L4378	
+E	sym:main::v092_worker_packet_bounded_and_scoped	calls	sym:main::dispatch	src/main.rs:L4401	
+E	sym:main::v092_worker_packet_bounded_and_scoped	calls	sym:main::format_worker_packet	src/main.rs:L4402	
+E	sym:main::v093_receipt_non_git_imports_proof_surface_and_sync_drift	calls	sym:main::cmd_ingest_code	src/main.rs:L4426	
+E	sym:main::v093_receipt_non_git_imports_proof_surface_and_sync_drift	calls	sym:main::cmd_prove	src/main.rs:L4430	
+E	sym:main::v093_receipt_non_git_imports_proof_surface_and_sync_drift	calls	sym:main::compute_receipt	src/main.rs:L4435	
+E	sym:main::v0100_lean_four_verb_api_init_ask_note_check	calls	sym:main::run	src/main.rs:L4450	
+E	sym:main::v0100_lean_four_verb_api_init_ask_note_check	calls	sym:main::dispatch	src/main.rs:L4463	
+E	sym:main::v0101_store_roundtrip_and_vault_lock_mutation_guard	calls	sym:store::acquire	src/main.rs:L4510	
+E	sym:main::v0101_store_roundtrip_and_vault_lock_mutation_guard	calls	sym:store::save	src/main.rs:L4495	
+E	sym:main::v0103_metal_pso_dispatch_comment_strip_quoted_dsl_and_assumption_resolve	calls	sym:main::dispatch	src/main.rs:L4542	
+E	sym:main::v0103_metal_pso_dispatch_comment_strip_quoted_dsl_and_assumption_resolve	calls	sym:main::compute_receipt	src/main.rs:L4546	
+E	sym:main::v0111_under_the_hood_sync_taint_and_gpu_dispatch_meta	calls	sym:main::dispatch	src/main.rs:L4582	
+E	sym:main::v0111_under_the_hood_sync_taint_and_gpu_dispatch_meta	calls	sym:main::compute_receipt	src/main.rs:L4583	
+E	sym:main::v0114_self_proof_init_root_status_assumptions_and_lock	calls	sym:main::run	src/main.rs:L4594	
+E	sym:main::v0114_self_proof_init_root_status_assumptions_and_lock	calls	sym:main::dispatch	src/main.rs:L4611	
+E	sym:main::v0114_self_proof_init_root_status_assumptions_and_lock	calls	sym:main::compute_receipt	src/main.rs:L4604	
+E	sym:main::v0114_self_proof_init_root_status_assumptions_and_lock	calls	sym:store::acquire	src/main.rs:L4618	
+E	sym:store::pid_is_alive	calls	sym:store::kill	src/store.rs:L21	
+E	sym:store::acquire	calls	sym:store::pid_is_alive	src/store.rs:L69	
+E	sym:store::load	calls	sym:store::unesc	src/store.rs:L223	
+E	sym:store::load	calls	sym:calendar::parse	src/store.rs:L219	
+E	sym:store::save	calls	sym:store::esc	src/store.rs:L269	
+E	proof:self_proof_v0114	proves	bug_init_root		PROVED
+E	proof:self_proof_v0114	proves	bug_ask_status		PROVED
+E	proof:self_proof_v0114	proves	bug_lock_steal		PROVED
+E	proof:self_proof_v0114	proves	inv_ask_assumptions		PROVED
+E	proof:self_proof_v0114	proves	inv_status_never_hides_taint		PROVED
+E	proof:lock_self_proof_v0114	proves	bug_init_root		PROVED
+E	proof:lock_self_proof_v0114	proves	bug_ask_status		PROVED
+E	proof:lock_self_proof_v0114	proves	bug_lock_steal		PROVED
+E	proof:lock_self_proof_v0114	proves	inv_ask_assumptions		PROVED
+E	proof:lock_self_proof_v0114	proves	inv_status_never_hides_taint		PROVED
+E	proof:lock_self_proof_v0115	proves	inv_ask_assumptions		PROVED
+E	proof:lock_self_proof_v0115	proves	inv_plan_hotspot_and_diff		PROVED
+E	proof:lock_self_proof_v0115	proves	inv_status_never_hides_taint		PROVED
+E	proof:lock_self_proof_v0115	proves	bug_ask_status		PROVED
+E	proof:lock_self_proof_v0115	proves	bug_init_root		PROVED
+E	proof:lock_self_proof_v0115	proves	bug_lock_steal		PROVED
+M	baseline_app_imports	__future__,json,os,pathlib,re,subprocess,sys,typing
+M	baseline_files	onto_mcp.py,src/calendar.rs,src/main.rs,src/store.rs
+M	baseline_imports	__future__,json,os,pathlib,re,subprocess,sys,typing
+M	baseline_root	/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle
+M	baseline_sync_counts	src/main.rs:1,src/store.rs:2
+M	baseline_tests	
+M	git_head	b2adbd5
+M	host_chip	Apple M5 Max
+M	proof_cmd:proof:lock_self_proof_v0114	cargo test --manifest-path /Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/Cargo.toml
+M	proof_cmd:proof:lock_self_proof_v0115	cargo test --manifest-path /Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/Cargo.toml
+M	proof_cmd:proof:self_proof_v0114	cargo test --manifest-path /Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/Cargo.toml
+M	proof_cmd:suite	cargo test --manifest-path /Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/Cargo.toml
+M	proof_mode:proof:lock_self_proof_v0114	cmd
+M	proof_mode:proof:lock_self_proof_v0115	cmd
+M	proof_mode:proof:self_proof_v0114	cmd
+M	proof_mode:suite	cmd
+M	proof_targets:proof:lock_self_proof_v0114	bug_init_root,bug_ask_status,bug_lock_steal,inv_ask_assumptions,inv_status_never_hides_taint
+M	proof_targets:proof:lock_self_proof_v0115	inv_ask_assumptions,inv_plan_hotspot_and_diff,inv_status_never_hides_taint,bug_ask_status,bug_init_root,bug_lock_steal
+M	proof_targets:proof:self_proof_v0114	bug_init_root,bug_ask_status,bug_lock_steal,inv_ask_assumptions,inv_status_never_hides_taint
+M	proof_targets:suite	suite

@@ -3,13 +3,39 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(unix)]
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: POSIX `kill(pid, 0)` performs existence/permission check without sending a signal.
+    let rc = unsafe { kill(pid as i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // EPERM (1) means the process exists but is owned by another user; ESRCH (3) means dead.
+    std::io::Error::last_os_error().raw_os_error() == Some(1)
+}
+
+#[cfg(not(unix))]
+fn pid_is_alive(_pid: u32) -> bool {
+    true
+}
 
 /// Process-safe advisory lock guard so two models (e.g. Astra + Inkling) can share the exact same
 /// `.onto` vault concurrently without losing writes or colliding on temp files.
 pub struct VaultLock {
     lock_path: PathBuf,
+    owned: bool,
 }
 
 impl VaultLock {
@@ -22,37 +48,54 @@ impl VaultLock {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let my_pid = std::process::id();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut owned = false;
         loop {
             match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
-                Ok(_) => break,
+                Ok(mut f) => {
+                    let _ = write!(f, "{my_pid}\n");
+                    let _ = f.flush();
+                    owned = true;
+                    break;
+                }
                 Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => break,
                 Err(_) => {
-                    // Break stale lock older than 10s (e.g. crashed process)
-                    if let Ok(meta) = fs::metadata(&lock_path) {
+                    // Check if the lock owner PID is dead before ever removing a lock file.
+                    let owner_pid = fs::read_to_string(&lock_path)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok());
+                    if let Some(pid) = owner_pid {
+                        if !pid_is_alive(pid) {
+                            let _ = fs::remove_file(&lock_path);
+                            continue;
+                        }
+                    } else if let Ok(meta) = fs::metadata(&lock_path) {
+                        // Legacy/empty lock file: only break if clearly stale (> 30s).
                         if let Ok(mtime) = meta.modified() {
-                            if SystemTime::now().duration_since(mtime).unwrap_or_default() > Duration::from_secs(10) {
+                            if SystemTime::now().duration_since(mtime).unwrap_or_default() > Duration::from_secs(30) {
                                 let _ = fs::remove_file(&lock_path);
                                 continue;
                             }
                         }
                     }
                     if Instant::now() >= deadline {
-                        let _ = fs::remove_file(&lock_path);
-                        let _ = OpenOptions::new().write(true).create_new(true).open(&lock_path);
+                        // Timed out waiting on a live lock holder — proceed without stealing or unlinking their lock.
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
         }
-        Self { lock_path }
+        Self { lock_path, owned }
     }
 }
 
 impl Drop for VaultLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
+        if self.owned {
+            let _ = fs::remove_file(&self.lock_path);
+        }
     }
 }
 
