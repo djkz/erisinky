@@ -1,0 +1,12 @@
+[SCOPED] VERIFIED (SELECTED UNIT ONLY -- 3/3 required crate bodies; 0 required items UNVERIFIED)  [STAGE 0 ALPHA -- EXPERIMENTAL]
+  ! CAVEAT   : experimental pointer-free MIR semantics
+  Subject    : crate `onto_oracle_verdict_proof` (edition 2021, target x86_64-unknown-linux-gnu)
+  Selected   : 3 callable bodies verified (0 required bodies + 0 required owners unverified):
+               - compute_verdict_code
+               - days_in_month
+               - is_leap_year
+  Spec Bound : Spec.specs (1 spec module(s))  [sha256:5d8dea7f06b47407...]
+  Theorem    : Proof.verify : Expected.claim (Trusted.MirSemantics.UnitTheorem)
+  Containment: linux_bwrap (ExecSeal Tier 1)
+  Axioms     : [Classical.choice, Quot.sound, propext] (3393 replayed kernel declarations, 0 sorry)
+  Assumptions: 3 baseline Stage-0 TCB assumption(s) (pass --verbose to list); 1 scope-bounding caveat(s) shown above

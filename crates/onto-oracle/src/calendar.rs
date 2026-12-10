@@ -49,26 +49,39 @@ impl Date {
     }
 
     pub fn from_days(z: i64) -> Self {
-        let z = z + 719468;
-        let era = if z >= 0 { z } else { z - 146096 } / 146097;
-        let doe = (z - era * 146097) as u64;
+        let z = z as i128 + 719468;
+        let era = z.div_euclid(146097);
+        let doe = z.rem_euclid(146097) as u64;
         let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-        let y = yoe as i64 + era * 400;
+        let y = yoe as i128 + era * 400;
         let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
         let mp = (5 * doy + 2) / 153;
         let d = doy - (153 * mp + 2) / 5 + 1;
         let m = if mp < 10 { mp + 3 } else { mp - 9 };
         let y = y + if m <= 2 { 1 } else { 0 };
+        if y > i32::MAX as i128 {
+            return Self { y: i32::MAX, m: 12, d: 31 };
+        }
+        if y < i32::MIN as i128 {
+            return Self { y: i32::MIN, m: 1, d: 1 };
+        }
         Self { y: y as i32, m: m as u32, d: d as u32 }
     }
 
     pub fn add_days(self, delta: i64) -> Self {
-        Self::from_days(self.to_days() + delta)
+        Self::from_days(self.to_days().saturating_add(delta))
     }
 
     pub fn add_months(self, delta_m: i32) -> Self {
-        let tot = self.y * 12 + (self.m as i32 - 1) + delta_m;
-        let y = tot.div_euclid(12);
+        let tot = (self.y as i64) * 12 + (self.m as i64 - 1) + (delta_m as i64);
+        let y64 = tot.div_euclid(12);
+        if y64 > i32::MAX as i64 {
+            return Self { y: i32::MAX, m: 12, d: 31 };
+        }
+        if y64 < i32::MIN as i64 {
+            return Self { y: i32::MIN, m: 1, d: 1 };
+        }
+        let y = y64 as i32;
         let m = (tot.rem_euclid(12) + 1) as u32;
         let d = self.d.min(days_in_month(y, m));
         Self { y, m, d }

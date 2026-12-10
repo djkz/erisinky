@@ -28,10 +28,11 @@ if [[ "${1:-}" != "--host-only" ]] && command -v docker >/dev/null 2>&1; then
     sh -c 'rustc -O -C target-feature=+crt-static /src/src/main.rs -o /out/onto-oracle-linux-arm64' 2>/dev/null; then
     echo "    built native linux/arm64 binary"
   else
-    cp "$BIN_OUT/onto-oracle-linux-amd64" "$BIN_OUT/onto-oracle-linux-arm64"
-    echo "    linux/arm64 rust:1-alpine not cached; installed static amd64 binary as arm64 fallback"
+    rm -f "$BIN_OUT/onto-oracle-linux-arm64"
+    echo "    WARNING: linux/arm64 rust:1-alpine image not cached; skipped arm64 build (refusing to copy amd64 bytes as arm64)" >&2
   fi
   ls -lh "$BIN_OUT"/onto-oracle-linux-*
+  file "$BIN_OUT"/onto-oracle-linux-* || true
 fi
 
 if [[ "${1:-}" == "--self-check" || "${2:-}" == "--self-check" ]]; then
