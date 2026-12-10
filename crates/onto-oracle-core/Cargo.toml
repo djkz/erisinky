@@ -1,0 +1,5 @@
+[package]
+name = "onto-oracle-core"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency native Rust semantic-ontology graph, DAG planner, and honest verification engine."

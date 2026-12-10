@@ -1,4 +1,6 @@
 /target/
+crates/*/target/
+*.onto.lock
 /build/
 /models/
 # local llama.cpp checkout + build, only used to produce the reference logits

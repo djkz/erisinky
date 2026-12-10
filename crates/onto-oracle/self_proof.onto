@@ -1,426 +1,623 @@
-A	anneal_proof/lib.rs			/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/anneal_proof/lib.rs
-A	onto_mcp.py			/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/onto_mcp.py
-A	src/calendar.rs			/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/src/calendar.rs
-A	src/main.rs			/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/src/main.rs
-A	src/store.rs			/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/src/store.rs
-N	inv_calendar_overflow	invariant	Date::from_days (i128) and Date::add_months (i64) saturate full date at i32::MAX/MIN; is_leap/days_in_month machine-verified in anneal_proof/	src/calendar.rs:L51		TESTED_DYNAMIC	via=proof:suite	160110fb77b0:97115d37d789
-N	inv_dx_v0119	invariant	v0.11.9 DX: ANCHORED_LINE anchor status + separate anchor_status/evidence_status JSON, file::sym symbol anchoring, ask draft, pure-JSON check/status --json, cycle-safe ask plan --json	src/main.rs:L247		TESTED_DYNAMIC	via=proof:suite	c20fe6f32bd2:25995008a5b9
-N	inv_fail_closed_lock	invariant	VaultLock uses fail-closed POSIX flock on stable sidecar .lock inode; returns Err on contention/unwritable path	src/store.rs:L60		TESTED_DYNAMIC	via=proof:suite	d0f682161d7f:49cccd7c70be
-N	inv_honesty_lattice	invariant	check --cmd records TESTED_DYNAMIC -> VERDICT: UNKNOWN + UNKNOWN_SURFACES (never false UNTAINTED); unscoped check creates proof:* node; machine-verified 3/3 0 sorry via google/anneal Lean 4 in anneal_proof/	src/main.rs:L2328		TESTED_DYNAMIC	via=proof:suite	19cdc453506d:fc05fadae933
-N	inv_mutate_baseline	invariant	cmd_mutate verifies baseline test passes before mutating, uses canonical slug IDs, disarms restore guard only after successful write, separates timeout from kill, records KILLED_IN_TEST	src/main.rs:L1847		TESTED_DYNAMIC	via=proof:suite	17b071fef730:d476531f73aa
-N	inv_readonly_ask	invariant	ask/query/status commands never acquire write lock or save vault to disk	src/main.rs:L3877		TESTED_DYNAMIC	via=proof:suite	a506c81c8666:df634910a8be
-N	inv_strict_load	invariant	OntologyGraph::load_strict returns Ok(default) only on NotFound and returns line-numbered Err on malformed/unreadable vault; save uses exclusive create_new + sync_all + rename	src/store.rs:L205		TESTED_DYNAMIC	via=proof:suite	6367005f4f23:8a52f2f6f8f7
-N	p_anneal_proof	plan	anneal_proof/ preserves machine-verified Google cargo-anneal Lean 4 specs, proofs, and sealed receipt (3/3, 0 sorry)	anneal_proof/lib.rs:L1		ANCHORED_LINE		707932641ba5:0aaf22d82875
-N	proof:suite	proof	cargo test --manifest-path /Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/Ca => test tests::v0117_p0_honesty_lattice_and_three_blind_spots ... ok | test tests::v06_lsp_ingest_red_green_mutate_and_blank_guard ... ok | test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s	cmd		TESTED_DYNAMIC	targets=inv_honesty_lattice,inv_fail_closed_lock,inv_strict_load,inv_readonly_ask,inv_mutate_baseline,inv_dx_v0119,inv_calendar_overflow	dc2dcae179cc
-N	sym:calendar::Date	symbol	src/calendar.rs:L4	src/calendar.rs:L4		VERIFIED		be08be59a026
-N	sym:calendar::add_days	symbol	src/calendar.rs:L71	src/calendar.rs:L71		VERIFIED		abafb82600ab
-N	sym:calendar::add_months	symbol	src/calendar.rs:L75	src/calendar.rs:L75		VERIFIED		b17cf86d9cda
-N	sym:calendar::days_in_month	symbol	src/calendar.rs:L108	src/calendar.rs:L108		VERIFIED		aec9a4df9f97
-N	sym:calendar::fmt_iso	symbol	src/calendar.rs:L99	src/calendar.rs:L99		VERIFIED		aefa8e5116b9
-N	sym:calendar::from_days	symbol	src/calendar.rs:L51	src/calendar.rs:L51		VERIFIED		160110fb77b0
-N	sym:calendar::is_leap	symbol	src/calendar.rs:L104	src/calendar.rs:L104		VERIFIED		25fa64453737
-N	sym:calendar::parse	symbol	src/calendar.rs:L11	src/calendar.rs:L11		VERIFIED		67270263a32d
-N	sym:calendar::parse_month	symbol	src/calendar.rs:L129	src/calendar.rs:L129		VERIFIED		0d12585b5351
-N	sym:calendar::parse_small_num	symbol	src/calendar.rs:L140	src/calendar.rs:L140		VERIFIED		410d6cf52536
-N	sym:calendar::parse_weekday	symbol	src/calendar.rs:L117	src/calendar.rs:L117		VERIFIED		054bdfd9f3b9
-N	sym:calendar::resolve_relative	symbol	src/calendar.rs:L166	src/calendar.rs:L166		VERIFIED		59852a17d11c
-N	sym:calendar::to_days	symbol	src/calendar.rs:L41	src/calendar.rs:L41		VERIFIED		461c4316f723
-N	sym:calendar::weekday	symbol	src/calendar.rs:L91	src/calendar.rs:L91		VERIFIED		d54e8707981d
-N	sym:calendar::weekday_name	symbol	src/calendar.rs:L95	src/calendar.rs:L95		VERIFIED		f93ed64db787
-N	sym:lib::compute_verdict_code	symbol	anneal_proof/lib.rs:L1	anneal_proof/lib.rs:L1		VERIFIED		707932641ba5
-N	sym:lib::days_in_month	symbol	anneal_proof/lib.rs:L15	anneal_proof/lib.rs:L15		VERIFIED		aec9a4df9f97
-N	sym:lib::is_leap_year	symbol	anneal_proof/lib.rs:L11	anneal_proof/lib.rs:L11		VERIFIED		61f36cbdacc9
-N	sym:main::FileRestoreGuard	symbol	src/main.rs:L1914	src/main.rs:L1914		VERIFIED		ce63e00396c2
-N	sym:main::ReceiptReport	symbol	src/main.rs:L2297	src/main.rs:L2297		VERIFIED		9fe38b33bbab
-N	sym:main::RepoDiff	symbol	src/main.rs:L1677	src/main.rs:L1677		VERIFIED		00346e512ede
-N	sym:main::RepoSurface	symbol	src/main.rs:L1580	src/main.rs:L1580		VERIFIED		c31fc75eabba
-N	sym:main::anchor_file_path	symbol	src/main.rs:L490	src/main.rs:L490		VERIFIED		b3329a7c93fb
-N	sym:main::calendar_exact_deltas_and_relative_dates	symbol	src/main.rs:L4718	src/main.rs:L4718		VERIFIED		9c56a0651158
-N	sym:main::centered_excerpt	symbol	src/main.rs:L1313	src/main.rs:L1313		VERIFIED		1f6d05e76814
-N	sym:main::cmd_draft	symbol	src/main.rs:L324	src/main.rs:L324		VERIFIED		8fe7803e9b4e
-N	sym:main::cmd_dsl	symbol	src/main.rs:L3697	src/main.rs:L3697		VERIFIED		10372479a917
-N	sym:main::cmd_export_vault	symbol	src/main.rs:L2218	src/main.rs:L2218		VERIFIED		01dad257b4ec
-N	sym:main::cmd_find	symbol	src/main.rs:L1362	src/main.rs:L1362		VERIFIED		4f36efb058e6
-N	sym:main::cmd_ingest_bank	symbol	src/main.rs:L529	src/main.rs:L529		VERIFIED		a10bd9183947
-N	sym:main::cmd_ingest_code	symbol	src/main.rs:L917	src/main.rs:L917		VERIFIED		933991c48fd8
-N	sym:main::cmd_ingest_graph	symbol	src/main.rs:L1784	src/main.rs:L1784		VERIFIED		8ac7b629b15c
-N	sym:main::cmd_kv_attach	symbol	src/main.rs:L2288	src/main.rs:L2288		VERIFIED		15b1e320c2e4
-N	sym:main::cmd_mutate	symbol	src/main.rs:L1847	src/main.rs:L1847		VERIFIED		17b071fef730
-N	sym:main::cmd_prove	symbol	src/main.rs:L2205	src/main.rs:L2205		VERIFIED		51dc009dedec
-N	sym:main::cmd_prove_quiet	symbol	src/main.rs:L2016	src/main.rs:L2016		VERIFIED		7c7df09038b9
-N	sym:main::cmd_query	symbol	src/main.rs:L2725	src/main.rs:L2725		VERIFIED		aebb0cd03943
-N	sym:main::cmd_show	symbol	src/main.rs:L1431	src/main.rs:L1431		VERIFIED		5d725abcab9a
-N	sym:main::compute_receipt	symbol	src/main.rs:L2328	src/main.rs:L2328		VERIFIED		19cdc453506d
-N	sym:main::compute_target_hash	symbol	src/main.rs:L2265	src/main.rs:L2265		VERIFIED		6877693b2d62
-N	sym:main::contains_term	symbol	src/main.rs:L1337	src/main.rs:L1337		VERIFIED		9d43b8604112
-N	sym:main::detect_competing_gpu_procs	symbol	src/main.rs:L3806	src/main.rs:L3806		VERIFIED		e6f01356a9de
-N	sym:main::detect_speaker_role	symbol	src/main.rs:L509	src/main.rs:L509		VERIFIED		935fa9ea4f42
-N	sym:main::detect_sync_tag	symbol	src/main.rs:L772	src/main.rs:L772		VERIFIED		85c4696ce298
-N	sym:main::diff_repo_surface	symbol	src/main.rs:L1685	src/main.rs:L1685		VERIFIED		e3159a3225f9
-N	sym:main::dispatch	symbol	src/main.rs:L3964	src/main.rs:L3964		VERIFIED		fce900b2de42
-N	sym:main::drop	symbol	src/main.rs:L1920	src/main.rs:L1920		VERIFIED		d967763edf76
-N	sym:main::extract_called_sites	symbol	src/main.rs:L854	src/main.rs:L854		VERIFIED		40c360512e20
-N	sym:main::extract_symbol	symbol	src/main.rs:L645	src/main.rs:L645		VERIFIED		b1c4984921e5
-N	sym:main::first_ident	symbol	src/main.rs:L615	src/main.rs:L615		VERIFIED		748859a7edbf
-N	sym:main::fnv1a_12	symbol	src/main.rs:L85	src/main.rs:L85		VERIFIED		5fba09bf6747
-N	sym:main::format_receipt_json	symbol	src/main.rs:L247	src/main.rs:L247		VERIFIED		c20fe6f32bd2
-N	sym:main::format_worker_packet	symbol	src/main.rs:L2572	src/main.rs:L2572		VERIFIED		8a92682df803
-N	sym:main::hash_matches_line	symbol	src/main.rs:L104	src/main.rs:L104		VERIFIED		a77c11967c7e
-N	sym:main::header_parser_handles_nested_weekday_parens	symbol	src/main.rs:L4732	src/main.rs:L4732		VERIFIED		9e2b80fd068f
-N	sym:main::infer_repo_dir	symbol	src/main.rs:L2308	src/main.rs:L2308		VERIFIED		93cb08420bfc
-N	sym:main::is_code_ext	symbol	src/main.rs:L594	src/main.rs:L594		VERIFIED		e15a641a9350
-N	sym:main::is_common_kw	symbol	src/main.rs:L621	src/main.rs:L621		VERIFIED		26d6d6fba969
-N	sym:main::is_ident_char	symbol	src/main.rs:L611	src/main.rs:L611		VERIFIED		225c30bd1c4b
-N	sym:main::is_raw_code_edge	symbol	src/main.rs:L2261	src/main.rs:L2261		VERIFIED		160504d34309
-N	sym:main::is_raw_code_node	symbol	src/main.rs:L2257	src/main.rs:L2257		VERIFIED		dddc23d77322
-N	sym:main::is_skip_dir	symbol	src/main.rs:L603	src/main.rs:L603		VERIFIED		3ea6bb149aa4
-N	sym:main::is_test_path	symbol	src/main.rs:L1535	src/main.rs:L1535		VERIFIED		ef82b522b4a9
-N	sym:main::json_esc	symbol	src/main.rs:L219	src/main.rs:L219		VERIFIED		551e15b80949
-N	sym:main::json_str_arr	symbol	src/main.rs:L237	src/main.rs:L237		VERIFIED		f785b83b02ca
-N	sym:main::main	symbol	src/main.rs:L3686	src/main.rs:L3686		VERIFIED		f6a52c781d48
-N	sym:main::matches_pipe_filter	symbol	src/main.rs:L2714	src/main.rs:L2714		VERIFIED		861cdf358474
-N	sym:main::norm_ws_lower	symbol	src/main.rs:L125	src/main.rs:L125		VERIFIED		d3de5da57bca
-N	sym:main::parse_header_line	symbol	src/main.rs:L129	src/main.rs:L129		VERIFIED		350f4dbb07e9
-N	sym:main::parse_line_anchor	symbol	src/main.rs:L161	src/main.rs:L161		VERIFIED		f35184e47e77
-N	sym:main::parse_line_spec	symbol	src/main.rs:L3944	src/main.rs:L3944		VERIFIED		7cddd707ab94
-N	sym:main::print_research_surface	symbol	src/main.rs:L3823	src/main.rs:L3823		VERIFIED		db864103510f
-N	sym:main::push_unique_edge	symbol	src/main.rs:L818	src/main.rs:L818		VERIFIED		ba6f5d2c4946
-N	sym:main::read_anchor_slice	symbol	src/main.rs:L494	src/main.rs:L494		VERIFIED		500e16258dad
-N	sym:main::refresh_working_anchors	symbol	src/main.rs:L419	src/main.rs:L419		VERIFIED		119e44b48fe1
-N	sym:main::resolve_anchor	symbol	src/main.rs:L145	src/main.rs:L145		VERIFIED		174b4e346a0a
-N	sym:main::resolve_symbol_anchor	symbol	src/main.rs:L175	src/main.rs:L175		VERIFIED		43494daac920
-N	sym:main::run	symbol	src/main.rs:L3877	src/main.rs:L3877		VERIFIED		a506c81c8666
-N	sym:main::run_with_timeout	symbol	src/main.rs:L1507	src/main.rs:L1507		VERIFIED		6178e4af732b
-N	sym:main::save_baseline_if_absent	symbol	src/main.rs:L1749	src/main.rs:L1749		VERIFIED		c7d22413ccc4
-N	sym:main::scan_repo_surface	symbol	src/main.rs:L1589	src/main.rs:L1589		VERIFIED		8bd5c749f569
-N	sym:main::split_shell_words	symbol	src/main.rs:L1461	src/main.rs:L1461		VERIFIED		d816518cfb0f
-N	sym:main::strip_line_comment	symbol	src/main.rs:L829	src/main.rs:L829		VERIFIED		9bc8b21b3ecd
-N	sym:main::strip_quoted_literals	symbol	src/main.rs:L749	src/main.rs:L749		VERIFIED		778e6c9adda4
-N	sym:main::usage	symbol	src/main.rs:L19	src/main.rs:L19		VERIFIED		74496d162168
-N	sym:main::v0100_lean_four_verb_api_init_ask_note_check	symbol	src/main.rs:L5028	src/main.rs:L5028		VERIFIED		f662c405365a
-N	sym:main::v0101_store_roundtrip_and_vault_lock_mutation_guard	symbol	src/main.rs:L5057	src/main.rs:L5057		VERIFIED		e47300003560
-N	sym:main::v0103_metal_pso_dispatch_comment_strip_quoted_dsl_and_assumption_resolve	symbol	src/main.rs:L5116	src/main.rs:L5116		VERIFIED		c1e13ef698ca
-N	sym:main::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels	symbol	src/main.rs:L4906	src/main.rs:L4906		VERIFIED		ad6bc6a4980f
-N	sym:main::v0111_under_the_hood_sync_taint_and_gpu_dispatch_meta	symbol	src/main.rs:L5153	src/main.rs:L5153		VERIFIED		249c6499ba03
-N	sym:main::v0114_self_proof_init_root_status_assumptions_and_lock	symbol	src/main.rs:L5191	src/main.rs:L5191		VERIFIED		b049c8a0e703
-N	sym:main::v0115_plan_lock_hotspot_and_diff_surface	symbol	src/main.rs:L5232	src/main.rs:L5232		VERIFIED		f21db876b158
-N	sym:main::v0116_plan_topological_waves_and_depends_on	symbol	src/main.rs:L5258	src/main.rs:L5258		VERIFIED		1d7537afa1ae
-N	sym:main::v0117_p0_honesty_lattice_and_three_blind_spots	symbol	src/main.rs:L5281	src/main.rs:L5281		VERIFIED		f2bd7a0fee68
-N	sym:main::v0119_dx_symbol_anchor_json_receipt_and_draft_scaffold	symbol	src/main.rs:L5319	src/main.rs:L5319		VERIFIED		d30e4bf521fb
-N	sym:main::v05_staleness_relocation_shared_proof_and_qualified_calls	symbol	src/main.rs:L4740	src/main.rs:L4740		VERIFIED		5207fb3d79de
-N	sym:main::v06_lsp_ingest_red_green_mutate_and_blank_guard	symbol	src/main.rs:L4791	src/main.rs:L4791		VERIFIED		8d7b835f4a96
-N	sym:main::v091_verification_receipt_taint_and_surface	symbol	src/main.rs:L4876	src/main.rs:L4876		VERIFIED		a4ede17eb11f
-N	sym:main::v092_worker_packet_bounded_and_scoped	symbol	src/main.rs:L4977	src/main.rs:L4977		VERIFIED		21b4ec03ecf1
-N	sym:main::v093_receipt_non_git_imports_proof_surface_and_sync_drift	symbol	src/main.rs:L4996	src/main.rs:L4996		VERIFIED		e2772d1f262d
-N	sym:main::verify_quote_in_graph	symbol	src/main.rs:L1484	src/main.rs:L1484		VERIFIED		0a1872eef749
-N	sym:main::walk	symbol	src/main.rs:L923	src/main.rs:L923		VERIFIED		256ca94f3334
-N	sym:main::walk_code_files	symbol	src/main.rs:L1553	src/main.rs:L1553		VERIFIED		b2974712d4f6
-N	sym:main::window_hash	symbol	src/main.rs:L95	src/main.rs:L95		VERIFIED		1b20bc6c441b
-N	sym:onto_mcp::handle_tool_call	symbol	onto_mcp.py:L134	onto_mcp.py:L134		VERIFIED		fcbdb3b41163
-N	sym:onto_mcp::main	symbol	onto_mcp.py:L310	onto_mcp.py:L310		VERIFIED		e1d232d812f5
-N	sym:onto_mcp::resolve_state	symbol	onto_mcp.py:L28	onto_mcp.py:L28		VERIFIED		99d73ce27fff
-N	sym:onto_mcp::run_oracle	symbol	onto_mcp.py:L37	onto_mcp.py:L37		VERIFIED		b7c4c7ca33be
-N	sym:onto_mcp::write_msg	symbol	onto_mcp.py:L305	onto_mcp.py:L305		VERIFIED		0633300efa45
-N	sym:store::Anchor	symbol	src/store.rs:L129	src/store.rs:L129		VERIFIED		4d45dab2c0b3
-N	sym:store::Edge	symbol	src/store.rs:L149	src/store.rs:L149		VERIFIED		7e2423cc9a87
-N	sym:store::Node	symbol	src/store.rs:L137	src/store.rs:L137		VERIFIED		3c89747bd4ba
-N	sym:store::OntologyGraph	symbol	src/store.rs:L164	src/store.rs:L164		VERIFIED		5c5010948e27
-N	sym:store::SearchLog	symbol	src/store.rs:L158	src/store.rs:L158		VERIFIED		1c3949bd8d9a
-N	sym:store::VaultLock	symbol	src/store.rs:L48	src/store.rs:L48		VERIFIED		6e1ee7f89f73
-N	sym:store::acquire	symbol	src/store.rs:L56	src/store.rs:L56		VERIFIED		e097fe680a89
-N	sym:store::acquire_with_timeout	symbol	src/store.rs:L60	src/store.rs:L60		VERIFIED		d0f682161d7f
-N	sym:store::drop	symbol	src/store.rs:L120	src/store.rs:L120		VERIFIED		d967763edf76
-N	sym:store::esc	symbol	src/store.rs:L172	src/store.rs:L172		VERIFIED		2dc110d99ffc
-N	sym:store::flock	symbol	src/store.rs:L24	src/store.rs:L24		VERIFIED		553dfb882d26
-N	sym:store::load_strict	symbol	src/store.rs:L205	src/store.rs:L205		VERIFIED		6367005f4f23
-N	sym:store::save	symbol	src/store.rs:L277	src/store.rs:L277		VERIFIED		d1299cb47991
-N	sym:store::try_lock_exclusive	symbol	src/store.rs:L27	src/store.rs:L27		VERIFIED		7ed44f3fb061
-N	sym:store::unesc	symbol	src/store.rs:L179	src/store.rs:L179		VERIFIED		438df4060aa7
-N	sym:store::unlock	symbol	src/store.rs:L40	src/store.rs:L40		VERIFIED		9fc0222acafe
-N	sync:main:L1525	sync_site	[cond/event] let _ = child.wait();	src/main.rs:L1525		VERIFIED		93b58c1d2033
-N	sync:store:L11	sync_site	[atomic] static TMP_SEQ: AtomicU64 = AtomicU64::new(1);	src/store.rs:L11		VERIFIED		9dad127cd338
-N	sync:store:L110	sync_site	[lock] .create_new(true)	src/store.rs:L110		VERIFIED		7b45c9ce8877
-N	sync:store:L323	sync_site	[atomic] let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);	src/store.rs:L323		VERIFIED		aaf58a348f15
-N	sync:store:L332	sync_site	[lock] opts.write(true).create_new(true);	src/store.rs:L332		VERIFIED		cbfb6af9cbc8
-E	file:src/main.rs	imports	file:src/calendar.rs	src/main.rs:L8	
-E	file:src/main.rs	imports	file:src/store.rs	src/main.rs:L9	
-E	sym:lib::days_in_month	calls	sym:lib::is_leap_year	anneal_proof/lib.rs:L19	
-E	sym:onto_mcp::run_oracle	calls	sym:main::run	onto_mcp.py:L40	
-E	sym:onto_mcp::handle_tool_call	calls	sym:onto_mcp::resolve_state	onto_mcp.py:L136	
-E	sym:onto_mcp::handle_tool_call	calls	sym:main::run	onto_mcp.py:L201	
-E	sym:onto_mcp::handle_tool_call	calls	sym:onto_mcp::run_oracle	onto_mcp.py:L300	
-E	sym:onto_mcp::main	calls	sym:onto_mcp::write_msg	onto_mcp.py:L352	
-E	sym:onto_mcp::main	calls	sym:onto_mcp::handle_tool_call	onto_mcp.py:L342	
-E	sym:onto_mcp::main	calls	sym:main::main	onto_mcp.py:L360	ambiguous(2 defs)
-E	sym:calendar::parse	calls	sym:lib::days_in_month	src/calendar.rs:L32	ambiguous(2 defs)
-E	sym:calendar::parse	calls	sym:calendar::days_in_month	src/calendar.rs:L32	ambiguous(2 defs)
-E	sym:calendar::add_days	calls	sym:calendar::from_days	src/calendar.rs:L72	
-E	sym:calendar::add_days	calls	sym:calendar::to_days	src/calendar.rs:L72	
-E	sym:calendar::add_months	calls	sym:lib::days_in_month	src/calendar.rs:L86	ambiguous(2 defs)
-E	sym:calendar::add_months	calls	sym:calendar::days_in_month	src/calendar.rs:L86	ambiguous(2 defs)
-E	sym:calendar::weekday	calls	sym:calendar::to_days	src/calendar.rs:L92	
-E	sym:calendar::weekday_name	calls	sym:calendar::weekday	src/calendar.rs:L96	
-E	sym:calendar::days_in_month	calls	sym:calendar::is_leap	src/calendar.rs:L112	
-E	sym:calendar::resolve_relative	calls	sym:calendar::add_days	src/calendar.rs:L221	
-E	sym:calendar::resolve_relative	calls	sym:calendar::parse	src/calendar.rs:L177	
-E	sym:calendar::resolve_relative	calls	sym:calendar::parse_weekday	src/calendar.rs:L197	
-E	sym:calendar::resolve_relative	calls	sym:calendar::weekday	src/calendar.rs:L198	
-E	sym:calendar::resolve_relative	calls	sym:calendar::weekday_name	src/calendar.rs:L202	
-E	sym:calendar::resolve_relative	calls	sym:calendar::fmt_iso	src/calendar.rs:L187	
-E	sym:calendar::resolve_relative	calls	sym:calendar::add_months	src/calendar.rs:L224	
-E	sym:calendar::resolve_relative	calls	sym:calendar::parse_small_num	src/calendar.rs:L206	
-E	sym:calendar::resolve_relative	calls	sym:calendar::parse_month	src/calendar.rs:L231	
-E	sym:calendar::resolve_relative	calls	sym:lib::days_in_month	src/calendar.rs:L240	ambiguous(2 defs)
-E	sym:calendar::resolve_relative	calls	sym:calendar::days_in_month	src/calendar.rs:L240	ambiguous(2 defs)
-E	sym:main::window_hash	calls	sym:main::fnv1a_12	src/main.rs:L100	
-E	sym:main::hash_matches_line	calls	sym:main::fnv1a_12	src/main.rs:L120	
-E	sym:main::parse_header_line	calls	sym:calendar::parse	src/main.rs:L136	
-E	sym:main::parse_header_line	calls	sym:calendar::fmt_iso	src/main.rs:L136	
-E	sym:main::resolve_symbol_anchor	calls	sym:main::resolve_anchor	src/main.rs:L203	
-E	sym:main::resolve_symbol_anchor	calls	sym:main::parse_line_anchor	src/main.rs:L200	
-E	sym:main::json_str_arr	calls	sym:main::json_esc	src/main.rs:L241	
-E	sym:main::format_receipt_json	calls	sym:main::is_raw_code_node	src/main.rs:L250	
-E	sym:main::format_receipt_json	calls	sym:main::json_esc	src/main.rs:L301	
-E	sym:main::format_receipt_json	calls	sym:main::json_str_arr	src/main.rs:L307	
-E	sym:main::cmd_draft	calls	sym:main::parse_line_anchor	src/main.rs:L355	
-E	sym:main::cmd_draft	calls	sym:main::anchor_file_path	src/main.rs:L375	
-E	sym:main::refresh_working_anchors	calls	sym:main::is_raw_code_node	src/main.rs:L425	
-E	sym:main::refresh_working_anchors	calls	sym:main::parse_line_anchor	src/main.rs:L434	
-E	sym:main::refresh_working_anchors	calls	sym:main::resolve_anchor	src/main.rs:L435	
-E	sym:main::refresh_working_anchors	calls	sym:main::anchor_file_path	src/main.rs:L435	
-E	sym:main::refresh_working_anchors	calls	sym:main::hash_matches_line	src/main.rs:L458	
-E	sym:main::cmd_ingest_bank	calls	sym:main::parse_header_line	src/main.rs:L581	
-E	sym:main::first_ident	calls	sym:main::is_ident_char	src/main.rs:L617	
-E	sym:main::extract_symbol	calls	sym:main::first_ident	src/main.rs:L741	
-E	sym:main::extract_symbol	calls	sym:main::is_ident_char	src/main.rs:L724	
-E	sym:main::extract_symbol	calls	sym:main::is_common_kw	src/main.rs:L729	
-E	sym:main::detect_sync_tag	calls	sym:main::strip_quoted_literals	src/main.rs:L777	
-E	sym:main::detect_sync_tag	calls	sym:store::unlock	src/main.rs:L780	
-E	sym:main::detect_sync_tag	calls	sym:store::acquire	src/main.rs:L781	
-E	sym:main::extract_called_sites	calls	sym:main::strip_line_comment	src/main.rs:L855	
-E	sym:main::extract_called_sites	calls	sym:main::is_common_kw	src/main.rs:L884	
-E	sym:main::walk	calls	sym:main::is_skip_dir	src/main.rs:L1559	
-E	sym:main::walk	calls	sym:main::is_code_ext	src/main.rs:L1563	
-E	sym:main::walk	calls	sym:main::is_raw_code_node	src/main.rs:L948	
-E	sym:main::walk	calls	sym:main::is_raw_code_edge	src/main.rs:L949	
-E	sym:main::walk	calls	sym:main::push_unique_edge	src/main.rs:L1287	
-E	sym:main::walk	calls	sym:main::first_ident	src/main.rs:L1157	
-E	sym:main::walk	calls	sym:main::detect_sync_tag	src/main.rs:L1084	
-E	sym:main::walk	calls	sym:main::fnv1a_12	src/main.rs:L1134	
-E	sym:main::walk	calls	sym:main::extract_symbol	src/main.rs:L1162	
-E	sym:main::walk	calls	sym:main::strip_line_comment	src/main.rs:L1176	
-E	sym:main::walk	calls	sym:main::dispatch	src/main.rs:L1195	
-E	sym:main::walk	calls	sym:main::extract_called_sites	src/main.rs:L1246	
-E	sym:main::walk	calls	sym:main::save_baseline_if_absent	src/main.rs:L1298	
-E	sym:main::walk	calls	sym:main::refresh_working_anchors	src/main.rs:L1299	
-E	sym:main::cmd_find	calls	sym:main::read_anchor_slice	src/main.rs:L1382	
-E	sym:main::cmd_find	calls	sym:main::detect_speaker_role	src/main.rs:L1387	
-E	sym:main::cmd_find	calls	sym:main::contains_term	src/main.rs:L1395	
-E	sym:main::cmd_find	calls	sym:main::centered_excerpt	src/main.rs:L1401	
-E	sym:main::cmd_show	calls	sym:main::resolve_anchor	src/main.rs:L1432	
-E	sym:main::cmd_show	calls	sym:main::read_anchor_slice	src/main.rs:L1433	
-E	sym:main::cmd_show	calls	sym:calendar::parse	src/main.rs:L1437	
-E	sym:main::cmd_show	calls	sym:main::detect_speaker_role	src/main.rs:L1451	
-E	sym:main::verify_quote_in_graph	calls	sym:main::norm_ws_lower	src/main.rs:L1499	
-E	sym:main::verify_quote_in_graph	calls	sym:main::resolve_anchor	src/main.rs:L1489	
-E	sym:main::verify_quote_in_graph	calls	sym:main::read_anchor_slice	src/main.rs:L1498	
-E	sym:main::scan_repo_surface	calls	sym:main::walk_code_files	src/main.rs:L1594	
-E	sym:main::scan_repo_surface	calls	sym:main::is_test_path	src/main.rs:L1605	
-E	sym:main::scan_repo_surface	calls	sym:main::detect_sync_tag	src/main.rs:L1613	
-E	sym:main::scan_repo_surface	calls	sym:main::first_ident	src/main.rs:L1619	
-E	sym:main::diff_repo_surface	calls	sym:main::scan_repo_surface	src/main.rs:L1690	
-E	sym:main::save_baseline_if_absent	calls	sym:main::scan_repo_surface	src/main.rs:L1751	
-E	sym:main::save_baseline_if_absent	calls	sym:main::infer_repo_dir	src/main.rs:L1762	
-E	sym:main::cmd_ingest_graph	calls	sym:main::is_raw_code_node	src/main.rs:L1795	
-E	sym:main::cmd_ingest_graph	calls	sym:main::is_raw_code_edge	src/main.rs:L1796	
-E	sym:main::cmd_ingest_graph	calls	sym:main::push_unique_edge	src/main.rs:L1823	
-E	sym:main::cmd_ingest_graph	calls	sym:main::save_baseline_if_absent	src/main.rs:L1838	
-E	sym:main::cmd_ingest_graph	calls	sym:main::refresh_working_anchors	src/main.rs:L1839	
-E	sym:main::cmd_mutate	calls	sym:main::resolve_anchor	src/main.rs:L1855	
-E	sym:main::cmd_mutate	calls	sym:main::run_with_timeout	src/main.rs:L1909	
-E	sym:main::drop	calls	sym:main::run_with_timeout	src/main.rs:L1957	
-E	sym:main::drop	calls	sym:main::window_hash	src/main.rs:L1968	
-E	sym:main::cmd_prove_quiet	calls	sym:main::run_with_timeout	src/main.rs:L2040	
-E	sym:main::cmd_prove_quiet	calls	sym:main::is_raw_code_node	src/main.rs:L2114	
-E	sym:main::cmd_prove_quiet	calls	sym:main::fnv1a_12	src/main.rs:L2152	
-E	sym:main::cmd_prove_quiet	calls	sym:main::push_unique_edge	src/main.rs:L2170	
-E	sym:main::cmd_prove	calls	sym:main::cmd_prove_quiet	src/main.rs:L2215	
-E	sym:main::cmd_export_vault	calls	sym:main::is_raw_code_node	src/main.rs:L2221	
-E	sym:main::cmd_export_vault	calls	sym:main::is_raw_code_edge	src/main.rs:L2235	
-E	sym:main::compute_target_hash	calls	sym:main::parse_line_anchor	src/main.rs:L2271	
-E	sym:main::compute_target_hash	calls	sym:main::resolve_anchor	src/main.rs:L2274	
-E	sym:main::compute_target_hash	calls	sym:main::read_anchor_slice	src/main.rs:L2275	
-E	sym:main::compute_target_hash	calls	sym:main::fnv1a_12	src/main.rs:L2282	
-E	sym:main::cmd_kv_attach	calls	sym:main::compute_target_hash	src/main.rs:L2289	
-E	sym:main::infer_repo_dir	calls	sym:main::anchor_file_path	src/main.rs:L2313	
-E	sym:main::compute_receipt	calls	sym:main::is_raw_code_node	src/main.rs:L2449	
-E	sym:main::compute_receipt	calls	sym:main::fnv1a_12	src/main.rs:L2452	
-E	sym:main::compute_receipt	calls	sym:main::parse_line_anchor	src/main.rs:L2456	
-E	sym:main::compute_receipt	calls	sym:main::infer_repo_dir	src/main.rs:L2461	
-E	sym:main::compute_receipt	calls	sym:main::diff_repo_surface	src/main.rs:L2512	
-E	sym:main::compute_receipt	calls	sym:main::is_test_path	src/main.rs:L2514	
-E	sym:main::format_worker_packet	calls	sym:main::is_raw_code_node	src/main.rs:L2622	
-E	sym:main::format_worker_packet	calls	sym:main::parse_line_anchor	src/main.rs:L2683	
-E	sym:main::format_worker_packet	calls	sym:main::resolve_anchor	src/main.rs:L2685	
-E	sym:main::format_worker_packet	calls	sym:calendar::parse	src/main.rs:L2698	
-E	sym:main::format_worker_packet	calls	sym:main::compute_target_hash	src/main.rs:L2699	
-E	sym:main::cmd_query	calls	sym:main::cmd_draft	src/main.rs:L2729	
-E	sym:main::cmd_query	calls	sym:calendar::parse	src/main.rs:L3599	
-E	sym:main::cmd_query	calls	sym:main::format_worker_packet	src/main.rs:L2739	
-E	sym:main::cmd_query	calls	sym:main::refresh_working_anchors	src/main.rs:L3016	
-E	sym:main::cmd_query	calls	sym:main::compute_receipt	src/main.rs:L3056	
-E	sym:main::cmd_query	calls	sym:main::format_receipt_json	src/main.rs:L2750	
-E	sym:main::cmd_query	calls	sym:main::infer_repo_dir	src/main.rs:L2753	
-E	sym:main::cmd_query	calls	sym:main::parse_line_anchor	src/main.rs:L3466	
-E	sym:main::cmd_query	calls	sym:main::resolve_anchor	src/main.rs:L3467	
-E	sym:main::cmd_query	calls	sym:main::compute_target_hash	src/main.rs:L2851	
-E	sym:main::cmd_query	calls	sym:main::matches_pipe_filter	src/main.rs:L2916	
-E	sym:main::cmd_query	calls	sym:main::is_raw_code_node	src/main.rs:L3384	
-E	sym:main::cmd_query	calls	sym:main::is_raw_code_edge	src/main.rs:L3344	
-E	sym:main::cmd_query	calls	sym:main::diff_repo_surface	src/main.rs:L3041	
-E	sym:main::cmd_query	calls	sym:calendar::to_days	src/main.rs:L3172	
-E	sym:main::cmd_query	calls	sym:calendar::fmt_iso	src/main.rs:L3178	
-E	sym:main::cmd_query	calls	sym:calendar::weekday_name	src/main.rs:L3179	
-E	sym:main::cmd_query	calls	sym:main::is_test_path	src/main.rs:L3663	
-E	sym:main::cmd_query	calls	sym:main::anchor_file_path	src/main.rs:L3653	
-E	sym:main::cmd_query	calls	sym:main::fnv1a_12	src/main.rs:L3643	
-E	sym:main::cmd_query	calls	sym:main::print_research_surface	src/main.rs:L3676	
-E	sym:main::main	calls	sym:main::run	src/main.rs:L3687	
-E	sym:main::cmd_dsl	calls	sym:main::strip_quoted_literals	src/main.rs:L3706	
-E	sym:main::cmd_dsl	calls	sym:main::push_unique_edge	src/main.rs:L3715	
-E	sym:main::cmd_dsl	calls	sym:main::dispatch	src/main.rs:L3793	
-E	sym:main::cmd_dsl	calls	sym:main::cmd_draft	src/main.rs:L3786	
-E	sym:main::print_research_surface	calls	sym:main::parse_line_anchor	src/main.rs:L3835	
-E	sym:main::run	calls	sym:main::usage	src/main.rs:L3880	
-E	sym:main::run	calls	sym:store::acquire	src/main.rs:L3919	
-E	sym:main::run	calls	sym:store::load_strict	src/main.rs:L3922	
-E	sym:main::run	calls	sym:main::dispatch	src/main.rs:L3936	
-E	sym:main::run	calls	sym:store::save	src/main.rs:L3939	
-E	sym:main::dispatch	calls	sym:main::usage	src/main.rs:L3969	
-E	sym:main::dispatch	calls	sym:main::cmd_ingest_bank	src/main.rs:L4356	
-E	sym:main::dispatch	calls	sym:main::cmd_ingest_code	src/main.rs:L4379	
-E	sym:main::dispatch	calls	sym:main::print_research_surface	src/main.rs:L4018	
-E	sym:main::dispatch	calls	sym:calendar::parse	src/main.rs:L4692	
-E	sym:main::dispatch	calls	sym:main::cmd_find	src/main.rs:L4454	
-E	sym:main::dispatch	calls	sym:main::format_worker_packet	src/main.rs:L4069	
-E	sym:main::dispatch	calls	sym:main::cmd_query	src/main.rs:L4703	
-E	sym:main::dispatch	calls	sym:main::cmd_dsl	src/main.rs:L4336	
-E	sym:main::dispatch	calls	sym:main::detect_competing_gpu_procs	src/main.rs:L4126	
-E	sym:main::dispatch	calls	sym:main::run_with_timeout	src/main.rs:L4144	
-E	sym:main::dispatch	calls	sym:main::parse_line_spec	src/main.rs:L4179	
-E	sym:main::dispatch	calls	sym:main::cmd_mutate	src/main.rs:L4428	
-E	sym:main::dispatch	calls	sym:main::cmd_prove_quiet	src/main.rs:L4193	
-E	sym:main::dispatch	calls	sym:main::refresh_working_anchors	src/main.rs:L4209	
-E	sym:main::dispatch	calls	sym:main::is_raw_code_node	src/main.rs:L4312	
-E	sym:main::dispatch	calls	sym:main::is_raw_code_edge	src/main.rs:L4313	
-E	sym:main::dispatch	calls	sym:main::parse_line_anchor	src/main.rs:L4507	
-E	sym:main::dispatch	calls	sym:main::cmd_prove	src/main.rs:L4684	
-E	sym:main::dispatch	calls	sym:main::cmd_kv_attach	src/main.rs:L4307	
-E	sym:main::dispatch	calls	sym:main::split_shell_words	src/main.rs:L4346	
-E	sym:main::dispatch	calls	sym:main::parse_header_line	src/main.rs:L4363	
-E	sym:main::dispatch	calls	sym:main::cmd_ingest_graph	src/main.rs:L4374	
-E	sym:main::dispatch	calls	sym:main::cmd_export_vault	src/main.rs:L4433	
-E	sym:main::dispatch	calls	sym:main::cmd_show	src/main.rs:L4469	
-E	sym:main::dispatch	calls	sym:main::verify_quote_in_graph	src/main.rs:L4545	
-E	sym:main::dispatch	calls	sym:main::resolve_symbol_anchor	src/main.rs:L4503	
-E	sym:main::dispatch	calls	sym:main::resolve_anchor	src/main.rs:L4571	
-E	sym:main::dispatch	calls	sym:main::anchor_file_path	src/main.rs:L4572	
-E	sym:main::dispatch	calls	sym:main::window_hash	src/main.rs:L4531	
-E	sym:main::dispatch	calls	sym:main::fnv1a_12	src/main.rs:L4573	
-E	sym:main::dispatch	calls	sym:calendar::fmt_iso	src/main.rs:L4697	
-E	sym:main::dispatch	calls	sym:main::infer_repo_dir	src/main.rs:L4575	
-E	sym:main::dispatch	calls	sym:main::push_unique_edge	src/main.rs:L4623	
-E	sym:main::dispatch	calls	sym:calendar::to_days	src/main.rs:L4695	
-E	sym:main::dispatch	calls	sym:calendar::weekday_name	src/main.rs:L4647	
-E	sym:main::dispatch	calls	sym:calendar::resolve_relative	src/main.rs:L4646	
-E	sym:main::calendar_exact_deltas_and_relative_dates	calls	sym:calendar::parse	src/main.rs:L4727	
-E	sym:main::calendar_exact_deltas_and_relative_dates	calls	sym:calendar::fmt_iso	src/main.rs:L4725	
-E	sym:main::calendar_exact_deltas_and_relative_dates	calls	sym:calendar::weekday_name	src/main.rs:L4721	
-E	sym:main::calendar_exact_deltas_and_relative_dates	calls	sym:calendar::resolve_relative	src/main.rs:L4724	
-E	sym:main::calendar_exact_deltas_and_relative_dates	calls	sym:calendar::to_days	src/main.rs:L4728	
-E	sym:main::header_parser_handles_nested_weekday_parens	calls	sym:main::parse_header_line	src/main.rs:L4733	
-E	sym:main::v05_staleness_relocation_shared_proof_and_qualified_calls	calls	sym:main::cmd_ingest_code	src/main.rs:L4776	
-E	sym:main::v05_staleness_relocation_shared_proof_and_qualified_calls	calls	sym:main::dispatch	src/main.rs:L4761	
-E	sym:main::v05_staleness_relocation_shared_proof_and_qualified_calls	calls	sym:main::cmd_prove	src/main.rs:L4765	
-E	sym:main::v05_staleness_relocation_shared_proof_and_qualified_calls	calls	sym:main::cmd_export_vault	src/main.rs:L4784	
-E	sym:main::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:main::cmd_ingest_graph	src/main.rs:L4808	
-E	sym:main::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:main::dispatch	src/main.rs:L4859	
-E	sym:main::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:main::cmd_prove	src/main.rs:L4824	
-E	sym:main::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:main::cmd_mutate	src/main.rs:L4845	
-E	sym:main::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:main::cmd_dsl	src/main.rs:L4854	
-E	sym:main::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:main::cmd_kv_attach	src/main.rs:L4866	
-E	sym:main::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:main::compute_target_hash	src/main.rs:L4870	
-E	sym:main::v091_verification_receipt_taint_and_surface	calls	sym:main::dispatch	src/main.rs:L4879	
-E	sym:main::v091_verification_receipt_taint_and_surface	calls	sym:main::compute_receipt	src/main.rs:L4901	
-E	sym:main::v091_verification_receipt_taint_and_surface	calls	sym:main::cmd_prove	src/main.rs:L4888	
-E	sym:main::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels	calls	sym:main::run	src/main.rs:L4912	
-E	sym:main::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels	calls	sym:main::dispatch	src/main.rs:L4966	
-E	sym:main::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels	calls	sym:main::compute_receipt	src/main.rs:L4953	
-E	sym:main::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels	calls	sym:main::cmd_find	src/main.rs:L4960	
-E	sym:main::v092_worker_packet_bounded_and_scoped	calls	sym:main::dispatch	src/main.rs:L4983	
-E	sym:main::v092_worker_packet_bounded_and_scoped	calls	sym:main::format_worker_packet	src/main.rs:L4984	
-E	sym:main::v093_receipt_non_git_imports_proof_surface_and_sync_drift	calls	sym:main::cmd_ingest_code	src/main.rs:L5008	
-E	sym:main::v093_receipt_non_git_imports_proof_surface_and_sync_drift	calls	sym:main::cmd_prove	src/main.rs:L5012	
-E	sym:main::v093_receipt_non_git_imports_proof_surface_and_sync_drift	calls	sym:main::compute_receipt	src/main.rs:L5017	
-E	sym:main::v0100_lean_four_verb_api_init_ask_note_check	calls	sym:main::run	src/main.rs:L5032	
-E	sym:main::v0100_lean_four_verb_api_init_ask_note_check	calls	sym:main::dispatch	src/main.rs:L5045	
-E	sym:main::v0100_lean_four_verb_api_init_ask_note_check	calls	sym:main::compute_receipt	src/main.rs:L5050	
-E	sym:main::v0101_store_roundtrip_and_vault_lock_mutation_guard	calls	sym:store::acquire_with_timeout	src/main.rs:L5072	
-E	sym:main::v0101_store_roundtrip_and_vault_lock_mutation_guard	calls	sym:store::save	src/main.rs:L5086	
-E	sym:main::v0101_store_roundtrip_and_vault_lock_mutation_guard	calls	sym:store::load_strict	src/main.rs:L5102	
-E	sym:main::v0101_store_roundtrip_and_vault_lock_mutation_guard	calls	sym:store::acquire	src/main.rs:L5108	
-E	sym:main::v0103_metal_pso_dispatch_comment_strip_quoted_dsl_and_assumption_resolve	calls	sym:main::dispatch	src/main.rs:L5141	
-E	sym:main::v0103_metal_pso_dispatch_comment_strip_quoted_dsl_and_assumption_resolve	calls	sym:main::compute_receipt	src/main.rs:L5145	
-E	sym:main::v0111_under_the_hood_sync_taint_and_gpu_dispatch_meta	calls	sym:main::dispatch	src/main.rs:L5182	
-E	sym:main::v0111_under_the_hood_sync_taint_and_gpu_dispatch_meta	calls	sym:main::compute_receipt	src/main.rs:L5183	
-E	sym:main::v0114_self_proof_init_root_status_assumptions_and_lock	calls	sym:main::run	src/main.rs:L5195	
-E	sym:main::v0114_self_proof_init_root_status_assumptions_and_lock	calls	sym:main::dispatch	src/main.rs:L5212	
-E	sym:main::v0114_self_proof_init_root_status_assumptions_and_lock	calls	sym:main::compute_receipt	src/main.rs:L5205	
-E	sym:main::v0114_self_proof_init_root_status_assumptions_and_lock	calls	sym:store::acquire_with_timeout	src/main.rs:L5224	
-E	sym:main::v0115_plan_lock_hotspot_and_diff_surface	calls	sym:main::run	src/main.rs:L5242	
-E	sym:main::v0115_plan_lock_hotspot_and_diff_surface	calls	sym:main::dispatch	src/main.rs:L5250	
-E	sym:main::v0116_plan_topological_waves_and_depends_on	calls	sym:main::dispatch	src/main.rs:L5276	
-E	sym:main::v0117_p0_honesty_lattice_and_three_blind_spots	calls	sym:main::compute_receipt	src/main.rs:L5311	
-E	sym:main::v0117_p0_honesty_lattice_and_three_blind_spots	calls	sym:main::dispatch	src/main.rs:L5310	
-E	sym:main::v0119_dx_symbol_anchor_json_receipt_and_draft_scaffold	calls	sym:main::dispatch	src/main.rs:L5370	
-E	sym:main::v0119_dx_symbol_anchor_json_receipt_and_draft_scaffold	calls	sym:main::compute_receipt	src/main.rs:L5357	
-E	sym:main::v0119_dx_symbol_anchor_json_receipt_and_draft_scaffold	calls	sym:main::format_receipt_json	src/main.rs:L5343	
-E	sym:main::v0119_dx_symbol_anchor_json_receipt_and_draft_scaffold	calls	sym:calendar::add_days	src/main.rs:L5364	
-E	sym:main::v0119_dx_symbol_anchor_json_receipt_and_draft_scaffold	calls	sym:calendar::add_months	src/main.rs:L5365	
-E	sym:store::try_lock_exclusive	calls	sym:store::flock	src/store.rs:L29	
-E	sym:store::unlock	calls	sym:store::flock	src/store.rs:L42	
-E	sym:store::acquire	calls	sym:store::acquire_with_timeout	src/store.rs:L57	
-E	sym:store::acquire_with_timeout	calls	sym:store::try_lock_exclusive	src/store.rs:L82	
-E	sym:store::drop	calls	sym:store::unlock	src/store.rs:L123	
-E	sym:store::load_strict	calls	sym:store::unesc	src/store.rs:L260	
-E	sym:store::save	calls	sym:store::esc	src/store.rs:L320	
+A	onto-oracle-core/src/calendar.rs			/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle-core/src/calendar.rs
+A	onto-oracle-core/src/engine.rs			/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle-core/src/engine.rs
+A	onto-oracle-core/src/lib.rs			/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle-core/src/lib.rs
+A	onto-oracle-core/src/store.rs			/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle-core/src/store.rs
+A	onto-oracle/anneal_proof/lib.rs			/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/anneal_proof/lib.rs
+A	onto-oracle/onto_mcp.py			/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/onto_mcp.py
+A	onto-oracle/src/main.rs			/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/src/main.rs
+A	onto-oracle/tests/cli_library_equivalence.rs			/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/tests/cli_library_equivalence.rs
+N	inv_b1_core_extract	invariant	onto-oracle-core exposes zero-dep Oracle + SourceView + PlanSlice + ReceiptReport + exact token-budgeted packets with atomic DSL/refresh rollback; onto-oracle CLI is a thin 4-verb wrapper matching library output 1:1	onto-oracle-core/src/lib.rs:L172		TESTED_DYNAMIC	via=proof:suite	7823d229835c:f4a62165545f
+N	inv_calendar_overflow	invariant	Date::from_days (i128) and Date::add_months (i64) saturate full date at i32::MAX/MIN; is_leap/days_in_month machine-verified in anneal_proof/	onto-oracle-core/src/calendar.rs:L51		TESTED_DYNAMIC	via=proof:suite	160110fb77b0:97115d37d789
+N	inv_fail_closed_lock	invariant	VaultLock uses fail-closed POSIX flock on stable sidecar .lock inode; returns Err on contention/unwritable path	onto-oracle-core/src/store.rs:L60		TESTED_DYNAMIC	via=proof:suite	d0f682161d7f:49cccd7c70be
+N	inv_honesty_lattice	invariant	check --cmd records TESTED_DYNAMIC -> VERDICT: UNKNOWN + UNKNOWN_SURFACES (never false UNTAINTED); unscoped check creates proof:* node; machine-verified 3/3 0 sorry via google/anneal Lean 4 in anneal_proof/	onto-oracle-core/src/engine.rs:L2553		TESTED_DYNAMIC	via=proof:suite	6dcbdf03bf0f:bfdce348f6f9
+N	inv_mutate_baseline	invariant	cmd_mutate verifies baseline passes before mutating, uses canonical slug IDs, disarms restore guard after write, separates timeout from kill	onto-oracle-core/src/engine.rs:L2021		TESTED_DYNAMIC	via=proof:suite	17b071fef730:d476531f73aa
+N	inv_readonly_ask	invariant	ask/query/status commands never acquire write lock or save vault to disk	onto-oracle-core/src/engine.rs:L4254		TESTED_DYNAMIC	via=proof:suite	8e216f1b304a:e0e718398d27
+N	inv_strict_load	invariant	OntologyGraph::load_strict returns Ok(default) only on NotFound and line-numbered Err on malformed vault; save uses exclusive create_new + sync_all + rename	onto-oracle-core/src/store.rs:L205		TESTED_DYNAMIC	via=proof:suite	6367005f4f23:8a52f2f6f8f7
+N	p_anneal_proof	plan	anneal_proof/ preserves machine-verified Google cargo-anneal Lean 4 specs, proofs, and sealed receipt (3/3, 0 sorry)	onto-oracle/anneal_proof/lib.rs:L1		ANCHORED_LINE		707932641ba5:0aaf22d82875
+N	p_b1_cli	plan	onto-oracle/src/main.rs delegates all 4 verbs to onto_oracle_core::run_cli and passes cli_library_equivalence tests	onto-oracle/src/main.rs:L3		ANCHORED_LINE		f6a52c781d48:c8fa6b0663bc
+N	proof:suite	proof	cargo test --manifest-path /Users/tima/erisinky-wt/exp-lab/crates/onto-oracle-co => running 2 tests | .. | test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s	cmd		TESTED_DYNAMIC	targets=inv_honesty_lattice,inv_fail_closed_lock,inv_strict_load,inv_readonly_ask,inv_mutate_baseline,inv_calendar_overflow,inv_b1_core_extract	098e679ba15d
+N	sym:calendar::Date	symbol	onto-oracle-core/src/calendar.rs:L4	onto-oracle-core/src/calendar.rs:L4		VERIFIED		be08be59a026
+N	sym:calendar::add_days	symbol	onto-oracle-core/src/calendar.rs:L71	onto-oracle-core/src/calendar.rs:L71		VERIFIED		abafb82600ab
+N	sym:calendar::add_months	symbol	onto-oracle-core/src/calendar.rs:L75	onto-oracle-core/src/calendar.rs:L75		VERIFIED		b17cf86d9cda
+N	sym:calendar::days_in_month	symbol	onto-oracle-core/src/calendar.rs:L108	onto-oracle-core/src/calendar.rs:L108		VERIFIED		aec9a4df9f97
+N	sym:calendar::fmt_iso	symbol	onto-oracle-core/src/calendar.rs:L99	onto-oracle-core/src/calendar.rs:L99		VERIFIED		aefa8e5116b9
+N	sym:calendar::from_days	symbol	onto-oracle-core/src/calendar.rs:L51	onto-oracle-core/src/calendar.rs:L51		VERIFIED		160110fb77b0
+N	sym:calendar::is_leap	symbol	onto-oracle-core/src/calendar.rs:L104	onto-oracle-core/src/calendar.rs:L104		VERIFIED		25fa64453737
+N	sym:calendar::parse	symbol	onto-oracle-core/src/calendar.rs:L11	onto-oracle-core/src/calendar.rs:L11		VERIFIED		67270263a32d
+N	sym:calendar::parse_month	symbol	onto-oracle-core/src/calendar.rs:L129	onto-oracle-core/src/calendar.rs:L129		VERIFIED		0d12585b5351
+N	sym:calendar::parse_small_num	symbol	onto-oracle-core/src/calendar.rs:L140	onto-oracle-core/src/calendar.rs:L140		VERIFIED		410d6cf52536
+N	sym:calendar::parse_weekday	symbol	onto-oracle-core/src/calendar.rs:L117	onto-oracle-core/src/calendar.rs:L117		VERIFIED		054bdfd9f3b9
+N	sym:calendar::resolve_relative	symbol	onto-oracle-core/src/calendar.rs:L166	onto-oracle-core/src/calendar.rs:L166		VERIFIED		59852a17d11c
+N	sym:calendar::to_days	symbol	onto-oracle-core/src/calendar.rs:L41	onto-oracle-core/src/calendar.rs:L41		VERIFIED		461c4316f723
+N	sym:calendar::weekday	symbol	onto-oracle-core/src/calendar.rs:L91	onto-oracle-core/src/calendar.rs:L91		VERIFIED		d54e8707981d
+N	sym:calendar::weekday_name	symbol	onto-oracle-core/src/calendar.rs:L95	onto-oracle-core/src/calendar.rs:L95		VERIFIED		f93ed64db787
+N	sym:cli_library_equivalence::bin	symbol	onto-oracle/tests/cli_library_equivalence.rs:L6	onto-oracle/tests/cli_library_equivalence.rs:L6		VERIFIED		453a98389755
+N	sym:cli_library_equivalence::cli_and_library_produce_equivalent_packets_dags_and_receipts_including_after_edits	symbol	onto-oracle/tests/cli_library_equivalence.rs:L11	onto-oracle/tests/cli_library_equivalence.rs:L11		VERIFIED		2f53a347fe82
+N	sym:cli_library_equivalence::cycle_with_downstream_dependent_stays_blocked_in_plan_dag	symbol	onto-oracle/tests/cli_library_equivalence.rs:L120	onto-oracle/tests/cli_library_equivalence.rs:L120		VERIFIED		141043318b8e
+N	sym:engine::FileRestoreGuard	symbol	onto-oracle-core/src/engine.rs:L2088	onto-oracle-core/src/engine.rs:L2088		VERIFIED		ce63e00396c2
+N	sym:engine::IngestStats	symbol	onto-oracle-core/src/engine.rs:L934	onto-oracle-core/src/engine.rs:L934		VERIFIED		dd4442e830db
+N	sym:engine::PlanSlice	symbol	onto-oracle-core/src/engine.rs:L3027	onto-oracle-core/src/engine.rs:L3027		VERIFIED		e0171b2721c7
+N	sym:engine::ReceiptReport	symbol	onto-oracle-core/src/engine.rs:L2518	onto-oracle-core/src/engine.rs:L2518		VERIFIED		f6f46f50162a
+N	sym:engine::RepoDiff	symbol	onto-oracle-core/src/engine.rs:L1843	onto-oracle-core/src/engine.rs:L1843		VERIFIED		00346e512ede
+N	sym:engine::RepoSurface	symbol	onto-oracle-core/src/engine.rs:L1719	onto-oracle-core/src/engine.rs:L1719		VERIFIED		c31fc75eabba
+N	sym:engine::anchor_file_path	symbol	onto-oracle-core/src/engine.rs:L506	onto-oracle-core/src/engine.rs:L506		VERIFIED		b3329a7c93fb
+N	sym:engine::calendar_exact_deltas_and_relative_dates	symbol	onto-oracle-core/src/engine.rs:L5123	onto-oracle-core/src/engine.rs:L5123		VERIFIED		9c56a0651158
+N	sym:engine::centered_excerpt	symbol	onto-oracle-core/src/engine.rs:L1380	onto-oracle-core/src/engine.rs:L1380		VERIFIED		1f6d05e76814
+N	sym:engine::cmd_draft	symbol	onto-oracle-core/src/engine.rs:L336	onto-oracle-core/src/engine.rs:L336		VERIFIED		8fe7803e9b4e
+N	sym:engine::cmd_dsl	symbol	onto-oracle-core/src/engine.rs:L4061	onto-oracle-core/src/engine.rs:L4061		VERIFIED		75ccf734f152
+N	sym:engine::cmd_dsl_with_source	symbol	onto-oracle-core/src/engine.rs:L4065	onto-oracle-core/src/engine.rs:L4065		VERIFIED		5057d9324961
+N	sym:engine::cmd_export_vault	symbol	onto-oracle-core/src/engine.rs:L2426	onto-oracle-core/src/engine.rs:L2426		VERIFIED		01dad257b4ec
+N	sym:engine::cmd_find	symbol	onto-oracle-core/src/engine.rs:L1429	onto-oracle-core/src/engine.rs:L1429		VERIFIED		4f36efb058e6
+N	sym:engine::cmd_find_with_source	symbol	onto-oracle-core/src/engine.rs:L1433	onto-oracle-core/src/engine.rs:L1433		VERIFIED		805be66598e2
+N	sym:engine::cmd_ingest_bank	symbol	onto-oracle-core/src/engine.rs:L545	onto-oracle-core/src/engine.rs:L545		VERIFIED		a10bd9183947
+N	sym:engine::cmd_ingest_code	symbol	onto-oracle-core/src/engine.rs:L987	onto-oracle-core/src/engine.rs:L987		VERIFIED		933991c48fd8
+N	sym:engine::cmd_ingest_graph	symbol	onto-oracle-core/src/engine.rs:L1958	onto-oracle-core/src/engine.rs:L1958		VERIFIED		8ac7b629b15c
+N	sym:engine::cmd_kv_attach	symbol	onto-oracle-core/src/engine.rs:L2508	onto-oracle-core/src/engine.rs:L2508		VERIFIED		15b1e320c2e4
+N	sym:engine::cmd_mutate	symbol	onto-oracle-core/src/engine.rs:L2021	onto-oracle-core/src/engine.rs:L2021		VERIFIED		17b071fef730
+N	sym:engine::cmd_prove	symbol	onto-oracle-core/src/engine.rs:L2413	onto-oracle-core/src/engine.rs:L2413		VERIFIED		51dc009dedec
+N	sym:engine::cmd_prove_in_dir	symbol	onto-oracle-core/src/engine.rs:L2215	onto-oracle-core/src/engine.rs:L2215		VERIFIED		e06ed53b5fb3
+N	sym:engine::cmd_prove_quiet	symbol	onto-oracle-core/src/engine.rs:L2190	onto-oracle-core/src/engine.rs:L2190		VERIFIED		7cb4c99fd536
+N	sym:engine::cmd_query	symbol	onto-oracle-core/src/engine.rs:L3263	onto-oracle-core/src/engine.rs:L3263		VERIFIED		aebb0cd03943
+N	sym:engine::cmd_query_with_source	symbol	onto-oracle-core/src/engine.rs:L3267	onto-oracle-core/src/engine.rs:L3267		VERIFIED		fabb2fefe29f
+N	sym:engine::cmd_show	symbol	onto-oracle-core/src/engine.rs:L1521	onto-oracle-core/src/engine.rs:L1521		VERIFIED		5d725abcab9a
+N	sym:engine::compute_plan_slices	symbol	onto-oracle-core/src/engine.rs:L3043	onto-oracle-core/src/engine.rs:L3043		VERIFIED		f0a4955354b9
+N	sym:engine::compute_plan_slices_with_source	symbol	onto-oracle-core/src/engine.rs:L3047	onto-oracle-core/src/engine.rs:L3047		VERIFIED		b4cf6d9ea2e2
+N	sym:engine::compute_receipt	symbol	onto-oracle-core/src/engine.rs:L2549	onto-oracle-core/src/engine.rs:L2549		VERIFIED		2153f8cd579a
+N	sym:engine::compute_receipt_with_source	symbol	onto-oracle-core/src/engine.rs:L2553	onto-oracle-core/src/engine.rs:L2553		VERIFIED		6dcbdf03bf0f
+N	sym:engine::compute_target_hash	symbol	onto-oracle-core/src/engine.rs:L2473	onto-oracle-core/src/engine.rs:L2473		VERIFIED		6877693b2d62
+N	sym:engine::compute_target_hash_with_source	symbol	onto-oracle-core/src/engine.rs:L2477	onto-oracle-core/src/engine.rs:L2477		VERIFIED		1b8d478b9f32
+N	sym:engine::contains_term	symbol	onto-oracle-core/src/engine.rs:L1404	onto-oracle-core/src/engine.rs:L1404		VERIFIED		9d43b8604112
+N	sym:engine::detect_competing_gpu_procs	symbol	onto-oracle-core/src/engine.rs:L4183	onto-oracle-core/src/engine.rs:L4183		VERIFIED		e6f01356a9de
+N	sym:engine::detect_speaker_role	symbol	onto-oracle-core/src/engine.rs:L525	onto-oracle-core/src/engine.rs:L525		VERIFIED		935fa9ea4f42
+N	sym:engine::detect_sync_tag	symbol	onto-oracle-core/src/engine.rs:L788	onto-oracle-core/src/engine.rs:L788		VERIFIED		85c4696ce298
+N	sym:engine::diff_repo_surface	symbol	onto-oracle-core/src/engine.rs:L1851	onto-oracle-core/src/engine.rs:L1851		VERIFIED		e3159a3225f9
+N	sym:engine::diff_repo_surface_with_source	symbol	onto-oracle-core/src/engine.rs:L1855	onto-oracle-core/src/engine.rs:L1855		VERIFIED		66b39681e37f
+N	sym:engine::dispatch	symbol	onto-oracle-core/src/engine.rs:L4340	onto-oracle-core/src/engine.rs:L4340		VERIFIED		d37257a8bbe9
+N	sym:engine::dispatch_with_source	symbol	onto-oracle-core/src/engine.rs:L4344	onto-oracle-core/src/engine.rs:L4344		VERIFIED		9f58e4cd2277
+N	sym:engine::drop	symbol	onto-oracle-core/src/engine.rs:L2094	onto-oracle-core/src/engine.rs:L2094		VERIFIED		d967763edf76
+N	sym:engine::extract_called_sites	symbol	onto-oracle-core/src/engine.rs:L870	onto-oracle-core/src/engine.rs:L870		VERIFIED		40c360512e20
+N	sym:engine::extract_symbol	symbol	onto-oracle-core/src/engine.rs:L661	onto-oracle-core/src/engine.rs:L661		VERIFIED		b1c4984921e5
+N	sym:engine::first_ident	symbol	onto-oracle-core/src/engine.rs:L631	onto-oracle-core/src/engine.rs:L631		VERIFIED		748859a7edbf
+N	sym:engine::fnv1a_12	symbol	onto-oracle-core/src/engine.rs:L91	onto-oracle-core/src/engine.rs:L91		VERIFIED		5fba09bf6747
+N	sym:engine::format_plan_json	symbol	onto-oracle-core/src/engine.rs:L3227	onto-oracle-core/src/engine.rs:L3227		VERIFIED		5259bea7df94
+N	sym:engine::format_receipt_json	symbol	onto-oracle-core/src/engine.rs:L253	onto-oracle-core/src/engine.rs:L253		VERIFIED		58148156e001
+N	sym:engine::format_worker_packet	symbol	onto-oracle-core/src/engine.rs:L2827	onto-oracle-core/src/engine.rs:L2827		VERIFIED		d6eaddac60ce
+N	sym:engine::format_worker_packet_impl	symbol	onto-oracle-core/src/engine.rs:L2859	onto-oracle-core/src/engine.rs:L2859		VERIFIED		7c8db04e4a05
+N	sym:engine::format_worker_packet_with_counter	symbol	onto-oracle-core/src/engine.rs:L2840	onto-oracle-core/src/engine.rs:L2840		VERIFIED		1fc730af7735
+N	sym:engine::format_worker_packet_with_counter_and_source	symbol	onto-oracle-core/src/engine.rs:L2849	onto-oracle-core/src/engine.rs:L2849		VERIFIED		ba0b103644c5
+N	sym:engine::format_worker_packet_with_source	symbol	onto-oracle-core/src/engine.rs:L2831	onto-oracle-core/src/engine.rs:L2831		VERIFIED		5010d790336c
+N	sym:engine::hash_matches_line	symbol	onto-oracle-core/src/engine.rs:L110	onto-oracle-core/src/engine.rs:L110		VERIFIED		a77c11967c7e
+N	sym:engine::header_parser_handles_nested_weekday_parens	symbol	onto-oracle-core/src/engine.rs:L5137	onto-oracle-core/src/engine.rs:L5137		VERIFIED		9e2b80fd068f
+N	sym:engine::infer_repo_dir	symbol	onto-oracle-core/src/engine.rs:L2529	onto-oracle-core/src/engine.rs:L2529		VERIFIED		93cb08420bfc
+N	sym:engine::infer_workspace_cwd	symbol	onto-oracle-core/src/engine.rs:L1617	onto-oracle-core/src/engine.rs:L1617		VERIFIED		e89a50c65251
+N	sym:engine::ingest_code_entries	symbol	onto-oracle-core/src/engine.rs:L1005	onto-oracle-core/src/engine.rs:L1005		VERIFIED		f408e0f11c0e
+N	sym:engine::ingest_code_from_source	symbol	onto-oracle-core/src/engine.rs:L950	onto-oracle-core/src/engine.rs:L950		VERIFIED		daf1c8ecc33b
+N	sym:engine::is_code_ext	symbol	onto-oracle-core/src/engine.rs:L610	onto-oracle-core/src/engine.rs:L610		VERIFIED		e15a641a9350
+N	sym:engine::is_common_kw	symbol	onto-oracle-core/src/engine.rs:L637	onto-oracle-core/src/engine.rs:L637		VERIFIED		26d6d6fba969
+N	sym:engine::is_ident_char	symbol	onto-oracle-core/src/engine.rs:L627	onto-oracle-core/src/engine.rs:L627		VERIFIED		225c30bd1c4b
+N	sym:engine::is_invalid_red_failure	symbol	onto-oracle-core/src/engine.rs:L1599	onto-oracle-core/src/engine.rs:L1599		VERIFIED		7cb7e36f7fec
+N	sym:engine::is_raw_code_edge	symbol	onto-oracle-core/src/engine.rs:L2469	onto-oracle-core/src/engine.rs:L2469		VERIFIED		160504d34309
+N	sym:engine::is_raw_code_node	symbol	onto-oracle-core/src/engine.rs:L2465	onto-oracle-core/src/engine.rs:L2465		VERIFIED		dddc23d77322
+N	sym:engine::is_skip_dir	symbol	onto-oracle-core/src/engine.rs:L619	onto-oracle-core/src/engine.rs:L619		VERIFIED		3ea6bb149aa4
+N	sym:engine::is_test_path	symbol	onto-oracle-core/src/engine.rs:L1674	onto-oracle-core/src/engine.rs:L1674		VERIFIED		ef82b522b4a9
+N	sym:engine::json_esc	symbol	onto-oracle-core/src/engine.rs:L225	onto-oracle-core/src/engine.rs:L225		VERIFIED		551e15b80949
+N	sym:engine::json_str_arr	symbol	onto-oracle-core/src/engine.rs:L243	onto-oracle-core/src/engine.rs:L243		VERIFIED		f785b83b02ca
+N	sym:engine::matches_pipe_filter	symbol	onto-oracle-core/src/engine.rs:L3252	onto-oracle-core/src/engine.rs:L3252		VERIFIED		861cdf358474
+N	sym:engine::norm_ws_lower	symbol	onto-oracle-core/src/engine.rs:L131	onto-oracle-core/src/engine.rs:L131		VERIFIED		d3de5da57bca
+N	sym:engine::parse_header_line	symbol	onto-oracle-core/src/engine.rs:L135	onto-oracle-core/src/engine.rs:L135		VERIFIED		350f4dbb07e9
+N	sym:engine::parse_line_anchor	symbol	onto-oracle-core/src/engine.rs:L167	onto-oracle-core/src/engine.rs:L167		VERIFIED		f35184e47e77
+N	sym:engine::parse_line_spec	symbol	onto-oracle-core/src/engine.rs:L4320	onto-oracle-core/src/engine.rs:L4320		VERIFIED		7cddd707ab94
+N	sym:engine::path_has_skip_dir	symbol	onto-oracle-core/src/engine.rs:L944	onto-oracle-core/src/engine.rs:L944		VERIFIED		c20e59e92f12
+N	sym:engine::print_research_surface	symbol	onto-oracle-core/src/engine.rs:L4200	onto-oracle-core/src/engine.rs:L4200		VERIFIED		db864103510f
+N	sym:engine::push_unique_edge	symbol	onto-oracle-core/src/engine.rs:L834	onto-oracle-core/src/engine.rs:L834		VERIFIED		ba6f5d2c4946
+N	sym:engine::read_anchor_slice	symbol	onto-oracle-core/src/engine.rs:L510	onto-oracle-core/src/engine.rs:L510		VERIFIED		500e16258dad
+N	sym:engine::read_anchor_text	symbol	onto-oracle-core/src/engine.rs:L17	onto-oracle-core/src/engine.rs:L17		VERIFIED		3c7db454d4a7
+N	sym:engine::refresh_working_anchors	symbol	onto-oracle-core/src/engine.rs:L431	onto-oracle-core/src/engine.rs:L431		VERIFIED		59b3f70e4596
+N	sym:engine::refresh_working_anchors_with_source	symbol	onto-oracle-core/src/engine.rs:L435	onto-oracle-core/src/engine.rs:L435		VERIFIED		5da400c1f8ca
+N	sym:engine::resolve_anchor	symbol	onto-oracle-core/src/engine.rs:L151	onto-oracle-core/src/engine.rs:L151		VERIFIED		174b4e346a0a
+N	sym:engine::resolve_symbol_anchor	symbol	onto-oracle-core/src/engine.rs:L181	onto-oracle-core/src/engine.rs:L181		VERIFIED		43494daac920
+N	sym:engine::run_cli	symbol	onto-oracle-core/src/engine.rs:L4254	onto-oracle-core/src/engine.rs:L4254		VERIFIED		8e216f1b304a
+N	sym:engine::run_with_timeout	symbol	onto-oracle-core/src/engine.rs:L1646	onto-oracle-core/src/engine.rs:L1646		VERIFIED		6178e4af732b
+N	sym:engine::save_baseline_if_absent	symbol	onto-oracle-core/src/engine.rs:L1919	onto-oracle-core/src/engine.rs:L1919		VERIFIED		c7d22413ccc4
+N	sym:engine::save_baseline_if_absent_with_source	symbol	onto-oracle-core/src/engine.rs:L1923	onto-oracle-core/src/engine.rs:L1923		VERIFIED		ee52878e1908
+N	sym:engine::scan_repo_surface_with_source	symbol	onto-oracle-core/src/engine.rs:L1728	onto-oracle-core/src/engine.rs:L1728		VERIFIED		dffbc43583f7
+N	sym:engine::split_shell_words	symbol	onto-oracle-core/src/engine.rs:L1551	onto-oracle-core/src/engine.rs:L1551		VERIFIED		d816518cfb0f
+N	sym:engine::strip_line_comment	symbol	onto-oracle-core/src/engine.rs:L845	onto-oracle-core/src/engine.rs:L845		VERIFIED		9bc8b21b3ecd
+N	sym:engine::strip_quoted_literals	symbol	onto-oracle-core/src/engine.rs:L765	onto-oracle-core/src/engine.rs:L765		VERIFIED		778e6c9adda4
+N	sym:engine::usage	symbol	onto-oracle-core/src/engine.rs:L25	onto-oracle-core/src/engine.rs:L25		VERIFIED		74496d162168
+N	sym:engine::v0100_lean_four_verb_api_init_ask_note_check	symbol	onto-oracle-core/src/engine.rs:L5433	onto-oracle-core/src/engine.rs:L5433		VERIFIED		f662c405365a
+N	sym:engine::v0101_store_roundtrip_and_vault_lock_mutation_guard	symbol	onto-oracle-core/src/engine.rs:L5462	onto-oracle-core/src/engine.rs:L5462		VERIFIED		e47300003560
+N	sym:engine::v0103_metal_pso_dispatch_comment_strip_quoted_dsl_and_assumption_resolve	symbol	onto-oracle-core/src/engine.rs:L5521	onto-oracle-core/src/engine.rs:L5521		VERIFIED		c1e13ef698ca
+N	sym:engine::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels	symbol	onto-oracle-core/src/engine.rs:L5311	onto-oracle-core/src/engine.rs:L5311		VERIFIED		ad6bc6a4980f
+N	sym:engine::v0111_under_the_hood_sync_taint_and_gpu_dispatch_meta	symbol	onto-oracle-core/src/engine.rs:L5558	onto-oracle-core/src/engine.rs:L5558		VERIFIED		249c6499ba03
+N	sym:engine::v0114_self_proof_init_root_status_assumptions_and_lock	symbol	onto-oracle-core/src/engine.rs:L5596	onto-oracle-core/src/engine.rs:L5596		VERIFIED		b049c8a0e703
+N	sym:engine::v0115_plan_lock_hotspot_and_diff_surface	symbol	onto-oracle-core/src/engine.rs:L5637	onto-oracle-core/src/engine.rs:L5637		VERIFIED		f21db876b158
+N	sym:engine::v0116_plan_topological_waves_and_depends_on	symbol	onto-oracle-core/src/engine.rs:L5663	onto-oracle-core/src/engine.rs:L5663		VERIFIED		1d7537afa1ae
+N	sym:engine::v0117_p0_honesty_lattice_and_three_blind_spots	symbol	onto-oracle-core/src/engine.rs:L5686	onto-oracle-core/src/engine.rs:L5686		VERIFIED		f2bd7a0fee68
+N	sym:engine::v0119_dx_symbol_anchor_json_receipt_and_draft_scaffold	symbol	onto-oracle-core/src/engine.rs:L5724	onto-oracle-core/src/engine.rs:L5724		VERIFIED		d30e4bf521fb
+N	sym:engine::v05_staleness_relocation_shared_proof_and_qualified_calls	symbol	onto-oracle-core/src/engine.rs:L5145	onto-oracle-core/src/engine.rs:L5145		VERIFIED		5207fb3d79de
+N	sym:engine::v06_lsp_ingest_red_green_mutate_and_blank_guard	symbol	onto-oracle-core/src/engine.rs:L5196	onto-oracle-core/src/engine.rs:L5196		VERIFIED		8d7b835f4a96
+N	sym:engine::v091_verification_receipt_taint_and_surface	symbol	onto-oracle-core/src/engine.rs:L5281	onto-oracle-core/src/engine.rs:L5281		VERIFIED		a4ede17eb11f
+N	sym:engine::v092_worker_packet_bounded_and_scoped	symbol	onto-oracle-core/src/engine.rs:L5382	onto-oracle-core/src/engine.rs:L5382		VERIFIED		21b4ec03ecf1
+N	sym:engine::v093_receipt_non_git_imports_proof_surface_and_sync_drift	symbol	onto-oracle-core/src/engine.rs:L5401	onto-oracle-core/src/engine.rs:L5401		VERIFIED		e2772d1f262d
+N	sym:engine::verify_quote_in_graph	symbol	onto-oracle-core/src/engine.rs:L1574	onto-oracle-core/src/engine.rs:L1574		VERIFIED		0a1872eef749
+N	sym:engine::walk	symbol	onto-oracle-core/src/engine.rs:L1693	onto-oracle-core/src/engine.rs:L1693		VERIFIED		67ac4ed6e0a2
+N	sym:engine::walk_code_files	symbol	onto-oracle-core/src/engine.rs:L1692	onto-oracle-core/src/engine.rs:L1692		VERIFIED		b2974712d4f6
+N	sym:engine::window_hash	symbol	onto-oracle-core/src/engine.rs:L101	onto-oracle-core/src/engine.rs:L101		VERIFIED		1b20bc6c441b
+N	sym:lib::FailingSource	symbol	onto-oracle-core/src/lib.rs:L524	onto-oracle-core/src/lib.rs:L524		VERIFIED		a807f85a1e08
+N	sym:lib::FsSourceView	symbol	onto-oracle-core/src/lib.rs:L44	onto-oracle-core/src/lib.rs:L44		VERIFIED		2920858e3fe9
+N	sym:lib::MemorySourceView	symbol	onto-oracle-core/src/lib.rs:L125	onto-oracle-core/src/lib.rs:L125		VERIFIED		cb78e3706689
+N	sym:lib::Oracle	symbol	onto-oracle-core/src/lib.rs:L172	onto-oracle-core/src/lib.rs:L172		VERIFIED		7823d229835c
+N	sym:lib::SourceView	symbol	onto-oracle-core/src/lib.rs:L27	onto-oracle-core/src/lib.rs:L27		VERIFIED		3e4aaf52fc21
+N	sym:lib::ask_packet	symbol	onto-oracle-core/src/lib.rs:L276	onto-oracle-core/src/lib.rs:L276		VERIFIED		ddad5b3d4636
+N	sym:lib::ask_packet_with_counter	symbol	onto-oracle-core/src/lib.rs:L289	onto-oracle-core/src/lib.rs:L289		VERIFIED		d86fafd1e254
+N	sym:lib::ask_packet_with_counter_and_source	symbol	onto-oracle-core/src/lib.rs:L298	onto-oracle-core/src/lib.rs:L298		VERIFIED		d10b7825d876
+N	sym:lib::ask_packet_with_source	symbol	onto-oracle-core/src/lib.rs:L280	onto-oracle-core/src/lib.rs:L280		VERIFIED		6c6566a32b67
+N	sym:lib::ask_plan	symbol	onto-oracle-core/src/lib.rs:L314	onto-oracle-core/src/lib.rs:L314		VERIFIED		fe09257c076f
+N	sym:lib::ask_plan_json	symbol	onto-oracle-core/src/lib.rs:L322	onto-oracle-core/src/lib.rs:L322		VERIFIED		8d36602e3446
+N	sym:lib::ask_plan_json_with_source	symbol	onto-oracle-core/src/lib.rs:L327	onto-oracle-core/src/lib.rs:L327		VERIFIED		8e2f4e00898f
+N	sym:lib::ask_plan_with_source	symbol	onto-oracle-core/src/lib.rs:L318	onto-oracle-core/src/lib.rs:L318		VERIFIED		268688f65eac
+N	sym:lib::ask_receipt	symbol	onto-oracle-core/src/lib.rs:L334	onto-oracle-core/src/lib.rs:L334		VERIFIED		f4036499d7c4
+N	sym:lib::ask_receipt_json	symbol	onto-oracle-core/src/lib.rs:L350	onto-oracle-core/src/lib.rs:L350		VERIFIED		c0b5fc316047
+N	sym:lib::ask_receipt_with_source	symbol	onto-oracle-core/src/lib.rs:L340	onto-oracle-core/src/lib.rs:L340		VERIFIED		a3a3a168ba47
+N	sym:lib::b1_atomic_note_rollback_on_parse_error_and_bare_line	symbol	onto-oracle-core/src/lib.rs:L465	onto-oracle-core/src/lib.rs:L465		VERIFIED		8026431e6ed1
+N	sym:lib::b1_atomic_refresh_preserves_state_on_manifest_or_read_failure	symbol	onto-oracle-core/src/lib.rs:L523	onto-oracle-core/src/lib.rs:L523		VERIFIED		9c5b5d5151a8
+N	sym:lib::b1_exact_token_counter_packet_cap	symbol	onto-oracle-core/src/lib.rs:L600	onto-oracle-core/src/lib.rs:L600		VERIFIED		63d7de8e7b5d
+N	sym:lib::b1_memory_source_never_reads_host_files_on_delete_or_find	symbol	onto-oracle-core/src/lib.rs:L488	onto-oracle-core/src/lib.rs:L488		VERIFIED		3c49d356e3e4
+N	sym:lib::b1_receipt_id_binds_value_evidence_and_revision	symbol	onto-oracle-core/src/lib.rs:L626	onto-oracle-core/src/lib.rs:L626		VERIFIED		883a0d73ba92
+N	sym:lib::b1_single_file_init_and_check_cmd_workspace_cwd_and_invalid_red	symbol	onto-oracle-core/src/lib.rs:L654	onto-oracle-core/src/lib.rs:L654		VERIFIED		ef42e7c000e8
+N	sym:lib::b1_source_view_matches_disk_init_plan_packet_and_receipt	symbol	onto-oracle-core/src/lib.rs:L557	onto-oracle-core/src/lib.rs:L557		VERIFIED		321b6dc313df
+N	sym:lib::check_cmd	symbol	onto-oracle-core/src/lib.rs:L363	onto-oracle-core/src/lib.rs:L363		VERIFIED		92ae15ad02a9
+N	sym:lib::compute_verdict_code	symbol	onto-oracle/anneal_proof/lib.rs:L1	onto-oracle/anneal_proof/lib.rs:L1		VERIFIED		707932641ba5
+N	sym:lib::days_in_month	symbol	onto-oracle/anneal_proof/lib.rs:L15	onto-oracle/anneal_proof/lib.rs:L15		VERIFIED		aec9a4df9f97
+N	sym:lib::from_graph	symbol	onto-oracle-core/src/lib.rs:L182	onto-oracle-core/src/lib.rs:L182		VERIFIED		a34ebe112685
+N	sym:lib::graph	symbol	onto-oracle-core/src/lib.rs:L201	onto-oracle-core/src/lib.rs:L201		VERIFIED		ed1f5d02790a
+N	sym:lib::graph_mut	symbol	onto-oracle-core/src/lib.rs:L205	onto-oracle-core/src/lib.rs:L205		VERIFIED		ac03aec7da71
+N	sym:lib::host_root	symbol	onto-oracle-core/src/lib.rs:L37	onto-oracle-core/src/lib.rs:L37		VERIFIED		74e7a774568b
+N	sym:lib::init	symbol	onto-oracle-core/src/lib.rs:L220	onto-oracle-core/src/lib.rs:L220		VERIFIED		81154307ec4b
+N	sym:lib::init_from_source	symbol	onto-oracle-core/src/lib.rs:L227	onto-oracle-core/src/lib.rs:L227		VERIFIED		82913d8e0f37
+N	sym:lib::insert	symbol	onto-oracle-core/src/lib.rs:L138	onto-oracle-core/src/lib.rs:L138		VERIFIED		c99bbbe6fc69
+N	sym:lib::is_leap_year	symbol	onto-oracle/anneal_proof/lib.rs:L11	onto-oracle/anneal_proof/lib.rs:L11		VERIFIED		61f36cbdacc9
+N	sym:lib::load	symbol	onto-oracle-core/src/lib.rs:L191	onto-oracle-core/src/lib.rs:L191		VERIFIED		3212734311df
+N	sym:lib::manifest	symbol	onto-oracle-core/src/lib.rs:L29	onto-oracle-core/src/lib.rs:L29		VERIFIED		6a4d3299801c
+N	sym:lib::new	symbol	onto-oracle-core/src/lib.rs:L49	onto-oracle-core/src/lib.rs:L49		VERIFIED		b0d2a86ab67d
+N	sym:lib::note	symbol	onto-oracle-core/src/lib.rs:L257	onto-oracle-core/src/lib.rs:L257		VERIFIED		46cf776bbf85
+N	sym:lib::note_with_source	symbol	onto-oracle-core/src/lib.rs:L267	onto-oracle-core/src/lib.rs:L267		VERIFIED		22de65fba2c2
+N	sym:lib::read	symbol	onto-oracle-core/src/lib.rs:L31	onto-oracle-core/src/lib.rs:L31		VERIFIED		c93eb248be9d
+N	sym:lib::record_observation	symbol	onto-oracle-core/src/lib.rs:L395	onto-oracle-core/src/lib.rs:L395		VERIFIED		53f7564d0260
+N	sym:lib::refresh	symbol	onto-oracle-core/src/lib.rs:L240	onto-oracle-core/src/lib.rs:L240		VERIFIED		ebf870265db3
+N	sym:lib::refresh_anchors	symbol	onto-oracle-core/src/lib.rs:L251	onto-oracle-core/src/lib.rs:L251		VERIFIED		591767a4d5cb
+N	sym:lib::remove	symbol	onto-oracle-core/src/lib.rs:L144	onto-oracle-core/src/lib.rs:L144		VERIFIED		3aeb30f2af4d
+N	sym:lib::revision	symbol	onto-oracle-core/src/lib.rs:L209	onto-oracle-core/src/lib.rs:L209		VERIFIED		0172ff5e388f
+N	sym:lib::root	symbol	onto-oracle-core/src/lib.rs:L55	onto-oracle-core/src/lib.rs:L55		VERIFIED		dffeb802df5a
+N	sym:lib::root_label	symbol	onto-oracle-core/src/lib.rs:L33	onto-oracle-core/src/lib.rs:L33		VERIFIED		d0071a5b6dcc
+N	sym:lib::save	symbol	onto-oracle-core/src/lib.rs:L196	onto-oracle-core/src/lib.rs:L196		VERIFIED		d1299cb47991
+N	sym:lib::set_revision	symbol	onto-oracle-core/src/lib.rs:L213	onto-oracle-core/src/lib.rs:L213		VERIFIED		0f7b5b9c64cc
+N	sym:lib::walk_fs_rel	symbol	onto-oracle-core/src/lib.rs:L60	onto-oracle-core/src/lib.rs:L60		VERIFIED		5949d104b908
+N	sym:main::main	symbol	onto-oracle/src/main.rs:L3	onto-oracle/src/main.rs:L3		VERIFIED		f6a52c781d48
+N	sym:onto_mcp::handle_tool_call	symbol	onto-oracle/onto_mcp.py:L134	onto-oracle/onto_mcp.py:L134		VERIFIED		fcbdb3b41163
+N	sym:onto_mcp::main	symbol	onto-oracle/onto_mcp.py:L310	onto-oracle/onto_mcp.py:L310		VERIFIED		e1d232d812f5
+N	sym:onto_mcp::resolve_state	symbol	onto-oracle/onto_mcp.py:L28	onto-oracle/onto_mcp.py:L28		VERIFIED		99d73ce27fff
+N	sym:onto_mcp::run_oracle	symbol	onto-oracle/onto_mcp.py:L37	onto-oracle/onto_mcp.py:L37		VERIFIED		b7c4c7ca33be
+N	sym:onto_mcp::write_msg	symbol	onto-oracle/onto_mcp.py:L305	onto-oracle/onto_mcp.py:L305		VERIFIED		0633300efa45
+N	sym:store::Anchor	symbol	onto-oracle-core/src/store.rs:L129	onto-oracle-core/src/store.rs:L129		VERIFIED		4d45dab2c0b3
+N	sym:store::Edge	symbol	onto-oracle-core/src/store.rs:L149	onto-oracle-core/src/store.rs:L149		VERIFIED		7e2423cc9a87
+N	sym:store::Node	symbol	onto-oracle-core/src/store.rs:L137	onto-oracle-core/src/store.rs:L137		VERIFIED		3c89747bd4ba
+N	sym:store::OntologyGraph	symbol	onto-oracle-core/src/store.rs:L164	onto-oracle-core/src/store.rs:L164		VERIFIED		5c5010948e27
+N	sym:store::SearchLog	symbol	onto-oracle-core/src/store.rs:L158	onto-oracle-core/src/store.rs:L158		VERIFIED		1c3949bd8d9a
+N	sym:store::VaultLock	symbol	onto-oracle-core/src/store.rs:L48	onto-oracle-core/src/store.rs:L48		VERIFIED		6e1ee7f89f73
+N	sym:store::acquire	symbol	onto-oracle-core/src/store.rs:L56	onto-oracle-core/src/store.rs:L56		VERIFIED		e097fe680a89
+N	sym:store::acquire_with_timeout	symbol	onto-oracle-core/src/store.rs:L60	onto-oracle-core/src/store.rs:L60		VERIFIED		d0f682161d7f
+N	sym:store::drop	symbol	onto-oracle-core/src/store.rs:L120	onto-oracle-core/src/store.rs:L120		VERIFIED		d967763edf76
+N	sym:store::esc	symbol	onto-oracle-core/src/store.rs:L172	onto-oracle-core/src/store.rs:L172		VERIFIED		2dc110d99ffc
+N	sym:store::flock	symbol	onto-oracle-core/src/store.rs:L24	onto-oracle-core/src/store.rs:L24		VERIFIED		553dfb882d26
+N	sym:store::load_strict	symbol	onto-oracle-core/src/store.rs:L205	onto-oracle-core/src/store.rs:L205		VERIFIED		6367005f4f23
+N	sym:store::save	symbol	onto-oracle-core/src/store.rs:L277	onto-oracle-core/src/store.rs:L277		VERIFIED		d1299cb47991
+N	sym:store::try_lock_exclusive	symbol	onto-oracle-core/src/store.rs:L27	onto-oracle-core/src/store.rs:L27		VERIFIED		7ed44f3fb061
+N	sym:store::unesc	symbol	onto-oracle-core/src/store.rs:L179	onto-oracle-core/src/store.rs:L179		VERIFIED		438df4060aa7
+N	sym:store::unlock	symbol	onto-oracle-core/src/store.rs:L40	onto-oracle-core/src/store.rs:L40		VERIFIED		9fc0222acafe
+N	sync:engine:L1664	sync_site	[cond/event] let _ = child.wait();	onto-oracle-core/src/engine.rs:L1664		VERIFIED		93b58c1d2033
+N	sync:store:L11	sync_site	[atomic] static TMP_SEQ: AtomicU64 = AtomicU64::new(1);	onto-oracle-core/src/store.rs:L11		VERIFIED		9dad127cd338
+N	sync:store:L110	sync_site	[lock] .create_new(true)	onto-oracle-core/src/store.rs:L110		VERIFIED		7b45c9ce8877
+N	sync:store:L323	sync_site	[atomic] let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);	onto-oracle-core/src/store.rs:L323		VERIFIED		aaf58a348f15
+N	sync:store:L332	sync_site	[lock] opts.write(true).create_new(true);	onto-oracle-core/src/store.rs:L332		VERIFIED		cbfb6af9cbc8
+E	file:onto-oracle-core/src/engine.rs	imports	file:onto-oracle-core/src/calendar.rs	onto-oracle-core/src/engine.rs:L8	
+E	file:onto-oracle-core/src/engine.rs	imports	file:onto-oracle-core/src/store.rs	onto-oracle-core/src/engine.rs:L9	
+E	file:onto-oracle-core/src/lib.rs	imports	file:onto-oracle-core/src/calendar.rs	onto-oracle-core/src/lib.rs:L7	
+E	file:onto-oracle-core/src/lib.rs	imports	file:onto-oracle-core/src/engine.rs	onto-oracle-core/src/lib.rs:L8	
+E	file:onto-oracle-core/src/lib.rs	imports	file:onto-oracle-core/src/store.rs	onto-oracle-core/src/lib.rs:L9	
+E	sym:calendar::parse	calls	sym:calendar::days_in_month	onto-oracle-core/src/calendar.rs:L32	ambiguous(2 defs)
+E	sym:calendar::parse	calls	sym:lib::days_in_month	onto-oracle-core/src/calendar.rs:L32	ambiguous(2 defs)
+E	sym:calendar::add_days	calls	sym:calendar::from_days	onto-oracle-core/src/calendar.rs:L72	
+E	sym:calendar::add_days	calls	sym:calendar::to_days	onto-oracle-core/src/calendar.rs:L72	
+E	sym:calendar::add_months	calls	sym:calendar::days_in_month	onto-oracle-core/src/calendar.rs:L86	ambiguous(2 defs)
+E	sym:calendar::add_months	calls	sym:lib::days_in_month	onto-oracle-core/src/calendar.rs:L86	ambiguous(2 defs)
+E	sym:calendar::weekday	calls	sym:calendar::to_days	onto-oracle-core/src/calendar.rs:L92	
+E	sym:calendar::weekday_name	calls	sym:calendar::weekday	onto-oracle-core/src/calendar.rs:L96	
+E	sym:calendar::days_in_month	calls	sym:calendar::is_leap	onto-oracle-core/src/calendar.rs:L112	
+E	sym:calendar::resolve_relative	calls	sym:calendar::add_days	onto-oracle-core/src/calendar.rs:L221	
+E	sym:calendar::resolve_relative	calls	sym:calendar::parse	onto-oracle-core/src/calendar.rs:L177	
+E	sym:calendar::resolve_relative	calls	sym:calendar::parse_weekday	onto-oracle-core/src/calendar.rs:L197	
+E	sym:calendar::resolve_relative	calls	sym:calendar::weekday	onto-oracle-core/src/calendar.rs:L198	
+E	sym:calendar::resolve_relative	calls	sym:calendar::weekday_name	onto-oracle-core/src/calendar.rs:L202	
+E	sym:calendar::resolve_relative	calls	sym:calendar::fmt_iso	onto-oracle-core/src/calendar.rs:L187	
+E	sym:calendar::resolve_relative	calls	sym:calendar::add_months	onto-oracle-core/src/calendar.rs:L224	
+E	sym:calendar::resolve_relative	calls	sym:calendar::parse_small_num	onto-oracle-core/src/calendar.rs:L206	
+E	sym:calendar::resolve_relative	calls	sym:calendar::parse_month	onto-oracle-core/src/calendar.rs:L231	
+E	sym:calendar::resolve_relative	calls	sym:calendar::days_in_month	onto-oracle-core/src/calendar.rs:L240	ambiguous(2 defs)
+E	sym:calendar::resolve_relative	calls	sym:lib::days_in_month	onto-oracle-core/src/calendar.rs:L240	ambiguous(2 defs)
+E	sym:engine::read_anchor_text	calls	sym:engine::anchor_file_path	onto-oracle-core/src/engine.rs:L22	
+E	sym:engine::usage	calls	sym:lib::graph	onto-oracle-core/src/engine.rs:L87	
+E	sym:engine::window_hash	calls	sym:engine::fnv1a_12	onto-oracle-core/src/engine.rs:L106	
+E	sym:engine::hash_matches_line	calls	sym:engine::fnv1a_12	onto-oracle-core/src/engine.rs:L126	
+E	sym:engine::parse_header_line	calls	sym:calendar::parse	onto-oracle-core/src/engine.rs:L142	
+E	sym:engine::parse_header_line	calls	sym:calendar::fmt_iso	onto-oracle-core/src/engine.rs:L142	
+E	sym:engine::resolve_symbol_anchor	calls	sym:engine::resolve_anchor	onto-oracle-core/src/engine.rs:L209	
+E	sym:engine::resolve_symbol_anchor	calls	sym:engine::parse_line_anchor	onto-oracle-core/src/engine.rs:L206	
+E	sym:engine::json_str_arr	calls	sym:engine::json_esc	onto-oracle-core/src/engine.rs:L247	
+E	sym:engine::format_receipt_json	calls	sym:engine::is_raw_code_node	onto-oracle-core/src/engine.rs:L256	
+E	sym:engine::format_receipt_json	calls	sym:engine::json_esc	onto-oracle-core/src/engine.rs:L313	
+E	sym:engine::format_receipt_json	calls	sym:calendar::parse	onto-oracle-core/src/engine.rs:L307	
+E	sym:engine::format_receipt_json	calls	sym:engine::json_str_arr	onto-oracle-core/src/engine.rs:L319	
+E	sym:engine::cmd_draft	calls	sym:engine::parse_line_anchor	onto-oracle-core/src/engine.rs:L367	
+E	sym:engine::cmd_draft	calls	sym:engine::anchor_file_path	onto-oracle-core/src/engine.rs:L387	
+E	sym:engine::refresh_working_anchors	calls	sym:engine::refresh_working_anchors_with_source	onto-oracle-core/src/engine.rs:L432	
+E	sym:engine::refresh_working_anchors_with_source	calls	sym:engine::is_raw_code_node	onto-oracle-core/src/engine.rs:L441	
+E	sym:engine::refresh_working_anchors_with_source	calls	sym:engine::parse_line_anchor	onto-oracle-core/src/engine.rs:L450	
+E	sym:engine::refresh_working_anchors_with_source	calls	sym:engine::resolve_anchor	onto-oracle-core/src/engine.rs:L451	
+E	sym:engine::refresh_working_anchors_with_source	calls	sym:engine::read_anchor_text	onto-oracle-core/src/engine.rs:L452	
+E	sym:engine::refresh_working_anchors_with_source	calls	sym:engine::hash_matches_line	onto-oracle-core/src/engine.rs:L474	
+E	sym:engine::cmd_ingest_bank	calls	sym:engine::parse_header_line	onto-oracle-core/src/engine.rs:L597	
+E	sym:engine::first_ident	calls	sym:engine::is_ident_char	onto-oracle-core/src/engine.rs:L633	
+E	sym:engine::extract_symbol	calls	sym:engine::first_ident	onto-oracle-core/src/engine.rs:L757	
+E	sym:engine::extract_symbol	calls	sym:engine::is_ident_char	onto-oracle-core/src/engine.rs:L740	
+E	sym:engine::extract_symbol	calls	sym:engine::is_common_kw	onto-oracle-core/src/engine.rs:L745	
+E	sym:engine::detect_sync_tag	calls	sym:engine::strip_quoted_literals	onto-oracle-core/src/engine.rs:L793	
+E	sym:engine::detect_sync_tag	calls	sym:store::unlock	onto-oracle-core/src/engine.rs:L796	
+E	sym:engine::detect_sync_tag	calls	sym:store::acquire	onto-oracle-core/src/engine.rs:L797	
+E	sym:engine::extract_called_sites	calls	sym:engine::strip_line_comment	onto-oracle-core/src/engine.rs:L871	
+E	sym:engine::extract_called_sites	calls	sym:engine::is_common_kw	onto-oracle-core/src/engine.rs:L900	
+E	sym:engine::ingest_code_from_source	calls	sym:lib::manifest	onto-oracle-core/src/engine.rs:L951	
+E	sym:engine::ingest_code_from_source	calls	sym:engine::path_has_skip_dir	onto-oracle-core/src/engine.rs:L958	
+E	sym:engine::ingest_code_from_source	calls	sym:engine::is_code_ext	onto-oracle-core/src/engine.rs:L962	
+E	sym:engine::ingest_code_from_source	calls	sym:lib::host_root	onto-oracle-core/src/engine.rs:L975	
+E	sym:engine::ingest_code_from_source	calls	sym:lib::root_label	onto-oracle-core/src/engine.rs:L974	
+E	sym:engine::ingest_code_from_source	calls	sym:engine::is_raw_code_node	onto-oracle-core/src/engine.rs:L980	
+E	sym:engine::ingest_code_from_source	calls	sym:engine::is_raw_code_edge	onto-oracle-core/src/engine.rs:L981	
+E	sym:engine::ingest_code_from_source	calls	sym:engine::ingest_code_entries	onto-oracle-core/src/engine.rs:L984	
+E	sym:engine::cmd_ingest_code	calls	sym:engine::ingest_code_from_source	onto-oracle-core/src/engine.rs:L991	
+E	sym:engine::cmd_ingest_code	calls	sym:engine::ingest_code_entries	onto-oracle-core/src/engine.rs:L1001	
+E	sym:engine::ingest_code_entries	calls	sym:engine::push_unique_edge	onto-oracle-core/src/engine.rs:L1337	
+E	sym:engine::ingest_code_entries	calls	sym:engine::first_ident	onto-oracle-core/src/engine.rs:L1207	
+E	sym:engine::ingest_code_entries	calls	sym:engine::detect_sync_tag	onto-oracle-core/src/engine.rs:L1135	
+E	sym:engine::ingest_code_entries	calls	sym:engine::fnv1a_12	onto-oracle-core/src/engine.rs:L1185	
+E	sym:engine::ingest_code_entries	calls	sym:engine::extract_symbol	onto-oracle-core/src/engine.rs:L1212	
+E	sym:engine::ingest_code_entries	calls	sym:engine::strip_line_comment	onto-oracle-core/src/engine.rs:L1226	
+E	sym:engine::ingest_code_entries	calls	sym:engine::dispatch	onto-oracle-core/src/engine.rs:L1245	
+E	sym:engine::ingest_code_entries	calls	sym:engine::extract_called_sites	onto-oracle-core/src/engine.rs:L1296	
+E	sym:engine::ingest_code_entries	calls	sym:engine::save_baseline_if_absent_with_source	onto-oracle-core/src/engine.rs:L1355	
+E	sym:engine::ingest_code_entries	calls	sym:engine::refresh_working_anchors_with_source	onto-oracle-core/src/engine.rs:L1356	
+E	sym:engine::cmd_find	calls	sym:engine::cmd_find_with_source	onto-oracle-core/src/engine.rs:L1430	
+E	sym:engine::cmd_find_with_source	calls	sym:engine::read_anchor_slice	onto-oracle-core/src/engine.rs:L1467	
+E	sym:engine::cmd_find_with_source	calls	sym:engine::detect_speaker_role	onto-oracle-core/src/engine.rs:L1474	
+E	sym:engine::cmd_find_with_source	calls	sym:engine::contains_term	onto-oracle-core/src/engine.rs:L1482	
+E	sym:engine::cmd_find_with_source	calls	sym:engine::centered_excerpt	onto-oracle-core/src/engine.rs:L1488	
+E	sym:engine::cmd_show	calls	sym:engine::resolve_anchor	onto-oracle-core/src/engine.rs:L1522	
+E	sym:engine::cmd_show	calls	sym:engine::read_anchor_slice	onto-oracle-core/src/engine.rs:L1523	
+E	sym:engine::cmd_show	calls	sym:calendar::parse	onto-oracle-core/src/engine.rs:L1527	
+E	sym:engine::cmd_show	calls	sym:engine::detect_speaker_role	onto-oracle-core/src/engine.rs:L1541	
+E	sym:engine::verify_quote_in_graph	calls	sym:engine::norm_ws_lower	onto-oracle-core/src/engine.rs:L1589	
+E	sym:engine::verify_quote_in_graph	calls	sym:engine::resolve_anchor	onto-oracle-core/src/engine.rs:L1579	
+E	sym:engine::verify_quote_in_graph	calls	sym:engine::read_anchor_slice	onto-oracle-core/src/engine.rs:L1588	
+E	sym:engine::infer_workspace_cwd	calls	sym:engine::anchor_file_path	onto-oracle-core/src/engine.rs:L1636	
+E	sym:engine::walk	calls	sym:engine::is_skip_dir	onto-oracle-core/src/engine.rs:L1698	
+E	sym:engine::walk	calls	sym:engine::is_code_ext	onto-oracle-core/src/engine.rs:L1702	
+E	sym:engine::scan_repo_surface_with_source	calls	sym:lib::manifest	onto-oracle-core/src/engine.rs:L1731	
+E	sym:engine::scan_repo_surface_with_source	calls	sym:engine::path_has_skip_dir	onto-oracle-core/src/engine.rs:L1737	
+E	sym:engine::scan_repo_surface_with_source	calls	sym:engine::is_code_ext	onto-oracle-core/src/engine.rs:L1741	
+E	sym:engine::scan_repo_surface_with_source	calls	sym:engine::walk_code_files	onto-oracle-core/src/engine.rs:L1753	
+E	sym:engine::scan_repo_surface_with_source	calls	sym:engine::is_test_path	onto-oracle-core/src/engine.rs:L1771	
+E	sym:engine::scan_repo_surface_with_source	calls	sym:engine::detect_sync_tag	onto-oracle-core/src/engine.rs:L1779	
+E	sym:engine::scan_repo_surface_with_source	calls	sym:engine::first_ident	onto-oracle-core/src/engine.rs:L1785	
+E	sym:engine::diff_repo_surface	calls	sym:engine::diff_repo_surface_with_source	onto-oracle-core/src/engine.rs:L1852	
+E	sym:engine::diff_repo_surface_with_source	calls	sym:engine::scan_repo_surface_with_source	onto-oracle-core/src/engine.rs:L1860	
+E	sym:engine::save_baseline_if_absent	calls	sym:engine::save_baseline_if_absent_with_source	onto-oracle-core/src/engine.rs:L1920	
+E	sym:engine::save_baseline_if_absent_with_source	calls	sym:engine::scan_repo_surface_with_source	onto-oracle-core/src/engine.rs:L1925	
+E	sym:engine::save_baseline_if_absent_with_source	calls	sym:engine::infer_repo_dir	onto-oracle-core/src/engine.rs:L1936	
+E	sym:engine::cmd_ingest_graph	calls	sym:engine::is_raw_code_node	onto-oracle-core/src/engine.rs:L1969	
+E	sym:engine::cmd_ingest_graph	calls	sym:engine::is_raw_code_edge	onto-oracle-core/src/engine.rs:L1970	
+E	sym:engine::cmd_ingest_graph	calls	sym:engine::push_unique_edge	onto-oracle-core/src/engine.rs:L1997	
+E	sym:engine::cmd_ingest_graph	calls	sym:engine::save_baseline_if_absent	onto-oracle-core/src/engine.rs:L2012	
+E	sym:engine::cmd_ingest_graph	calls	sym:engine::refresh_working_anchors	onto-oracle-core/src/engine.rs:L2013	
+E	sym:engine::cmd_mutate	calls	sym:engine::resolve_anchor	onto-oracle-core/src/engine.rs:L2029	
+E	sym:engine::cmd_mutate	calls	sym:engine::run_with_timeout	onto-oracle-core/src/engine.rs:L2083	
+E	sym:engine::drop	calls	sym:engine::run_with_timeout	onto-oracle-core/src/engine.rs:L2131	
+E	sym:engine::drop	calls	sym:engine::window_hash	onto-oracle-core/src/engine.rs:L2142	
+E	sym:engine::cmd_prove_quiet	calls	sym:engine::cmd_prove_in_dir	onto-oracle-core/src/engine.rs:L2201	
+E	sym:engine::cmd_prove_in_dir	calls	sym:engine::infer_workspace_cwd	onto-oracle-core/src/engine.rs:L2227	
+E	sym:engine::cmd_prove_in_dir	calls	sym:engine::run_with_timeout	onto-oracle-core/src/engine.rs:L2247	
+E	sym:engine::cmd_prove_in_dir	calls	sym:engine::is_invalid_red_failure	onto-oracle-core/src/engine.rs:L2293	
+E	sym:engine::cmd_prove_in_dir	calls	sym:engine::is_raw_code_node	onto-oracle-core/src/engine.rs:L2322	
+E	sym:engine::cmd_prove_in_dir	calls	sym:engine::fnv1a_12	onto-oracle-core/src/engine.rs:L2360	
+E	sym:engine::cmd_prove_in_dir	calls	sym:engine::push_unique_edge	onto-oracle-core/src/engine.rs:L2378	
+E	sym:engine::cmd_prove	calls	sym:engine::cmd_prove_quiet	onto-oracle-core/src/engine.rs:L2423	
+E	sym:engine::cmd_export_vault	calls	sym:engine::is_raw_code_node	onto-oracle-core/src/engine.rs:L2429	
+E	sym:engine::cmd_export_vault	calls	sym:engine::is_raw_code_edge	onto-oracle-core/src/engine.rs:L2443	
+E	sym:engine::compute_target_hash	calls	sym:engine::compute_target_hash_with_source	onto-oracle-core/src/engine.rs:L2474	
+E	sym:engine::compute_target_hash_with_source	calls	sym:engine::parse_line_anchor	onto-oracle-core/src/engine.rs:L2487	
+E	sym:engine::compute_target_hash_with_source	calls	sym:engine::resolve_anchor	onto-oracle-core/src/engine.rs:L2490	
+E	sym:engine::compute_target_hash_with_source	calls	sym:engine::read_anchor_slice	onto-oracle-core/src/engine.rs:L2494	
+E	sym:engine::compute_target_hash_with_source	calls	sym:engine::fnv1a_12	onto-oracle-core/src/engine.rs:L2502	
+E	sym:engine::cmd_kv_attach	calls	sym:engine::compute_target_hash	onto-oracle-core/src/engine.rs:L2509	
+E	sym:engine::infer_repo_dir	calls	sym:engine::anchor_file_path	onto-oracle-core/src/engine.rs:L2534	
+E	sym:engine::compute_receipt	calls	sym:engine::compute_receipt_with_source	onto-oracle-core/src/engine.rs:L2550	
+E	sym:engine::compute_receipt_with_source	calls	sym:engine::is_raw_code_node	onto-oracle-core/src/engine.rs:L2802	
+E	sym:engine::compute_receipt_with_source	calls	sym:engine::parse_line_anchor	onto-oracle-core/src/engine.rs:L2679	
+E	sym:engine::compute_receipt_with_source	calls	sym:lib::host_root	onto-oracle-core/src/engine.rs:L2685	
+E	sym:engine::compute_receipt_with_source	calls	sym:engine::infer_repo_dir	onto-oracle-core/src/engine.rs:L2687	
+E	sym:engine::compute_receipt_with_source	calls	sym:engine::diff_repo_surface_with_source	onto-oracle-core/src/engine.rs:L2739	
+E	sym:engine::compute_receipt_with_source	calls	sym:engine::is_test_path	onto-oracle-core/src/engine.rs:L2741	
+E	sym:engine::compute_receipt_with_source	calls	sym:engine::fnv1a_12	onto-oracle-core/src/engine.rs:L2823	
+E	sym:engine::format_worker_packet	calls	sym:engine::format_worker_packet_impl	onto-oracle-core/src/engine.rs:L2828	
+E	sym:engine::format_worker_packet_with_source	calls	sym:engine::format_worker_packet_impl	onto-oracle-core/src/engine.rs:L2837	
+E	sym:engine::format_worker_packet_with_counter	calls	sym:engine::format_worker_packet_impl	onto-oracle-core/src/engine.rs:L2846	
+E	sym:engine::format_worker_packet_with_counter_and_source	calls	sym:engine::format_worker_packet_impl	onto-oracle-core/src/engine.rs:L2856	
+E	sym:engine::format_worker_packet_impl	calls	sym:engine::is_raw_code_node	onto-oracle-core/src/engine.rs:L2929	
+E	sym:engine::format_worker_packet_impl	calls	sym:engine::parse_line_anchor	onto-oracle-core/src/engine.rs:L2989	
+E	sym:engine::format_worker_packet_impl	calls	sym:engine::resolve_anchor	onto-oracle-core/src/engine.rs:L2991	
+E	sym:engine::format_worker_packet_impl	calls	sym:calendar::parse	onto-oracle-core/src/engine.rs:L3004	
+E	sym:engine::format_worker_packet_impl	calls	sym:engine::compute_target_hash_with_source	onto-oracle-core/src/engine.rs:L3005	
+E	sym:engine::format_worker_packet_impl	calls	sym:lib::host_root	onto-oracle-core/src/engine.rs:L3006	
+E	sym:engine::compute_plan_slices	calls	sym:engine::compute_plan_slices_with_source	onto-oracle-core/src/engine.rs:L3044	
+E	sym:engine::compute_plan_slices_with_source	calls	sym:engine::is_raw_code_node	onto-oracle-core/src/engine.rs:L3053	
+E	sym:engine::compute_plan_slices_with_source	calls	sym:engine::parse_line_anchor	onto-oracle-core/src/engine.rs:L3132	
+E	sym:engine::compute_plan_slices_with_source	calls	sym:engine::resolve_anchor	onto-oracle-core/src/engine.rs:L3133	
+E	sym:engine::compute_plan_slices_with_source	calls	sym:engine::is_test_path	onto-oracle-core/src/engine.rs:L3102	
+E	sym:engine::compute_plan_slices_with_source	calls	sym:engine::read_anchor_text	onto-oracle-core/src/engine.rs:L3169	
+E	sym:engine::format_plan_json	calls	sym:engine::json_esc	onto-oracle-core/src/engine.rs:L3235	
+E	sym:engine::format_plan_json	calls	sym:engine::json_str_arr	onto-oracle-core/src/engine.rs:L3240	
+E	sym:engine::cmd_query	calls	sym:engine::cmd_query_with_source	onto-oracle-core/src/engine.rs:L3264	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::cmd_draft	onto-oracle-core/src/engine.rs:L3278	
+E	sym:engine::cmd_query_with_source	calls	sym:calendar::parse	onto-oracle-core/src/engine.rs:L3970	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::format_worker_packet_with_source	onto-oracle-core/src/engine.rs:L3289	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::refresh_working_anchors_with_source	onto-oracle-core/src/engine.rs:L3298	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::compute_receipt_with_source	onto-oracle-core/src/engine.rs:L3301	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::format_receipt_json	onto-oracle-core/src/engine.rs:L3304	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::infer_repo_dir	onto-oracle-core/src/engine.rs:L3311	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::parse_line_anchor	onto-oracle-core/src/engine.rs:L3391	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::resolve_anchor	onto-oracle-core/src/engine.rs:L3392	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::compute_target_hash	onto-oracle-core/src/engine.rs:L3409	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::matches_pipe_filter	onto-oracle-core/src/engine.rs:L3474	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::is_raw_code_node	onto-oracle-core/src/engine.rs:L3896	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::is_raw_code_edge	onto-oracle-core/src/engine.rs:L3902	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::refresh_working_anchors	onto-oracle-core/src/engine.rs:L3574	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::diff_repo_surface	onto-oracle-core/src/engine.rs:L3599	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::compute_receipt	onto-oracle-core/src/engine.rs:L3614	
+E	sym:engine::cmd_query_with_source	calls	sym:calendar::to_days	onto-oracle-core/src/engine.rs:L3730	
+E	sym:engine::cmd_query_with_source	calls	sym:calendar::fmt_iso	onto-oracle-core/src/engine.rs:L3736	
+E	sym:engine::cmd_query_with_source	calls	sym:calendar::weekday_name	onto-oracle-core/src/engine.rs:L3737	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::compute_plan_slices	onto-oracle-core/src/engine.rs:L3937	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::format_plan_json	onto-oracle-core/src/engine.rs:L3939	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::is_test_path	onto-oracle-core/src/engine.rs:L4034	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::anchor_file_path	onto-oracle-core/src/engine.rs:L4024	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::fnv1a_12	onto-oracle-core/src/engine.rs:L4014	
+E	sym:engine::cmd_query_with_source	calls	sym:engine::print_research_surface	onto-oracle-core/src/engine.rs:L4047	
+E	sym:engine::cmd_dsl	calls	sym:engine::cmd_dsl_with_source	onto-oracle-core/src/engine.rs:L4062	
+E	sym:engine::cmd_dsl_with_source	calls	sym:engine::strip_quoted_literals	onto-oracle-core/src/engine.rs:L4079	
+E	sym:engine::cmd_dsl_with_source	calls	sym:engine::push_unique_edge	onto-oracle-core/src/engine.rs:L4088	
+E	sym:engine::cmd_dsl_with_source	calls	sym:engine::dispatch_with_source	onto-oracle-core/src/engine.rs:L4168	
+E	sym:engine::cmd_dsl_with_source	calls	sym:engine::cmd_draft	onto-oracle-core/src/engine.rs:L4161	
+E	sym:engine::print_research_surface	calls	sym:engine::parse_line_anchor	onto-oracle-core/src/engine.rs:L4212	
+E	sym:engine::run_cli	calls	sym:engine::usage	onto-oracle-core/src/engine.rs:L4256	
+E	sym:engine::run_cli	calls	sym:store::acquire	onto-oracle-core/src/engine.rs:L4295	
+E	sym:engine::run_cli	calls	sym:store::load_strict	onto-oracle-core/src/engine.rs:L4298	
+E	sym:engine::run_cli	calls	sym:engine::dispatch	onto-oracle-core/src/engine.rs:L4312	
+E	sym:engine::run_cli	calls	sym:lib::save	onto-oracle-core/src/engine.rs:L4315	ambiguous(2 defs)
+E	sym:engine::run_cli	calls	sym:store::save	onto-oracle-core/src/engine.rs:L4315	ambiguous(2 defs)
+E	sym:engine::dispatch	calls	sym:engine::dispatch_with_source	onto-oracle-core/src/engine.rs:L4341	
+E	sym:engine::dispatch_with_source	calls	sym:engine::usage	onto-oracle-core/src/engine.rs:L4354	
+E	sym:engine::dispatch_with_source	calls	sym:engine::dispatch	onto-oracle-core/src/engine.rs:L4751	
+E	sym:engine::dispatch_with_source	calls	sym:engine::cmd_ingest_bank	onto-oracle-core/src/engine.rs:L4759	
+E	sym:engine::dispatch_with_source	calls	sym:engine::cmd_ingest_code	onto-oracle-core/src/engine.rs:L4782	
+E	sym:engine::dispatch_with_source	calls	sym:engine::print_research_surface	onto-oracle-core/src/engine.rs:L4403	
+E	sym:engine::dispatch_with_source	calls	sym:calendar::parse	onto-oracle-core/src/engine.rs:L5097	
+E	sym:engine::dispatch_with_source	calls	sym:engine::cmd_find	onto-oracle-core/src/engine.rs:L4457	
+E	sym:engine::dispatch_with_source	calls	sym:engine::format_worker_packet	onto-oracle-core/src/engine.rs:L4454	
+E	sym:engine::dispatch_with_source	calls	sym:engine::cmd_query	onto-oracle-core/src/engine.rs:L4455	
+E	sym:engine::dispatch_with_source	calls	sym:engine::cmd_dsl_with_source	onto-oracle-core/src/engine.rs:L4474	
+E	sym:engine::dispatch_with_source	calls	sym:engine::detect_competing_gpu_procs	onto-oracle-core/src/engine.rs:L4515	
+E	sym:engine::dispatch_with_source	calls	sym:engine::infer_workspace_cwd	onto-oracle-core/src/engine.rs:L4533	
+E	sym:engine::dispatch_with_source	calls	sym:engine::run_with_timeout	onto-oracle-core/src/engine.rs:L4536	
+E	sym:engine::dispatch_with_source	calls	sym:engine::parse_line_spec	onto-oracle-core/src/engine.rs:L4571	
+E	sym:engine::dispatch_with_source	calls	sym:engine::cmd_mutate	onto-oracle-core/src/engine.rs:L4831	
+E	sym:engine::dispatch_with_source	calls	sym:engine::cmd_prove_in_dir	onto-oracle-core/src/engine.rs:L4585	
+E	sym:engine::dispatch_with_source	calls	sym:engine::refresh_working_anchors	onto-oracle-core/src/engine.rs:L4612	
+E	sym:engine::dispatch_with_source	calls	sym:engine::is_raw_code_node	onto-oracle-core/src/engine.rs:L4715	
+E	sym:engine::dispatch_with_source	calls	sym:engine::is_raw_code_edge	onto-oracle-core/src/engine.rs:L4716	
+E	sym:engine::dispatch_with_source	calls	sym:engine::parse_line_anchor	onto-oracle-core/src/engine.rs:L4910	
+E	sym:engine::dispatch_with_source	calls	sym:engine::cmd_prove	onto-oracle-core/src/engine.rs:L5089	
+E	sym:engine::dispatch_with_source	calls	sym:engine::cmd_kv_attach	onto-oracle-core/src/engine.rs:L4710	
+E	sym:engine::dispatch_with_source	calls	sym:engine::cmd_dsl	onto-oracle-core/src/engine.rs:L4739	
+E	sym:engine::dispatch_with_source	calls	sym:engine::split_shell_words	onto-oracle-core/src/engine.rs:L4749	
+E	sym:engine::dispatch_with_source	calls	sym:engine::parse_header_line	onto-oracle-core/src/engine.rs:L4766	
+E	sym:engine::dispatch_with_source	calls	sym:engine::cmd_ingest_graph	onto-oracle-core/src/engine.rs:L4777	
+E	sym:engine::dispatch_with_source	calls	sym:engine::cmd_export_vault	onto-oracle-core/src/engine.rs:L4836	
+E	sym:engine::dispatch_with_source	calls	sym:engine::cmd_find_with_source	onto-oracle-core/src/engine.rs:L4857	
+E	sym:engine::dispatch_with_source	calls	sym:engine::cmd_show	onto-oracle-core/src/engine.rs:L4872	
+E	sym:engine::dispatch_with_source	calls	sym:engine::verify_quote_in_graph	onto-oracle-core/src/engine.rs:L4948	
+E	sym:engine::dispatch_with_source	calls	sym:engine::resolve_symbol_anchor	onto-oracle-core/src/engine.rs:L4906	
+E	sym:engine::dispatch_with_source	calls	sym:engine::resolve_anchor	onto-oracle-core/src/engine.rs:L4974	
+E	sym:engine::dispatch_with_source	calls	sym:engine::read_anchor_text	onto-oracle-core/src/engine.rs:L4975	
+E	sym:engine::dispatch_with_source	calls	sym:engine::window_hash	onto-oracle-core/src/engine.rs:L4934	
+E	sym:engine::dispatch_with_source	calls	sym:engine::fnv1a_12	onto-oracle-core/src/engine.rs:L4976	
+E	sym:engine::dispatch_with_source	calls	sym:calendar::fmt_iso	onto-oracle-core/src/engine.rs:L5102	
+E	sym:engine::dispatch_with_source	calls	sym:engine::infer_repo_dir	onto-oracle-core/src/engine.rs:L4978	
+E	sym:engine::dispatch_with_source	calls	sym:engine::push_unique_edge	onto-oracle-core/src/engine.rs:L5028	
+E	sym:engine::dispatch_with_source	calls	sym:calendar::to_days	onto-oracle-core/src/engine.rs:L5100	
+E	sym:engine::dispatch_with_source	calls	sym:calendar::weekday_name	onto-oracle-core/src/engine.rs:L5052	
+E	sym:engine::dispatch_with_source	calls	sym:calendar::resolve_relative	onto-oracle-core/src/engine.rs:L5051	
+E	sym:engine::dispatch_with_source	calls	sym:engine::cmd_query_with_source	onto-oracle-core/src/engine.rs:L5108	
+E	sym:engine::calendar_exact_deltas_and_relative_dates	calls	sym:calendar::parse	onto-oracle-core/src/engine.rs:L5132	
+E	sym:engine::calendar_exact_deltas_and_relative_dates	calls	sym:calendar::fmt_iso	onto-oracle-core/src/engine.rs:L5130	
+E	sym:engine::calendar_exact_deltas_and_relative_dates	calls	sym:calendar::weekday_name	onto-oracle-core/src/engine.rs:L5126	
+E	sym:engine::calendar_exact_deltas_and_relative_dates	calls	sym:calendar::resolve_relative	onto-oracle-core/src/engine.rs:L5129	
+E	sym:engine::calendar_exact_deltas_and_relative_dates	calls	sym:calendar::to_days	onto-oracle-core/src/engine.rs:L5133	
+E	sym:engine::header_parser_handles_nested_weekday_parens	calls	sym:engine::parse_header_line	onto-oracle-core/src/engine.rs:L5138	
+E	sym:engine::v05_staleness_relocation_shared_proof_and_qualified_calls	calls	sym:engine::cmd_ingest_code	onto-oracle-core/src/engine.rs:L5181	
+E	sym:engine::v05_staleness_relocation_shared_proof_and_qualified_calls	calls	sym:engine::dispatch	onto-oracle-core/src/engine.rs:L5166	
+E	sym:engine::v05_staleness_relocation_shared_proof_and_qualified_calls	calls	sym:engine::cmd_prove	onto-oracle-core/src/engine.rs:L5170	
+E	sym:engine::v05_staleness_relocation_shared_proof_and_qualified_calls	calls	sym:engine::cmd_export_vault	onto-oracle-core/src/engine.rs:L5189	
+E	sym:engine::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:engine::cmd_ingest_graph	onto-oracle-core/src/engine.rs:L5213	
+E	sym:engine::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:engine::dispatch	onto-oracle-core/src/engine.rs:L5264	
+E	sym:engine::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:engine::cmd_prove	onto-oracle-core/src/engine.rs:L5229	
+E	sym:engine::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:engine::cmd_mutate	onto-oracle-core/src/engine.rs:L5250	
+E	sym:engine::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:engine::cmd_dsl	onto-oracle-core/src/engine.rs:L5259	
+E	sym:engine::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:engine::cmd_kv_attach	onto-oracle-core/src/engine.rs:L5271	
+E	sym:engine::v06_lsp_ingest_red_green_mutate_and_blank_guard	calls	sym:engine::compute_target_hash	onto-oracle-core/src/engine.rs:L5275	
+E	sym:engine::v091_verification_receipt_taint_and_surface	calls	sym:engine::dispatch	onto-oracle-core/src/engine.rs:L5284	
+E	sym:engine::v091_verification_receipt_taint_and_surface	calls	sym:engine::compute_receipt	onto-oracle-core/src/engine.rs:L5306	
+E	sym:engine::v091_verification_receipt_taint_and_surface	calls	sym:engine::cmd_prove	onto-oracle-core/src/engine.rs:L5293	
+E	sym:engine::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels	calls	sym:engine::dispatch	onto-oracle-core/src/engine.rs:L5371	
+E	sym:engine::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels	calls	sym:engine::compute_receipt	onto-oracle-core/src/engine.rs:L5358	
+E	sym:engine::v0110_dual_profile_assumption_refute_word_find_and_unused_kernels	calls	sym:engine::cmd_find	onto-oracle-core/src/engine.rs:L5365	
+E	sym:engine::v092_worker_packet_bounded_and_scoped	calls	sym:engine::dispatch	onto-oracle-core/src/engine.rs:L5388	
+E	sym:engine::v092_worker_packet_bounded_and_scoped	calls	sym:engine::format_worker_packet	onto-oracle-core/src/engine.rs:L5389	
+E	sym:engine::v093_receipt_non_git_imports_proof_surface_and_sync_drift	calls	sym:engine::cmd_ingest_code	onto-oracle-core/src/engine.rs:L5413	
+E	sym:engine::v093_receipt_non_git_imports_proof_surface_and_sync_drift	calls	sym:engine::cmd_prove	onto-oracle-core/src/engine.rs:L5417	
+E	sym:engine::v093_receipt_non_git_imports_proof_surface_and_sync_drift	calls	sym:engine::compute_receipt	onto-oracle-core/src/engine.rs:L5422	
+E	sym:engine::v0100_lean_four_verb_api_init_ask_note_check	calls	sym:engine::dispatch	onto-oracle-core/src/engine.rs:L5450	
+E	sym:engine::v0100_lean_four_verb_api_init_ask_note_check	calls	sym:engine::compute_receipt	onto-oracle-core/src/engine.rs:L5455	
+E	sym:engine::v0101_store_roundtrip_and_vault_lock_mutation_guard	calls	sym:store::acquire_with_timeout	onto-oracle-core/src/engine.rs:L5477	
+E	sym:engine::v0101_store_roundtrip_and_vault_lock_mutation_guard	calls	sym:lib::save	onto-oracle-core/src/engine.rs:L5491	ambiguous(2 defs)
+E	sym:engine::v0101_store_roundtrip_and_vault_lock_mutation_guard	calls	sym:store::save	onto-oracle-core/src/engine.rs:L5491	ambiguous(2 defs)
+E	sym:engine::v0101_store_roundtrip_and_vault_lock_mutation_guard	calls	sym:store::load_strict	onto-oracle-core/src/engine.rs:L5507	
+E	sym:engine::v0101_store_roundtrip_and_vault_lock_mutation_guard	calls	sym:store::acquire	onto-oracle-core/src/engine.rs:L5513	
+E	sym:engine::v0103_metal_pso_dispatch_comment_strip_quoted_dsl_and_assumption_resolve	calls	sym:engine::dispatch	onto-oracle-core/src/engine.rs:L5546	
+E	sym:engine::v0103_metal_pso_dispatch_comment_strip_quoted_dsl_and_assumption_resolve	calls	sym:engine::compute_receipt	onto-oracle-core/src/engine.rs:L5550	
+E	sym:engine::v0111_under_the_hood_sync_taint_and_gpu_dispatch_meta	calls	sym:engine::dispatch	onto-oracle-core/src/engine.rs:L5587	
+E	sym:engine::v0111_under_the_hood_sync_taint_and_gpu_dispatch_meta	calls	sym:engine::compute_receipt	onto-oracle-core/src/engine.rs:L5588	
+E	sym:engine::v0114_self_proof_init_root_status_assumptions_and_lock	calls	sym:engine::dispatch	onto-oracle-core/src/engine.rs:L5617	
+E	sym:engine::v0114_self_proof_init_root_status_assumptions_and_lock	calls	sym:engine::compute_receipt	onto-oracle-core/src/engine.rs:L5610	
+E	sym:engine::v0114_self_proof_init_root_status_assumptions_and_lock	calls	sym:store::acquire_with_timeout	onto-oracle-core/src/engine.rs:L5629	
+E	sym:engine::v0115_plan_lock_hotspot_and_diff_surface	calls	sym:engine::dispatch	onto-oracle-core/src/engine.rs:L5655	
+E	sym:engine::v0116_plan_topological_waves_and_depends_on	calls	sym:engine::dispatch	onto-oracle-core/src/engine.rs:L5681	
+E	sym:engine::v0117_p0_honesty_lattice_and_three_blind_spots	calls	sym:engine::compute_receipt	onto-oracle-core/src/engine.rs:L5716	
+E	sym:engine::v0117_p0_honesty_lattice_and_three_blind_spots	calls	sym:engine::dispatch	onto-oracle-core/src/engine.rs:L5715	
+E	sym:engine::v0119_dx_symbol_anchor_json_receipt_and_draft_scaffold	calls	sym:engine::dispatch	onto-oracle-core/src/engine.rs:L5775	
+E	sym:engine::v0119_dx_symbol_anchor_json_receipt_and_draft_scaffold	calls	sym:engine::compute_receipt	onto-oracle-core/src/engine.rs:L5762	
+E	sym:engine::v0119_dx_symbol_anchor_json_receipt_and_draft_scaffold	calls	sym:engine::format_receipt_json	onto-oracle-core/src/engine.rs:L5748	
+E	sym:engine::v0119_dx_symbol_anchor_json_receipt_and_draft_scaffold	calls	sym:calendar::add_days	onto-oracle-core/src/engine.rs:L5769	
+E	sym:engine::v0119_dx_symbol_anchor_json_receipt_and_draft_scaffold	calls	sym:calendar::add_months	onto-oracle-core/src/engine.rs:L5770	
+E	sym:lib::manifest	calls	sym:lib::walk_fs_rel	onto-oracle-core/src/lib.rs:L100	
+E	sym:lib::load	calls	sym:store::load_strict	onto-oracle-core/src/lib.rs:L192	
+E	sym:lib::load	calls	sym:lib::from_graph	onto-oracle-core/src/lib.rs:L193	
+E	sym:lib::save	calls	sym:store::acquire	onto-oracle-core/src/lib.rs:L197	
+E	sym:lib::save	calls	sym:store::save	onto-oracle-core/src/lib.rs:L198	ambiguous(2 defs)
+E	sym:lib::init	calls	sym:lib::init_from_source	onto-oracle-core/src/lib.rs:L222	
+E	sym:lib::init_from_source	calls	sym:engine::ingest_code_from_source	onto-oracle-core/src/lib.rs:L229	
+E	sym:lib::refresh	calls	sym:engine::ingest_code_from_source	onto-oracle-core/src/lib.rs:L245	
+E	sym:lib::refresh_anchors	calls	sym:engine::refresh_working_anchors_with_source	onto-oracle-core/src/lib.rs:L252	
+E	sym:lib::note	calls	sym:engine::cmd_dsl_with_source	onto-oracle-core/src/lib.rs:L259	
+E	sym:lib::note_with_source	calls	sym:engine::cmd_dsl_with_source	onto-oracle-core/src/lib.rs:L269	
+E	sym:lib::ask_packet	calls	sym:engine::format_worker_packet	onto-oracle-core/src/lib.rs:L277	
+E	sym:lib::ask_packet_with_source	calls	sym:engine::format_worker_packet_with_source	onto-oracle-core/src/lib.rs:L286	
+E	sym:lib::ask_packet_with_counter	calls	sym:engine::format_worker_packet_with_counter	onto-oracle-core/src/lib.rs:L295	
+E	sym:lib::ask_packet_with_counter_and_source	calls	sym:engine::format_worker_packet_with_counter_and_source	onto-oracle-core/src/lib.rs:L305	
+E	sym:lib::ask_plan	calls	sym:engine::compute_plan_slices	onto-oracle-core/src/lib.rs:L315	
+E	sym:lib::ask_plan_with_source	calls	sym:engine::compute_plan_slices_with_source	onto-oracle-core/src/lib.rs:L319	
+E	sym:lib::ask_plan_json	calls	sym:lib::ask_plan	onto-oracle-core/src/lib.rs:L323	
+E	sym:lib::ask_plan_json	calls	sym:engine::format_plan_json	onto-oracle-core/src/lib.rs:L324	
+E	sym:lib::ask_plan_json_with_source	calls	sym:lib::ask_plan_with_source	onto-oracle-core/src/lib.rs:L328	
+E	sym:lib::ask_plan_json_with_source	calls	sym:engine::format_plan_json	onto-oracle-core/src/lib.rs:L329	
+E	sym:lib::ask_receipt	calls	sym:engine::refresh_working_anchors_with_source	onto-oracle-core/src/lib.rs:L336	
+E	sym:lib::ask_receipt	calls	sym:engine::compute_receipt_with_source	onto-oracle-core/src/lib.rs:L337	
+E	sym:lib::ask_receipt_with_source	calls	sym:engine::refresh_working_anchors_with_source	onto-oracle-core/src/lib.rs:L346	
+E	sym:lib::ask_receipt_with_source	calls	sym:engine::compute_receipt_with_source	onto-oracle-core/src/lib.rs:L347	
+E	sym:lib::ask_receipt_json	calls	sym:engine::refresh_working_anchors_with_source	onto-oracle-core/src/lib.rs:L356	
+E	sym:lib::ask_receipt_json	calls	sym:engine::compute_receipt_with_source	onto-oracle-core/src/lib.rs:L357	
+E	sym:lib::ask_receipt_json	calls	sym:engine::format_receipt_json	onto-oracle-core/src/lib.rs:L358	
+E	sym:lib::check_cmd	calls	sym:lib::host_root	onto-oracle-core/src/lib.rs:L375	
+E	sym:lib::check_cmd	calls	sym:engine::cmd_prove_in_dir	onto-oracle-core/src/lib.rs:L376	
+E	sym:lib::check_cmd	calls	sym:engine::refresh_working_anchors_with_source	onto-oracle-core/src/lib.rs:L388	
+E	sym:lib::check_cmd	calls	sym:engine::compute_receipt_with_source	onto-oracle-core/src/lib.rs:L389	
+E	sym:lib::record_observation	calls	sym:engine::is_invalid_red_failure	onto-oracle-core/src/lib.rs:L406	
+E	sym:lib::b1_atomic_note_rollback_on_parse_error_and_bare_line	calls	sym:lib::init_from_source	onto-oracle-core/src/lib.rs:L470	
+E	sym:lib::b1_atomic_note_rollback_on_parse_error_and_bare_line	calls	sym:lib::graph	onto-oracle-core/src/lib.rs:L484	
+E	sym:lib::b1_atomic_note_rollback_on_parse_error_and_bare_line	calls	sym:lib::note_with_source	onto-oracle-core/src/lib.rs:L482	
+E	sym:lib::b1_memory_source_never_reads_host_files_on_delete_or_find	calls	sym:lib::init_from_source	onto-oracle-core/src/lib.rs:L500	
+E	sym:lib::b1_memory_source_never_reads_host_files_on_delete_or_find	calls	sym:lib::graph_mut	onto-oracle-core/src/lib.rs:L502	
+E	sym:lib::b1_memory_source_never_reads_host_files_on_delete_or_find	calls	sym:lib::note_with_source	onto-oracle-core/src/lib.rs:L516	
+E	sym:lib::b1_memory_source_never_reads_host_files_on_delete_or_find	calls	sym:lib::graph	onto-oracle-core/src/lib.rs:L517	
+E	sym:lib::b1_memory_source_never_reads_host_files_on_delete_or_find	calls	sym:lib::ask_receipt_with_source	onto-oracle-core/src/lib.rs:L511	
+E	sym:lib::read	calls	sym:lib::init_from_source	onto-oracle-core/src/lib.rs:L543	
+E	sym:lib::read	calls	sym:lib::set_revision	onto-oracle-core/src/lib.rs:L544	
+E	sym:lib::read	calls	sym:lib::graph	onto-oracle-core/src/lib.rs:L553	
+E	sym:lib::read	calls	sym:lib::refresh	onto-oracle-core/src/lib.rs:L551	
+E	sym:lib::read	calls	sym:lib::revision	onto-oracle-core/src/lib.rs:L552	
+E	sym:lib::b1_source_view_matches_disk_init_plan_packet_and_receipt	calls	sym:lib::init	onto-oracle-core/src/lib.rs:L572	
+E	sym:lib::b1_source_view_matches_disk_init_plan_packet_and_receipt	calls	sym:lib::note	onto-oracle-core/src/lib.rs:L573	
+E	sym:lib::b1_source_view_matches_disk_init_plan_packet_and_receipt	calls	sym:lib::init_from_source	onto-oracle-core/src/lib.rs:L579	
+E	sym:lib::b1_source_view_matches_disk_init_plan_packet_and_receipt	calls	sym:lib::note_with_source	onto-oracle-core/src/lib.rs:L580	
+E	sym:lib::b1_source_view_matches_disk_init_plan_packet_and_receipt	calls	sym:lib::ask_plan_json	onto-oracle-core/src/lib.rs:L582	
+E	sym:lib::b1_source_view_matches_disk_init_plan_packet_and_receipt	calls	sym:lib::ask_plan_json_with_source	onto-oracle-core/src/lib.rs:L582	
+E	sym:lib::b1_source_view_matches_disk_init_plan_packet_and_receipt	calls	sym:lib::ask_packet	onto-oracle-core/src/lib.rs:L584	
+E	sym:lib::b1_source_view_matches_disk_init_plan_packet_and_receipt	calls	sym:lib::ask_packet_with_source	onto-oracle-core/src/lib.rs:L585	
+E	sym:lib::b1_source_view_matches_disk_init_plan_packet_and_receipt	calls	sym:lib::ask_receipt	onto-oracle-core/src/lib.rs:L588	
+E	sym:lib::b1_source_view_matches_disk_init_plan_packet_and_receipt	calls	sym:lib::ask_receipt_with_source	onto-oracle-core/src/lib.rs:L589	
+E	sym:lib::b1_source_view_matches_disk_init_plan_packet_and_receipt	calls	sym:lib::ask_receipt_json	onto-oracle-core/src/lib.rs:L593	
+E	sym:lib::b1_exact_token_counter_packet_cap	calls	sym:lib::init_from_source	onto-oracle-core/src/lib.rs:L604	
+E	sym:lib::b1_exact_token_counter_packet_cap	calls	sym:lib::note_with_source	onto-oracle-core/src/lib.rs:L611	
+E	sym:lib::b1_exact_token_counter_packet_cap	calls	sym:lib::ask_packet_with_counter_and_source	onto-oracle-core/src/lib.rs:L614	
+E	sym:lib::b1_receipt_id_binds_value_evidence_and_revision	calls	sym:lib::init_from_source	onto-oracle-core/src/lib.rs:L635	
+E	sym:lib::b1_receipt_id_binds_value_evidence_and_revision	calls	sym:lib::set_revision	onto-oracle-core/src/lib.rs:L636	
+E	sym:lib::b1_receipt_id_binds_value_evidence_and_revision	calls	sym:lib::note_with_source	onto-oracle-core/src/lib.rs:L637	
+E	sym:lib::b1_receipt_id_binds_value_evidence_and_revision	calls	sym:lib::ask_receipt_with_source	onto-oracle-core/src/lib.rs:L648	
+E	sym:lib::b1_receipt_id_binds_value_evidence_and_revision	calls	sym:lib::refresh	onto-oracle-core/src/lib.rs:L647	
+E	sym:lib::b1_receipt_id_binds_value_evidence_and_revision	calls	sym:lib::ask_receipt_json	onto-oracle-core/src/lib.rs:L650	
+E	sym:lib::b1_single_file_init_and_check_cmd_workspace_cwd_and_invalid_red	calls	sym:lib::init	onto-oracle-core/src/lib.rs:L676	
+E	sym:lib::b1_single_file_init_and_check_cmd_workspace_cwd_and_invalid_red	calls	sym:lib::graph	onto-oracle-core/src/lib.rs:L704	
+E	sym:lib::b1_single_file_init_and_check_cmd_workspace_cwd_and_invalid_red	calls	sym:lib::note	onto-oracle-core/src/lib.rs:L677	
+E	sym:lib::b1_single_file_init_and_check_cmd_workspace_cwd_and_invalid_red	calls	sym:lib::check_cmd	onto-oracle-core/src/lib.rs:L691	
+E	sym:lib::b1_single_file_init_and_check_cmd_workspace_cwd_and_invalid_red	calls	sym:lib::record_observation	onto-oracle-core/src/lib.rs:L703	
+E	sym:store::try_lock_exclusive	calls	sym:store::flock	onto-oracle-core/src/store.rs:L29	
+E	sym:store::unlock	calls	sym:store::flock	onto-oracle-core/src/store.rs:L42	
+E	sym:store::acquire	calls	sym:store::acquire_with_timeout	onto-oracle-core/src/store.rs:L57	
+E	sym:store::acquire_with_timeout	calls	sym:store::try_lock_exclusive	onto-oracle-core/src/store.rs:L82	
+E	sym:store::drop	calls	sym:store::unlock	onto-oracle-core/src/store.rs:L123	
+E	sym:store::load_strict	calls	sym:store::unesc	onto-oracle-core/src/store.rs:L260	
+E	sym:store::save	calls	sym:store::esc	onto-oracle-core/src/store.rs:L320	
+E	sym:lib::days_in_month	calls	sym:lib::is_leap_year	onto-oracle/anneal_proof/lib.rs:L19	
+E	sym:onto_mcp::handle_tool_call	calls	sym:onto_mcp::resolve_state	onto-oracle/onto_mcp.py:L136	
+E	sym:onto_mcp::handle_tool_call	calls	sym:onto_mcp::run_oracle	onto-oracle/onto_mcp.py:L300	
+E	sym:onto_mcp::main	calls	sym:onto_mcp::write_msg	onto-oracle/onto_mcp.py:L352	
+E	sym:onto_mcp::main	calls	sym:onto_mcp::handle_tool_call	onto-oracle/onto_mcp.py:L342	
+E	sym:onto_mcp::main	calls	sym:main::main	onto-oracle/onto_mcp.py:L360	ambiguous(2 defs)
+E	sym:main::main	calls	sym:engine::run_cli	onto-oracle/src/main.rs:L5	
+E	sym:cli_library_equivalence::cli_and_library_produce_equivalent_packets_dags_and_receipts_including_after_edits	calls	sym:cli_library_equivalence::bin	onto-oracle/tests/cli_library_equivalence.rs:L102	
+E	sym:cli_library_equivalence::cli_and_library_produce_equivalent_packets_dags_and_receipts_including_after_edits	calls	sym:lib::init	onto-oracle/tests/cli_library_equivalence.rs:L74	
+E	sym:cli_library_equivalence::cli_and_library_produce_equivalent_packets_dags_and_receipts_including_after_edits	calls	sym:lib::note	onto-oracle/tests/cli_library_equivalence.rs:L75	
+E	sym:cli_library_equivalence::cli_and_library_produce_equivalent_packets_dags_and_receipts_including_after_edits	calls	sym:lib::ask_plan_json	onto-oracle/tests/cli_library_equivalence.rs:L77	
+E	sym:cli_library_equivalence::cli_and_library_produce_equivalent_packets_dags_and_receipts_including_after_edits	calls	sym:lib::ask_packet	onto-oracle/tests/cli_library_equivalence.rs:L78	
+E	sym:cli_library_equivalence::cli_and_library_produce_equivalent_packets_dags_and_receipts_including_after_edits	calls	sym:lib::check_cmd	onto-oracle/tests/cli_library_equivalence.rs:L80	
+E	sym:cli_library_equivalence::cli_and_library_produce_equivalent_packets_dags_and_receipts_including_after_edits	calls	sym:lib::ask_receipt_json	onto-oracle/tests/cli_library_equivalence.rs:L108	
+E	sym:cli_library_equivalence::cycle_with_downstream_dependent_stays_blocked_in_plan_dag	calls	sym:lib::init	onto-oracle/tests/cli_library_equivalence.rs:L129	
+E	sym:cli_library_equivalence::cycle_with_downstream_dependent_stays_blocked_in_plan_dag	calls	sym:lib::note	onto-oracle/tests/cli_library_equivalence.rs:L130	
+E	sym:cli_library_equivalence::cycle_with_downstream_dependent_stays_blocked_in_plan_dag	calls	sym:lib::ask_plan	onto-oracle/tests/cli_library_equivalence.rs:L139	
 E	proof:suite	observed_by	inv_honesty_lattice		TESTED_DYNAMIC
 E	proof:suite	observed_by	inv_fail_closed_lock		TESTED_DYNAMIC
 E	proof:suite	observed_by	inv_strict_load		TESTED_DYNAMIC
 E	proof:suite	observed_by	inv_readonly_ask		TESTED_DYNAMIC
 E	proof:suite	observed_by	inv_mutate_baseline		TESTED_DYNAMIC
-E	proof:suite	observed_by	inv_dx_v0119		TESTED_DYNAMIC
 E	proof:suite	observed_by	inv_calendar_overflow		TESTED_DYNAMIC
+E	proof:suite	observed_by	inv_b1_core_extract		TESTED_DYNAMIC
 M	baseline_app_imports	__future__,json,os,pathlib,re,subprocess,sys,typing
-M	baseline_files	onto_mcp.py,src/calendar.rs,src/main.rs,src/store.rs
+M	baseline_files	onto-oracle-core/src/calendar.rs,onto-oracle-core/src/engine.rs,onto-oracle-core/src/lib.rs,onto-oracle-core/src/store.rs,onto-oracle/anneal_proof/lib.rs,onto-oracle/onto_mcp.py,onto-oracle/src/main.rs,onto-oracle/tests/cli_library_equivalence.rs
 M	baseline_imports	__future__,json,os,pathlib,re,subprocess,sys,typing
-M	baseline_root	/Users/tima/erisinky-wt/exp-lab/crates/onto-oracle
-M	baseline_sync_counts	src/main.rs:1,src/store.rs:2
+M	baseline_root	/Users/tima/erisinky-wt/exp-lab/crates
+M	baseline_sync_counts	onto-oracle-core/src/engine.rs:1,onto-oracle-core/src/store.rs:4
 M	baseline_tests	
-M	git_head	b2adbd5
+M	git_head	7288e05
 M	host_chip	Apple M5 Max
-M	proof_cmd:proof:lock_self_proof_v0114	cargo test --manifest-path /Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/Cargo.toml
-M	proof_cmd:proof:lock_self_proof_v0115	cargo test --manifest-path /Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/Cargo.toml
-M	proof_cmd:proof:self_proof_v0114	cargo test --manifest-path /Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/Cargo.toml
-M	proof_cmd:proof:suite	cargo test --manifest-path /Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/Cargo.toml
-M	proof_cmd:suite	cargo test --manifest-path /Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/Cargo.toml
-M	proof_mode:proof:lock_self_proof_v0114	cmd
-M	proof_mode:proof:lock_self_proof_v0115	cmd
-M	proof_mode:proof:self_proof_v0114	cmd
+M	proof_cmd:proof:suite	cargo test --manifest-path /Users/tima/erisinky-wt/exp-lab/crates/onto-oracle-core/Cargo.toml --quiet && cargo test --manifest-path /Users/tima/erisinky-wt/exp-lab/crates/onto-oracle/Cargo.toml --quiet
 M	proof_mode:proof:suite	cmd
-M	proof_mode:suite	cmd
-M	proof_targets:proof:lock_self_proof_v0114	bug_init_root,bug_ask_status,bug_lock_steal,inv_ask_assumptions,inv_status_never_hides_taint
-M	proof_targets:proof:lock_self_proof_v0115	inv_ask_assumptions,inv_plan_hotspot_and_diff,inv_status_never_hides_taint,bug_ask_status,bug_init_root,bug_lock_steal
-M	proof_targets:proof:self_proof_v0114	bug_init_root,bug_ask_status,bug_lock_steal,inv_ask_assumptions,inv_status_never_hides_taint
-M	proof_targets:proof:suite	inv_honesty_lattice,inv_fail_closed_lock,inv_strict_load,inv_readonly_ask,inv_mutate_baseline,inv_dx_v0119,inv_calendar_overflow
-M	proof_targets:suite	suite
+M	proof_targets:proof:suite	inv_honesty_lattice,inv_fail_closed_lock,inv_strict_load,inv_readonly_ask,inv_mutate_baseline,inv_calendar_overflow,inv_b1_core_extract

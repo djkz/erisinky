@@ -160,7 +160,7 @@ pub struct SearchLog {
     pub hits: usize,
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct OntologyGraph {
     pub anchors: BTreeMap<String, Anchor>,
     pub nodes: BTreeMap<String, Node>,

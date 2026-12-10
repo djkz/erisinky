@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "Native Rust semantic-ontology graph & deterministic oracle for memory, math, science, and coding proofs."
 
+[dependencies]
+onto-oracle-core = { path = "../onto-oracle-core" }
+
 [profile.release]
 opt-level = 3
 lto = true
