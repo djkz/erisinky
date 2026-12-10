@@ -37,7 +37,7 @@ The pure **Rust + Metal 4 inference engine crate** (`inkling` + `inkling::api`),
 - **Only `+2.0 GiB` over Q4 (`18.3 GiB` vs `16.3 GiB`, vs `26.4 GiB` full `Q8_0`):** Keeps lossless 8-bit weights on every precision-sensitive tensor (attention, embeddings, LM head, MoE `down_proj`) while leaving bandwidth-bound `gate_up` at Q4.
 - **Stop paying the Q4 overthinking tax:** On hard math + code gates, eliminating Q4 quantization noise cut thinking tokens **`-51.5%`** (`30,571 → 14,822`) and raised DSpark acceptance (`3.04` vs `2.66`), so **4 lossless 8-bit loops run near 3L Q4 wall-clock** despite doing 33% more depth per token.
 - **Same-machine M5 Max `n=10` regression guard (`temp=0.6`, `seed=42`):** On easy/saturated first-10 slices (`GPQA #1–10`: `9/10` vs `9/10`; `AIME 2026 #1–10`: `10/10` vs `10/10`; `LiveBench #1–10`: `7/10` vs `8/10`, flipping hard `lb2_00` `FAIL 83.1s → PASS 78.8s`), `4L Q8_HYBRID` confirms zero degradation while running **faster end-to-end wall-clock on GPQA (`199.5s` vs `203.5s`, `-14.8%` tokens)** and **`90%` of 3L Q4 decode speed on AIME (`87.6` vs `97.2 tok/s`)**.
-- **Where `Q8_HYBRID + 4L` actually separates from 3L Q4 (full hard suites below):** `+16.7 to +20.0 pp` on AIME 2025 (`N=30`), `+13.3 pp` on LiveCodeBench v6 (`+30 pp` on Hard), `+20.3 pp` on LiveBench 2.0 Coding (`N=128`), and `+4.0 pp` vs `--fast` on GPQA Diamond (`N=100`).
+- **Pure-engine vs. full-stack attribution:** On pure text (no tools/LoRAs), `4L + LoopCD(0.25)` + `Q8_HYBRID` delivers the speed/overthinking win (`-51.5%` thinking tokens on hard gates, higher DSpark acceptance) and lifts bare AIME 2025 from `80.0% → 86.7%` and GPQA Diamond (`N=100`) from `75.0% → 79.0%`. Larger full-suite jumps in Section 4 below (`100%` AIME 2025, `90%` LCB v6, `79.3%` LiveBench 2.0) come from pairing this engine with mid-CoT tools (`python_exec` / `wb_check`), Basin-Lock KV rewind, and `.ilora` Brain Plugins — **not** bare `Q8_HYBRID` alone.
 
 ### 3. Speed Stack Breakdown (12 Separate Engine Improvements Over `origin/main`)
 
@@ -56,20 +56,20 @@ The pure **Rust + Metal 4 inference engine crate** (`inkling` + `inkling::api`),
 | **11** | **In-process `PersonaHook` / `AdapterPool` `.ilora` hot-swap** | **`<0.001 ms` in-proc / `<0.1 ms` HTTP** pointer move per `17 MiB` role | `inkling::api` / `inkarus` |
 | **12** | **Thinking-only `L17-Coda` dynamic steering + `4L↔3L` Heartbeat / Basin-Lock** | Compresses thinking only (`0.000%` effect on answer); `-36%` wall on Heartbeat; `<1 ms` rewind | `--think-compress` / `+dyn_think` |
 
-### 4. Full-Suite Accuracy vs. Base 3L & 2026 Frontier Peers
+### 4. Full-Suite Accuracy vs. Base 3L & 2026 Frontier Peers *(Exact Stack Labeled Per Row)*
 
-| Benchmark | Base Inkling 3L | **`turbo-varloop` (18 GiB Laptop)** | Delta vs. Base | Qwen4-35B-A3B | DeepSeek-V4 Pro | GPT-6.2 Sol | Claude Sonnet 5.5 |
+| Benchmark | Base Inkling 3L | **Full `turbo-varloop` Stack** | Stack Used | Qwen4-35B-A3B | DeepSeek-V4 Pro | GPT-6.2 Sol | Claude Sonnet 5.5 |
 |---|---:|---:|---|---:|---:|---:|---:|
-| **Official AIME 2025** (`N=30`) | `80.0%` / `83.3%` | **`100.0%` (`30/30`)** | **`+16.7 to +20.0 pp`** | — | `100.0%` *(V4)* | — | — |
-| **Official AIME 2026** (`N=30`, 32K cap) | — | **`90.0%` (`27/30` strict)** | zero cherry-picking | — | `96.7%` | — | — |
-| **LiveCodeBench v6** (`lcb_mix30` blind) | `76.7%` | **`90.0%` (`27/30`)** | **`+13.3 pp`** (`+30 pp` Hard) | — | `93.5%` | — | — |
-| **LiveBench 2.0 Coding** (`N=128`) | `59.0%` | **`79.3%` strict** (`84.6%*` relaxed) | **`+20.3 pp`** | — | — | `83.7%` | `77.2%` |
-| **GPQA Diamond** (`N=100`) | `75.0%` | **`79.0%`** *(Physics `90.0%`)* | **`+4.0 pp`** | `86.9%` | `92.4%` | `96.0%` | `95.6%` |
-| **6-Lang Adversarial Review** (Cold Sheriff v3) | `88.6%` *(v1)* | **`97.1%` (`34/35`)** · `8.3%` FP | **`+8.5 pp`, `4×` fewer FPs** | — | — | — | — |
-| **DeepSWE v1.1** (overnight monolithic) | `48.2%` | **`15.4%` (`2/13` binary)** · *4 at 95–99%* | *active cliff — see below* | `61.8%` | `62.8%` | — | `48.2%` *(S5)* |
-| **Terminal-Bench 4.1** (4-task cliff) | `5.6%` | **`0/4` overnight** · *S2/S3 climbing* | *active cliff — see below* | `21.2%` | — | `61.5%` | `70.6%` *(4.0)* |
+| **Official AIME 2025** (`N=30`) | `80.0%` / `83.3%` | **`86.7%`** *(bare)* · **`100.0%`** *(w/ tools)* | Bare `4L+LoopCD` vs. mid-CoT `python_exec` | — | `100.0%` *(V4)* | — | — |
+| **Official AIME 2026** (`N=30`, 32K cap) | — | **`90.0%` (`27/30` strict)** | `4L+LoopCD` + mid-CoT `python_exec` | — | `96.7%` | — | — |
+| **LiveCodeBench v6** (`lcb_mix30` blind) | `76.7%` | **`90.0%` (`27/30`)** | `4L` + Round-4A KL-GRPO `.ilora` | — | `93.5%` | — | — |
+| **LiveBench 2.0 Coding** (`N=128`) | `59.0%` *(bare 3L)* | **`79.3%` strict** (`84.6%*` relaxed) | `4L` + Basin-Lock rewind + harness (`wb_check`) | — | — | `83.7%` | `77.2%` |
+| **GPQA Diamond** (`N=100`) | `75.0%` | **`79.0%`** *(Physics `90.0%`)* | Bare `4L+LoopCD` (no tools/LoRA) | `86.9%` | `92.4%` | `96.0%` | `95.6%` |
+| **6-Lang Adversarial Review** (Cold Sheriff v3) | `88.6%` *(v1)* | **`97.1%` (`34/35`)** · `8.3%` FP | `4L` + Cold Sheriff v3 `.ilora` + `.zrk` bus | — | — | — | — |
+| **DeepSWE v1.1** (overnight monolithic) | `48.2%` | **`15.4%` (`2/13` binary)** · *4 at 95–99%* | *active cliff — moved to `djkz/inkarus`* | `61.8%` | `62.8%` | — | `48.2%` *(S5)* |
+| **Terminal-Bench 4.1** (4-task cliff) | `5.6%` | **`0/4` overnight** · *climbing in `inkarus`* | *active cliff — moved to `djkz/inkarus`* | `21.2%` | — | `61.5%` | `70.6%` *(4.0)* |
 
-> **Honest Snapshot (Where We Are Right Now):** Across verified math and single-file code, our 18 GiB laptop engine already hits **91.6% of DeepSeek-V4 Pro** and passes **Claude Sonnet 5.5** on LiveBench 2.0 Coding (`79.3%` vs `77.2%`) at **103.3 tok/s** (and `45.55 tok/s` at `157K` ctx via `V-Skip + INT8 Far-K`). The base engine is locked clean (`Q8_HYBRID`, zero harness lock-in); multi-file SWE accuracy now lives in [`djkz/inkarus`](https://github.com/djkz/inkarus) as mountable **Brain Plugins** (`[plugins.onto-oracle]` + `[plugins.review]` 7-Skeptic Sheriff + `[plugins.archive]` `1L .zrk` file KV cache), evaluated on our verified Clean-8 SWE suite (`mvcc-lsm-compaction` + 4 clean DeepSWE repos + 3 LiveBench 2.0 tasks).
+> **Honest Snapshot (Where We Are Right Now):** The **pure engine** (`this repo`, locked clean at `Q8_HYBRID + 4L + ws5p + scale300 + V-Skip + INT8 Far-K`) owns speed, `-51.5%` lower overthinking on hard gates, and `2-layer .zrk` KV primitives. The full-suite accuracy peaks above (`100%` AIME 2025, `90%` LCB v6, `79.3%` LiveBench 2.0) combine the engine with mid-CoT tools, Basin-Lock KV rewind, and `.ilora` adapters — all multi-file SWE harness & Brain Plugin work now lives in [`djkz/inkarus`](https://github.com/djkz/inkarus) (`[plugins.onto-oracle]` + `[plugins.review]` + `[plugins.archive]`), evaluated on our Clean-8 SWE suite (`mvcc-lsm-compaction` + 4 clean DeepSWE repos + 3 LiveBench 2.0 tasks).
 
 *(Full apples-to-apples peer audit: [How Close Is an 18 GiB Laptop Model to DeepSeek-V4, Sol & Sonnet 5.5?](https://dj.kz/posts/pr11-system-card-vs-frontier))*
 
