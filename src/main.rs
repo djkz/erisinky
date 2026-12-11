@@ -118,7 +118,7 @@ struct Opts {
     batch: String, prompts_file: String, shared: bool, independent: bool, max_mem: Option<f64>, check: bool,
     adapter: String, adapter_set: bool, adapter_strength: f32, long: usize, port: u16, ticks: usize, max_kv: usize, silence_penalty: f32,
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
-    eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
+    eris: String, eris_set: bool, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
     dspark: String, dspark_on: bool, dspark_set: bool, spec_k: usize, dspark_bf16: bool, no_spec: bool,
     fast: bool, fast_explicit: bool, spec_explicit: bool,
@@ -141,6 +141,7 @@ fn parse() -> (String, Opts) {
                        adapter: DEFAULT_ADAPTER.into(), adapter_set: false, adapter_strength: 1.0, long: 0, port: 8765, ticks: 96, max_kv: 4096, silence_penalty: 0.0,
                        interrupt: String::new(), interrupt_at: 14, peer_kv: String::new(), temp_set: false,
                        eris: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/eris/pass3_think/adapter_final.ilora".into(),
+                       eris_set: false,
                        ziz: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/zizzyinky/run1/adapter_best.ilora".into(),
                        webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
@@ -161,7 +162,7 @@ fn parse() -> (String, Opts) {
             "-a" | "--adapter" => { o.adapter = v(); o.adapter_set = true; }
             "--adapter-strength" => o.adapter_strength = v().parse().expect("adapter-strength"),
             "--long" => o.long = v().parse().expect("long"),
-            "--eris" => o.eris = v(),
+            "--eris" => { o.eris = v(); o.eris_set = true; }
             "--ziz" => o.ziz = v(),
             "--webui" => o.webui = v(),
             "--contexts" => o.contexts = v(),
@@ -1979,6 +1980,13 @@ fn harvest_dspark(o: &Opts) {
     let (mut ink, info) = Inkling::load(&cfg).unwrap_or_else(|e| die(e));
     if !info.dspark {
         die(format!("policy {policy} has no +dspark: nothing drafts"));
+    }
+    if o.eris_set && !o.eris.is_empty() && o.eris != "none" {
+        let ad0 = persona::PersonaAdapter::load(&ink.eng, &o.eris).unwrap_or_else(|e| die(e));
+        let ad1 = persona::PersonaAdapter::empty(&ink.eng, "none");
+        let hook = persona::PersonaHook::new(&ink.eng, ad0, ad1);
+        ink.eng.attach_persona(hook);
+        ink.eng.set_persona_blend(0.0, o.adapter_strength, persona::PersonaParts::All);
     }
     ink.set_spec_k(spec_k);
     let s = Sampling { temp: if o.temp_set { o.temp } else { 0.0 }, top_p: o.top_p, top_k: o.top_k };
