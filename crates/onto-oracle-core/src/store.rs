@@ -152,6 +152,9 @@ pub struct Edge {
     pub dst: String,
     pub anchor: String,
     pub note: String,
+    /// True ONLY for indexer/toolchain-extracted code edges (`calls`, `imports`, `async_boundary`),
+    /// never for user/planner DSL edges (`note` / `edge`).
+    pub raw_code: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -239,12 +242,24 @@ impl OntologyGraph {
                     g.nodes.insert(n.id.clone(), n);
                 }
                 Some("E") if parts.len() >= 6 => {
+                    let src = unesc(parts[1]);
+                    let rel = unesc(parts[2]);
+                    let dst = unesc(parts[3]);
+                    let raw_code = match parts.get(6).copied() {
+                        Some("1") => true,
+                        Some("0") => false,
+                        _ => {
+                            matches!(rel.as_str(), "calls" | "imports" | "async_boundary")
+                                && (src.starts_with("sym:") || src.starts_with("file:"))
+                        }
+                    };
                     g.edges.push(Edge {
-                        src: unesc(parts[1]),
-                        rel: unesc(parts[2]),
-                        dst: unesc(parts[3]),
+                        src,
+                        rel,
+                        dst,
                         anchor: unesc(parts[4]),
                         note: unesc(parts[5]),
+                        raw_code,
                     });
                 }
                 Some("S") if parts.len() >= 3 => {
@@ -305,12 +320,13 @@ impl OntologyGraph {
         }
         for e in &self.edges {
             out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\t{}\n",
+                "E\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 esc(&e.src),
                 esc(&e.rel),
                 esc(&e.dst),
                 esc(&e.anchor),
-                esc(&e.note)
+                esc(&e.note),
+                if e.raw_code { "1" } else { "0" }
             ));
         }
         for s in &self.searches {

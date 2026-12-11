@@ -946,7 +946,8 @@ fn detect_sync_tag(line: &str) -> Option<&'static str> {
         || low.contains(".lock(") || low.contains(".rlock(") || low.contains(".unlock(")
         || low.contains(".acquire(") || low.contains("lock.release(") || low.contains("mutex.release(")
         || low.contains("sem.release(") || low.contains("asyncio.lock")
-        || low.contains("rwlock") || low.contains("create_new(")
+        || low.contains("rwlock<") || low.contains("rwlock::") || low.contains("::rwlock")
+        || low.contains("sync.rwlock") || low.contains("create_new(")
     {
         Some("lock")
     } else if low.contains("std::mutex") || low.contains("std::shared_mutex") || low.contains("pthread_mutex")
@@ -987,7 +988,7 @@ fn push_unique_edge(g: &mut OntologyGraph, src: String, rel: String, dst: String
         if !note.is_empty() { existing.note = note; }
         return false;
     }
-    g.edges.push(Edge { src, rel, dst, anchor, note });
+    g.edges.push(Edge { src, rel, dst, anchor, note, raw_code: false });
     true
 }
 
@@ -1047,7 +1048,12 @@ fn extract_called_sites(raw_line: &str) -> Vec<(Option<&str>, &str)> {
             }
             if end > j {
                 let ident = &line[j..end];
-                if ident.len() >= 3 && !is_common_kw(ident) && !ident.as_bytes()[0].is_ascii_digit() {
+                let is_scope_qual = j >= 2 && &bytes[j - 2..j] == b"::";
+                let allow_scoped_ctor = is_scope_qual && matches!(ident, "new" | "open" | "default");
+                if ident.len() >= 3
+                    && (!is_common_kw(ident) || allow_scoped_ctor)
+                    && !ident.as_bytes()[0].is_ascii_digit()
+                {
                     // Check for `Qual::ident` or `recv.ident` or `recv->ident`
                     let mut qual: Option<&str> = None;
                     let qend = if j >= 2 && &bytes[j - 2..j] == b"::" {
@@ -1104,6 +1110,7 @@ pub fn ingest_code_from_source(g: &mut OntologyGraph, view: &dyn SourceView, qui
 
     let mut entries: Vec<(String, String, String, String)> = Vec::new();
     let mut skipped_non_code: Vec<String> = Vec::new();
+    let mut skipped_non_code_all: Vec<String> = Vec::new();
     let mut skipped_non_code_paths: BTreeSet<String> = BTreeSet::new();
     let mut skipped_non_code_total = 0usize;
     for raw_rel in manifest {
@@ -1123,16 +1130,20 @@ pub fn ingest_code_from_source(g: &mut OntologyGraph, view: &dyn SourceView, qui
                 Ok(t) => {
                     skipped_non_code_total += 1;
                     skipped_non_code_paths.insert(rel.clone());
+                    let entry = format!("{rel}(oversized:{}B)", t.len());
+                    skipped_non_code_all.push(entry.clone());
                     if skipped_non_code.len() < 16 {
-                        skipped_non_code.push(format!("{rel}(oversized:{}B)", t.len()));
+                        skipped_non_code.push(entry);
                     }
                     continue;
                 }
                 Err(_) => {
                     skipped_non_code_total += 1;
                     skipped_non_code_paths.insert(rel.clone());
+                    let entry = format!("{rel}(unreadable)");
+                    skipped_non_code_all.push(entry.clone());
                     if skipped_non_code.len() < 16 {
-                        skipped_non_code.push(format!("{rel}(unreadable)"));
+                        skipped_non_code.push(entry);
                     }
                     continue;
                 }
@@ -1147,6 +1158,7 @@ pub fn ingest_code_from_source(g: &mut OntologyGraph, view: &dyn SourceView, qui
     }
     if skipped_non_code.is_empty() {
         g.meta.remove("skipped_non_code");
+        g.meta.remove("skipped_non_code_all");
     } else {
         let extra = skipped_non_code_total.saturating_sub(skipped_non_code.len());
         let summary = if extra > 0 {
@@ -1155,6 +1167,7 @@ pub fn ingest_code_from_source(g: &mut OntologyGraph, view: &dyn SourceView, qui
             skipped_non_code.join(", ")
         };
         g.meta.insert("skipped_non_code".into(), summary);
+        g.meta.insert("skipped_non_code_all".into(), skipped_non_code_all.join("\n"));
     }
 
     let root_label = view.root_label();
@@ -1262,7 +1275,7 @@ fn ingest_code_entries(
     let mut add_edge_fast = |g: &mut OntologyGraph, src: String, rel: String, dst: String, anchor: String, note: String| -> bool {
         let key = (src.clone(), rel.clone(), dst.clone());
         if edge_keys.insert(key) {
-            g.edges.push(Edge { src, rel, dst, anchor, note });
+            g.edges.push(Edge { src, rel, dst, anchor, note, raw_code: true });
             true
         } else {
             false
@@ -1869,7 +1882,21 @@ fn ingest_code_entries(
                                         || nl.contains(&format!("sym:{ql}/"))
                                 })
                                 .collect();
-                            if !exact.is_empty() { (exact, true) } else { (targets, false) }
+                            if !exact.is_empty() {
+                                (exact, true)
+                            } else {
+                                // Same-file Rust `Type::new(...)` / method call where `impl Type` isn't encoded in the symbol ID:
+                                let same_file: Vec<&String> = targets
+                                    .iter()
+                                    .copied()
+                                    .filter(|nid| g.nodes.get(nid.as_str()).is_some_and(|dn| dn.anchor.starts_with(&file_prefix)))
+                                    .collect();
+                                if ext == "rs" && same_file.len() == 1 {
+                                    (same_file, true)
+                                } else {
+                                    (targets, false)
+                                }
+                            }
                         } else {
                             let same_file: Vec<&String> = targets
                                 .iter()
@@ -1894,13 +1921,29 @@ fn ingest_code_entries(
                                 let imported_dst = pass1_imports.contains(&(rel.clone(), dfile.to_string()));
                                 let same_go_pkg = ext == "go"
                                     && Path::new(rel).parent() == Path::new(dfile).parent();
+                                fn rust_pkg_root(p: &str) -> &str {
+                                    if let Some((pre, _)) = p.split_once("/src/") {
+                                        pre
+                                    } else if let Some((pre, _)) = p.split_once("/tests/") {
+                                        pre
+                                    } else if p.starts_with("src/") || p.starts_with("tests/") {
+                                        "."
+                                    } else {
+                                        ""
+                                    }
+                                }
+                                let same_rust_crate = ext == "rs" && {
+                                    let rp = rust_pkg_root(rel);
+                                    let dp = rust_pkg_root(dfile);
+                                    !rp.is_empty() && rp == dp
+                                };
                                 let py_unproven_attr = ext == "py"
                                     && lookup_qual.is_some()
                                     && !matched_by_qual_or_local;
                                 let note = if narrowed_len > 1 {
                                     format!("ambiguous({} defs)", narrowed_len)
                                 } else if py_unproven_attr
-                                    || (!same_file_dst && !matched_by_qual_or_local && !imported_dst && !same_go_pkg)
+                                    || (!same_file_dst && !matched_by_qual_or_local && !imported_dst && !same_go_pkg && !same_rust_crate)
                                 {
                                     "inferred:bare_call".to_string()
                                 } else {
@@ -2003,6 +2046,7 @@ fn ingest_code_entries(
                                 dst: dst_e,
                                 anchor: format!("{fa}:L{lno}"),
                                 note: note_e,
+                                raw_code: true,
                             });
                         }
                     }
@@ -2040,6 +2084,7 @@ fn ingest_code_entries(
                                 dst: dst_e,
                                 anchor: format!("{fa}:L{lno}"),
                                 note: note_e,
+                                raw_code: true,
                             });
                         }
                     }
@@ -2048,8 +2093,10 @@ fn ingest_code_entries(
             continue;
         }
         let distinct_files: BTreeSet<&str> = sites.iter().map(|(f, _, _)| f.as_str()).collect();
+        let all_send_only = !sites.is_empty() && sites.iter().all(|(_, t, _)| t == "CHAN_SEND");
+        let all_recv_only = !sites.is_empty() && sites.iter().all(|(_, t, _)| t == "CHAN_RECV");
         let mut emitted_cross = false;
-        if !is_generic_local_res(&res) && distinct_files.len() >= 2 && distinct_files.len() <= 8 {
+        if !is_generic_local_res(&res) && !all_send_only && !all_recv_only && distinct_files.len() >= 2 && distinct_files.len() <= 8 {
             let files_vec: Vec<&str> = distinct_files.into_iter().collect();
             for i in 0..files_vec.len() {
                 for j in (i + 1)..files_vec.len() {
@@ -2071,6 +2118,7 @@ fn ingest_code_entries(
                             dst: dst_e,
                             anchor: format!("{fa}:L{lno}"),
                             note: note_e,
+                            raw_code: true,
                         });
                         emitted_cross = true;
                     }
@@ -2099,6 +2147,7 @@ fn ingest_code_entries(
                             dst: dst_e,
                             anchor: format!("{fa}:L{lno}"),
                             note: note_e,
+                            raw_code: true,
                         });
                     }
                 }
@@ -3640,7 +3689,7 @@ fn is_raw_code_node(n: &Node) -> bool {
 }
 
 pub fn is_raw_code_edge(e: &Edge) -> bool {
-    e.rel == "calls" || e.rel == "imports" || e.rel == "async_boundary"
+    e.raw_code
 }
 
 fn compute_target_hash(g: &OntologyGraph, target: &str) -> Option<(String, String)> {
@@ -4386,7 +4435,7 @@ pub fn compute_plan_slices_with_source(
         } else {
             st
         };
-        let key = if is_test_path(f) { format!("zzz_test_{base_key}") } else { base_key };
+        let key = if is_test_path(f) { format!("\x01test:{base_key}") } else { format!("\x00prod:{base_key}") };
         slice_files.entry(key).or_default().push(f.clone());
     }
     let mut file_to_slice: HashMap<String, String> = HashMap::new();
@@ -4564,12 +4613,15 @@ pub fn compute_plan_slices_with_source(
                     merged_slices.insert(k.clone(), fl.clone());
                 }
             } else {
-                let all_test = comp.iter().all(|k| k.starts_with("zzz_test_"));
-                let clean_parts: Vec<&str> = comp.iter().map(|k| k.trim_start_matches("zzz_test_")).collect();
+                let all_test = comp.iter().all(|k| k.starts_with("\x01test:"));
+                let clean_parts: Vec<&str> = comp
+                    .iter()
+                    .map(|k| k.strip_prefix("\x00prod:").or_else(|| k.strip_prefix("\x01test:")).unwrap_or(k.as_str()))
+                    .collect();
                 let base_key = if all_test {
-                    format!("zzz_test_{}", clean_parts.join("+"))
+                    format!("\x01test:{}", clean_parts.join("+"))
                 } else {
-                    clean_parts.join("+")
+                    format!("\x00prod:{}", clean_parts.join("+"))
                 };
                 let mut merged_key = base_key.clone();
                 while existing_singletons.contains(&merged_key) || merged_slices.contains_key(&merged_key) {
@@ -4696,18 +4748,24 @@ pub fn compute_plan_slices_with_source(
         while c < tot && c < 131_072 { c *= 2; }
         c
     };
-    // Build collision-free public slice names BEFORE emitting `PlanSlice` so stripping `zzz_test_`
-    // can NEVER make a test slice collide with an SCC/production slice of the same base name!
+    // Build collision-free public slice names from typed internal keys (`\x00prod:` vs `\x01test:`)
+    // so production files (even named `src/zzz_test_widget.rs`) can NEVER collide with test slices!
     let mut public_names: HashMap<String, String> = HashMap::new();
     let mut used_public: HashSet<String> = HashSet::new();
     for sk in slice_files.keys() {
-        if !sk.starts_with("zzz_test_") {
-            public_names.insert(sk.clone(), sk.clone());
-            used_public.insert(sk.clone());
+        if let Some(base) = sk.strip_prefix("\x00prod:") {
+            let mut cand = base.to_string();
+            let mut seq = 2usize;
+            while used_public.contains(&cand) {
+                cand = format!("{base}#{seq}");
+                seq += 1;
+            }
+            public_names.insert(sk.clone(), cand.clone());
+            used_public.insert(cand);
         }
     }
     for sk in slice_files.keys() {
-        if let Some(stripped) = sk.strip_prefix("zzz_test_") {
+        if let Some(stripped) = sk.strip_prefix("\x01test:") {
             let mut cand = if used_public.contains(stripped) {
                 format!("test:{stripped}")
             } else {
@@ -4720,6 +4778,9 @@ pub fn compute_plan_slices_with_source(
             }
             used_public.insert(cand.clone());
             public_names.insert(sk.clone(), cand);
+        } else if !public_names.contains_key(sk) {
+            public_names.insert(sk.clone(), sk.clone());
+            used_public.insert(sk.clone());
         }
     }
 
@@ -4835,17 +4896,19 @@ fn compute_boundary_cut_and_unmatched(
             continue;
         }
         let norm = crate::native_graph::normalize_anchor_path(raw);
-        let before = core_set.len();
+        let mut matched_any = false;
         if let Some(a) = resolve_anchor(g, &norm) {
             core_set.insert(a.id.clone());
+            matched_any = true;
         } else {
             for k in g.anchors.keys() {
                 if k.contains(&norm) {
                     core_set.insert(k.clone());
+                    matched_any = true;
                 }
             }
         }
-        if core_set.len() == before && !core_set.contains(&norm) {
+        if !matched_any {
             unmatched.push(raw.clone());
         }
     }
@@ -4857,7 +4920,9 @@ fn compute_boundary_cut_and_unmatched(
             }
         }
     }
-    (crate::native_graph::compute_boundary_cut(g, &core_set, is_test_path), unmatched)
+    let mut rep = crate::native_graph::compute_boundary_cut(g, &core_set, is_test_path);
+    rep.unmatched_targets = unmatched.clone();
+    (rep, unmatched)
 }
 
 pub fn compute_boundary_cut_for_targets(
@@ -4871,10 +4936,13 @@ pub fn format_boundary_cut(g: &OntologyGraph, targets: &[String]) -> String {
     format_boundary_cut_bounded(g, targets, usize::MAX)
 }
 
-/// Budget-aware boundary cut formatter: strictly enforces `out.len() <= max_bytes`, caps `CORE_FILES`
-/// and diagnostics to `<= 25%` of `max_bytes`, and allocates the remaining `>= 75%` fairly across
-/// `OUTSIDE_EDGE`, `UNTESTED_PUB`, and `ASYNC_EDGE` with explicit omitted counts and `UNMATCHED_TARGETS`.
+/// Budget-aware boundary cut formatter: strictly enforces `out.len() <= max_bytes` (even for tiny budgets),
+/// caps `CORE_FILES` and diagnostics to `<= 25%` of `max_bytes`, and allocates the remaining `>= 75%` fairly across
+/// `OUTSIDE_EDGE`, `UNTESTED_PUB`, and `ASYNC_EDGE` (skipping oversized rows instead of aborting the section!).
 pub fn format_boundary_cut_bounded(g: &OntologyGraph, targets: &[String], max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
     let (cut, unmatched) = compute_boundary_cut_and_unmatched(g, targets);
     let tc = g.meta.get("native_toolchains").map(String::as_str).unwrap_or("scanner-only");
     let diag = g.meta.get("adapter_diagnostics").map(String::as_str).unwrap_or("");
@@ -4889,6 +4957,13 @@ pub fn format_boundary_cut_bounded(g: &OntologyGraph, targets: &[String], max_by
         cut.async_boundaries.len(),
         tc
     );
+    if max_bytes != usize::MAX && header.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !header.is_char_boundary(end) {
+            end -= 1;
+        }
+        return header[..end].to_string();
+    }
     out.push_str(&header);
 
     let push_capped_line = |buf: &mut String, line: &str, cap: usize| {
@@ -4979,7 +5054,8 @@ pub fn format_boundary_cut_bounded(g: &OntologyGraph, targets: &[String], max_by
             let fits_cap = max_bytes == usize::MAX || (used + line.len() <= eff_cap) || (shown == 0 && line.len() <= cap_bytes);
             let fits_total = max_bytes == usize::MAX || out.len() + line.len() <= max_bytes;
             if !fits_cap || !fits_total {
-                break;
+                // Skip oversized rows instead of aborting the section so shorter subsequent rows still fit (P1-16).
+                continue;
             }
             out.push_str(&line);
             used += line.len();
@@ -5217,7 +5293,17 @@ fn cmd_query_with_source(
             if matched.len() > 100 {
                 println!("  ... ({} more files omitted)", matched.len() - 100);
             }
-            if let Some(skipped) = g.meta.get("skipped_non_code") {
+            if !pat.is_empty() {
+                if let Some(all_skipped) = g.meta.get("skipped_non_code_all") {
+                    let hits: Vec<&str> = all_skipped
+                        .lines()
+                        .filter(|l| matches_pipe_filter(l, &pat))
+                        .collect();
+                    if !hits.is_empty() {
+                        println!("SKIPPED_NON_CODE (matching): {}", hits.join(", "));
+                    }
+                }
+            } else if let Some(skipped) = g.meta.get("skipped_non_code") {
                 println!("SKIPPED_NON_CODE: {skipped}");
             }
             if let Some(pruned) = g.meta.get("pruned_deleted_anchors") {
@@ -6240,7 +6326,20 @@ pub fn dispatch_with_source(
                     if dispatch(g, &["query".into(), "check".into()])? { dirty = true; }
                 }
             } else if matches!(q, "locks" | "files" | "symbols" | "timeline" | "latest" | "absent" | "checklist" | "assumptions" | "render" | "plan" | "diff" | "unused" | "research" | "draft" | "boundaries") {
-                let sub_args: Vec<String> = args[i..].to_vec();
+                // Consume `--repo <dir>` if supplied on `ask <subcommand>` instead of leaking it as a filter/target (N13).
+                let mut sub_args: Vec<String> = Vec::new();
+                let mut k = i;
+                while k < args.len() {
+                    if args[k] == "--repo" {
+                        if k + 1 >= args.len() {
+                            return Err("ask: --repo requires a directory path".into());
+                        }
+                        k += 2;
+                        continue;
+                    }
+                    sub_args.push(args[k].clone());
+                    k += 1;
+                }
                 let mut qv = vec!["query".into()];
                 qv.extend(sub_args);
                 if dispatch(g, &qv)? { dirty = true; }
@@ -6381,11 +6480,17 @@ pub fn dispatch_with_source(
                 println!("REFUTED [{rnode}]: {reason}");
                 dirty = true;
             } else if let Some(ref mf) = mut_file {
+                if source.is_some() {
+                    return Err("host check --mutate is disabled on mounted SourceView".into());
+                }
                 let test_cmd = cmd_str.as_deref().ok_or("check --mutate <file> requires --cmd \"<test>\"")?;
                 let target_lines = parse_line_spec(&lines_csv);
                 cmd_mutate(g, mf, test_cmd, &target_lines, 8, timeout_s)?;
                 dirty = true;
             } else if let Some(ref c) = cmd_str {
+                if source.is_some() {
+                    return Err("host check --cmd is disabled on mounted SourceView; run via mounted backend".into());
+                }
                 let targets: Vec<String> = if !nodes_csv.is_empty() {
                     nodes_csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
                 } else if id_explicit {
@@ -6414,6 +6519,9 @@ pub fn dispatch_with_source(
                 dirty = true;
             }
             if do_reprove {
+                if source.is_some() {
+                    return Err("host check --reprove is disabled on mounted SourceView".into());
+                }
                 let pids: Vec<String> = g
                     .meta
                     .keys()
@@ -6495,6 +6603,9 @@ pub fn dispatch_with_source(
             Ok(())
         }
         "reprove" => {
+            if source.is_some() {
+                return Err("host saved-proof replay is disabled on mounted SourceView; run via mounted backend check --cmd".into());
+            }
             let raw_id = args.get(i).ok_or("reprove requires <proof_id>")?;
             let pid = if g.meta.contains_key(&format!("proof_cmd:{raw_id}")) {
                 raw_id.clone()
@@ -6618,6 +6729,9 @@ pub fn dispatch_with_source(
                 println!("WAIVED [{mid}]: {reason}");
                 Ok(())
             } else {
+                if source.is_some() {
+                    return Err("host mutate execution is disabled on mounted SourceView".into());
+                }
                 let rel_file = first;
                 let mut shell_cmd: Option<&str> = None;
                 let mut lines: Vec<usize> = Vec::new();
@@ -6834,6 +6948,9 @@ pub fn dispatch_with_source(
                     String::new()
                 }
             });
+            if id.starts_with("proof:") || kind == "proof" || g.nodes.get(&id).is_some_and(|n| n.kind == "proof") {
+                return Err(format!("cannot declare or overwrite proof node `{id}` via note/node (proofs are minted only by verifier)"));
+            }
             g.nodes.insert(
                 id.clone(),
                 Node { id: id.clone(), kind, value, anchor: anchor.clone(), date: date.clone(), status: final_status.clone(), proof, hash: line_hash.clone() },
@@ -6896,6 +7013,9 @@ pub fn dispatch_with_source(
             }
         }
         "prove" => {
+            if source.is_some() {
+                return Err("host prove execution is disabled on mounted SourceView; run via mounted backend check --cmd".into());
+            }
             let nid = args.get(i).ok_or("prove requires <id_or_csv> [--nodes a,b] [--expect-red] (--py|--py-file|--cmd) <arg>")?;
             let mut py: Option<&str> = None;
             let mut py_file: Option<&str> = None;
@@ -7329,7 +7449,7 @@ mod tests {
             anchor: "a1:L1".into(), date: "2023-05-01".into(), status: "VERIFIED".into(),
             proof: "ok".into(), hash: "abcd:1234".into(),
         });
-        g.edges.push(Edge { src: "n1".into(), rel: "implies".into(), dst: "n2".into(), anchor: "a1:L1".into(), note: "note\t1".into() });
+        g.edges.push(Edge { src: "n1".into(), rel: "implies".into(), dst: "n2".into(), anchor: "a1:L1".into(), note: "note\t1".into(), raw_code: false });
         g.searches.push(SearchLog { query: "foo|bar".into(), hits: 0 });
         g.meta.insert("kv:a1".into(), "/tmp/a1.zrk2|abcd|512|zrk2".into());
         g.save(&st).unwrap();

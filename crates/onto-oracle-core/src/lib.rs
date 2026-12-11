@@ -61,6 +61,15 @@ impl FsSourceView {
     }
 }
 
+fn resolve_contained_file(root: &Path, path: &Path) -> Option<PathBuf> {
+    let canon = fs::canonicalize(path).ok()?;
+    if canon.starts_with(root) && canon.is_file() {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
 fn walk_fs_rel(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
     let rd = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
     for entry in rd.flatten() {
@@ -72,9 +81,23 @@ fn walk_fs_rel(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), Str
         ) {
             continue;
         }
-        if p.is_dir() {
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            // Never recurse into symlinked directories; admit symlinked files ONLY if canonical target stays inside root.
+            if resolve_contained_file(root, &p).is_some() {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push(rel);
+            }
+        } else if ft.is_dir() {
             walk_fs_rel(root, &p, out)?;
-        } else if p.is_file() {
+        } else if ft.is_file() {
             let rel = p
                 .strip_prefix(root)
                 .unwrap_or(&p)
@@ -102,6 +125,7 @@ impl SourceView for FsSourceView {
         }
         // Use `git ls-files -z` whenever `self.root` is anywhere inside a Git worktree (root OR subdirectory!),
         // with NUL-delimited raw paths so non-ASCII filenames (`café.py`) are never C-quoted or dropped.
+        // Every entry is canonical-containment checked so symlinks pointing outside `self.root` are excluded (N10).
         if let Ok(o) = std::process::Command::new("git")
             .args(["-C", &self.root.to_string_lossy(), "ls-files", "-z", "--cached", "--others", "--exclude-standard"])
             .output()
@@ -112,7 +136,7 @@ impl SourceView for FsSourceView {
                     .split(|&b| b == 0)
                     .filter(|part| !part.is_empty())
                     .map(|part| String::from_utf8_lossy(part).replace('\\', "/"))
-                    .filter(|l| !l.is_empty() && self.root.join(l).is_file())
+                    .filter(|l| !l.is_empty() && resolve_contained_file(&self.root, &self.root.join(l)).is_some())
                     .collect();
                 out.sort();
                 out.dedup();
@@ -126,12 +150,16 @@ impl SourceView for FsSourceView {
     }
 
     fn read(&self, rel_path: &str) -> Result<String, String> {
-        let path = if self.root.is_file() {
-            self.root.clone()
-        } else {
-            self.root.join(rel_path)
-        };
-        fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))
+        if self.root.is_file() {
+            return fs::read_to_string(&self.root).map_err(|e| format!("read {}: {e}", self.root.display()));
+        }
+        let candidate = self.root.join(rel_path);
+        let canon = fs::canonicalize(&candidate)
+            .map_err(|e| format!("read {}: {e}", candidate.display()))?;
+        if !canon.starts_with(&self.root) {
+            return Err(format!("path escapes repository root: {rel_path}"));
+        }
+        fs::read_to_string(&canon).map_err(|e| format!("read {}: {e}", canon.display()))
     }
 
     fn root_label(&self) -> String {
@@ -501,6 +529,7 @@ impl Oracle {
                     dst: clean.to_string(),
                     anchor: String::new(),
                     note: String::new(),
+                    raw_code: false,
                 });
             }
         }
@@ -1568,5 +1597,135 @@ mod tests {
             !o_rs.graph().edges.iter().any(|e| e.rel == "async_boundary"),
             "#[cfg(test)] local channels must NOT create production async_boundary edges"
         );
+    }
+
+    #[test]
+    fn astra_reaudit2_core_regressions() {
+        // 1. N3 (P0): Mounted SourceView MUST refuse `?reprove(...)` host execution!
+        let mut mem_n3 = MemorySourceView::new("mem://n3");
+        mem_n3.insert("src/a.rs", "pub fn a() -> i32 { 1 }\n");
+        let mut o_n3 = Oracle::new();
+        o_n3.init_from_source(&mem_n3).unwrap();
+        o_n3.graph_mut().meta.insert("proof_cmd:proof:p1".into(), "echo SHOULD_NOT_RUN".into());
+        o_n3.graph_mut().meta.insert("proof_mode:proof:p1".into(), "cmd".into());
+        let err = o_n3.note_with_source("?reprove(proof:p1)", &mem_n3).unwrap_err();
+        assert!(err.contains("disabled on mounted SourceView"), "N3: unexpected error: {err}");
+
+        // 2. P0-2: DSL cannot overwrite/create proof nodes, and DSL `calls` edge is NOT marked raw_code!
+        assert!(
+            o_n3.note_with_source("@proof:p1 = constraint(\"forged\", src/a.rs:L1)", &mem_n3).is_err(),
+            "P0-2: DSL must not create or overwrite proof:* nodes"
+        );
+        o_n3.note_with_source("@n1 = plan(\"one\", src/a.rs:L1)\n@n2 = plan(\"two\", src/a.rs:L1)\n@n1 -calls-> @n2", &mem_n3).unwrap();
+        let dsl_edge = o_n3.graph().edges.iter().find(|e| e.src == "n1" && e.dst == "n2").unwrap();
+        assert!(!dsl_edge.raw_code, "P0-2: DSL-authored edge must NEVER have raw_code=true");
+        assert!(!engine::is_raw_code_edge(dsl_edge));
+
+        // 3. P1-13: `src/zzz_test_widget.rs` vs `tests/widget.rs` must NEVER collide internally!
+        let mut mem_p13 = MemorySourceView::new("mem://p13");
+        mem_p13.insert("src/zzz_test_widget.rs", "pub fn widget() -> i32 { 1 }\n");
+        mem_p13.insert("tests/widget.rs", "fn test_widget() {}\n");
+        let mut o_p13 = Oracle::new();
+        o_p13.init_from_source(&mem_p13).unwrap();
+        o_p13.note_with_source(
+            "@p1 = plan(\"prod\", src/zzz_test_widget.rs:L1)\n@p2 = plan(\"tst\", tests/widget.rs:L1)\n@p2 -depends_on-> @p1",
+            &mem_p13,
+        ).unwrap();
+        let (p13_slices, _, _) = o_p13.ask_plan_with_source(&mem_p13);
+        assert_eq!(p13_slices.len(), 2, "P1-13: zzz_test_widget and tests/widget must remain 2 distinct slices: {p13_slices:?}");
+        let ts = p13_slices.iter().find(|s| s.editable.contains(&"tests/widget.rs".to_string())).unwrap();
+        assert!(ts.depends_on.contains(&"zzz_test_widget".to_string()), "P1-13: declared dep dropped: {ts:?}");
+
+        // 4. P1-14: Python `from mod import Adapter; Adapter().ping()` does NOT clear `Published.ping`,
+        //    AND Rust same-file `AstEditTool::new` + same-crate `k.pack_text()` ARE detected as tested!
+        let td = std::env::temp_dir().join(format!("onto_reaudit2_p14_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(td.join("pkg")).unwrap();
+        fs::create_dir_all(td.join("tests")).unwrap();
+        fs::write(
+            td.join("pkg/svc.py"),
+            "class Adapter:\n    def ping(self):\n        return 1\nclass Published:\n    def ping(self):\n        return 2\n",
+        ).unwrap();
+        fs::write(
+            td.join("tests/test_adapter.py"),
+            "from pkg.svc import Adapter\ndef test_a():\n    a = Adapter()\n    assert a.ping() == 1\n",
+        ).unwrap();
+        let mut o_py = Oracle::new();
+        o_py.init(&td).unwrap();
+        let cut_py = o_py.ask_boundaries(&["pkg/svc.py".into()]);
+        assert!(
+            cut_py.untested_public_entries.iter().any(|s| s.contains("Published::ping")),
+            "P1-14: calling Adapter.ping must NOT clear Published.ping: {:?}",
+            cut_py.untested_public_entries
+        );
+        let _ = fs::remove_dir_all(&td);
+
+        let mut mem_rs = MemorySourceView::new("mem://p14_rs");
+        mem_rs.insert(
+            "crates/kernel/src/kernel.rs",
+            "pub struct Kernel;\nimpl Kernel {\n    pub fn pack_text(&self) -> usize { 1 }\n}\n",
+        );
+        mem_rs.insert(
+            "crates/kernel/tests/mount_text.rs",
+            "#[test]\nfn t_pack() {\n    let k = Kernel;\n    let _ = k.pack_text();\n}\n",
+        );
+        mem_rs.insert(
+            "plugins/fs-tools/src/ast.rs",
+            "pub struct AstEditTool;\nimpl AstEditTool {\n    pub fn new() -> Self { Self }\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t_new() { let _ = AstEditTool::new(); }\n}\n",
+        );
+        mem_rs.insert("plugins/other/src/a.rs", "pub fn new() {}\n");
+        mem_rs.insert("plugins/other/src/b.rs", "pub fn new() {}\n");
+        mem_rs.insert("plugins/other/src/c.rs", "pub fn new() {}\n");
+        let mut o_rs = Oracle::new();
+        o_rs.init_from_source(&mem_rs).unwrap();
+        let cut_rs = o_rs.ask_boundaries(&["crates/kernel/src/kernel.rs".into(), "plugins/fs-tools/src/ast.rs".into()]);
+        assert!(
+            !cut_rs.untested_public_entries.iter().any(|s| s.contains("pack_text") || s.contains("ast::new")),
+            "P1-14: direct Rust test calls to pack_text and AstEditTool::new should be recognized as tested: {:?}",
+            cut_rs.untested_public_entries
+        );
+
+        // 5. P1-16 + Dogfood P2: tiny budgets strictly <= max_bytes, oversized row skipped without dropping shorter row,
+        //    and valid alias alongside full path is NOT reported unmatched!
+        let mut mem_b = MemorySourceView::new("mem://p16");
+        let long_f = "src/very_long_directory_name_for_testing_row_skip_behavior_in_bounded_formatter/alpha_long.rs";
+        mem_b.insert(long_f, "pub fn a_extremely_long_exported_function_name_exceeding_remaining_row_budget_by_a_lot() {}\n");
+        mem_b.insert("src/z.rs", "pub fn z() {}\n");
+        let mut o_b = Oracle::new();
+        o_b.init_from_source(&mem_b).unwrap();
+        assert_eq!(o_b.format_boundaries_bounded(&["src/z.rs".into()], 0).len(), 0);
+        assert!(o_b.format_boundaries_bounded(&["src/z.rs".into()], 64).len() <= 64);
+        let cut_alias = o_b.ask_boundaries(&["src/z.rs".into(), "z.rs".into()]);
+        assert!(cut_alias.unmatched_targets.is_empty(), "valid alias z.rs must not be unmatched: {:?}", cut_alias.unmatched_targets);
+
+        // 6. N10: FsSourceView rejects symlinks escaping repository root!
+        #[cfg(unix)]
+        {
+            let base = std::env::temp_dir().join(format!("onto_n10_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            let repo = base.join("repo");
+            let outside = base.join("outside");
+            fs::create_dir_all(&repo).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(repo.join("ok.rs"), "pub fn ok() {}\n").unwrap();
+            fs::write(outside.join("secret.rs"), "pub fn secret() {}\n").unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.rs"), repo.join("escape.rs")).unwrap();
+            std::os::unix::fs::symlink(&outside, repo.join("escape_dir")).unwrap();
+            let view = FsSourceView::new(&repo);
+            let files = view.manifest().unwrap();
+            assert!(files.contains(&"ok.rs".to_string()));
+            assert!(!files.iter().any(|f| f.contains("escape") || f.contains("secret")), "N10: symlink leaked into manifest: {files:?}");
+            assert!(view.read("escape.rs").is_err(), "N10: FsSourceView::read must reject escaping symlink");
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // 7. Dogfood P2: `has_rust_rwlock` is NOT a sync_site, and sender-only `inbox.send` does NOT link two plugins!
+        let mut mem_df = MemorySourceView::new("mem://df2");
+        mem_df.insert("src/a.rs", "pub fn f(has_rust_rwlock: bool) { let _ = has_rust_rwlock; self.inbox.send(1); }\n");
+        mem_df.insert("src/b.rs", "pub fn g() { self.inbox.send(2); }\n");
+        let mut o_df = Oracle::new();
+        o_df.init_from_source(&mem_df).unwrap();
+        assert!(!o_df.graph().nodes.values().any(|n| n.kind == "sync_site"), "has_rust_rwlock must not create sync_site");
+        assert!(!o_df.graph().edges.iter().any(|e| e.rel == "async_boundary"), "sender-only inbox must not link two senders");
     }
 }

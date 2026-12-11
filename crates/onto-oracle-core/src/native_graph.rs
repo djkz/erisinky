@@ -31,6 +31,8 @@ pub struct ToolchainFacts {
 #[derive(Default, Debug, Clone)]
 pub struct BoundaryCutReport {
     pub core_files: Vec<String>,
+    /// Target arguments that matched zero indexed anchors.
+    pub unmatched_targets: Vec<String>,
     /// `(outside_file, edge_count, reasons_summary)`
     pub outside_boundaries: Vec<(String, usize, String)>,
     /// Public entry symbols inside `core_files` with `direct_test_callers == 0`.
@@ -1183,9 +1185,13 @@ def emit_calls(rel, src_sid, fn_node, cls_name, spref):
             matched = []
             if imp_info:
                 dst_f, orig_n = imp_info
+                dst_spref = dst_f.rsplit(".", 1)[0]
                 for r, sid in cands:
                     if r != dst_f: continue
-                    if orig_n is None or f"::{orig_n}::{callee}" in sid or sid.endswith(f"::{callee}"):
+                    if orig_n is None:
+                        if sid == f"sym:{dst_spref}::{callee}":
+                            matched.append(sid)
+                    elif f"::{orig_n}::{callee}" in sid:
                         matched.append(sid)
             else:
                 for r, sid in cands:
@@ -1514,6 +1520,7 @@ pub fn merge_toolchain_facts(g: &mut OntologyGraph, facts: &ToolchainFacts) -> (
                 dst: key.2.clone(),
                 anchor: anchor.clone(),
                 note: note.clone(),
+                raw_code: true,
             });
             existing_edge_idx.insert(key, idx);
             merged_imports += 1;
@@ -1538,6 +1545,7 @@ pub fn merge_toolchain_facts(g: &mut OntologyGraph, facts: &ToolchainFacts) -> (
                 dst: key.2.clone(),
                 anchor: anchor.clone(),
                 note: note.clone(),
+                raw_code: true,
             });
             existing_edge_idx.insert(key, idx);
         }
