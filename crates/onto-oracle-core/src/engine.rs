@@ -24,7 +24,7 @@ fn read_anchor_text(a: &Anchor, source: Option<&dyn SourceView>) -> Option<Strin
 
 fn usage() {
     eprintln!(
-        "onto-oracle v0.12.0 — Dual-Profile Semantic-Ontology & Honest Proof Engine\n\n\
+        "onto-oracle v0.12.1 — Dual-Profile Semantic-Ontology & Honest Proof Engine\n\n\
 PROFILES:\n\
   onto-oracle [--state|-s <file>] <cmd> ...            Simple Coding & Memory (lean 4-verb: init/ask/note/check)\n\
   onto-oracle --research [--state|-s <file>] <cmd> ... Advanced Research (or `onto-research`: hardware/kernel axioms, candidates, theorems, refute, dead-kernel surfacing, idle-GPU guard)\n\n\
@@ -355,7 +355,7 @@ pub fn format_receipt_json(g: &OntologyGraph, r: &ReceiptReport, relocated: usiz
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     format!(
-        "{{\"schema_version\":1,\"oracle_version\":\"0.12.0\",\"receipt_id\":{},\"revision\":{},\"verdict\":{},\"tainted\":{},\"relocated\":{},\"stale\":{},\"taints\":{},\"unknown_surfaces\":{},\"trust_items\":{},\"counts\":{{\"anchors\":{},\"symbols\":{},\"sync_sites\":{},\"working\":{},\"certified\":{},\"tested_dynamic\":{},\"stale\":{},\"open_assumptions\":{},\"open_mutants\":{},\"proofs\":{}}},\"obligations\":{}}}",
+        "{{\"schema_version\":1,\"oracle_version\":\"0.12.1\",\"receipt_id\":{},\"revision\":{},\"verdict\":{},\"tainted\":{},\"relocated\":{},\"stale\":{},\"taints\":{},\"unknown_surfaces\":{},\"trust_items\":{},\"counts\":{{\"anchors\":{},\"symbols\":{},\"sync_sites\":{},\"working\":{},\"certified\":{},\"tested_dynamic\":{},\"stale\":{},\"open_assumptions\":{},\"open_mutants\":{},\"proofs\":{}}},\"obligations\":{}}}",
         json_esc(&r.receipt_hash),
         revision,
         json_esc(&r.verdict),
@@ -395,7 +395,7 @@ fn cmd_draft(g: &OntologyGraph, target: Option<&str>) {
         println!("# onto-oracle draft: no matching indexed anchors (run `onto-oracle init <repo>` first)");
         return;
     }
-    println!("# onto-oracle v0.12.0 pre-anchored DSL draft (pipe edited output to `onto-oracle note -`)");
+    println!("# onto-oracle v0.12.1 pre-anchored DSL draft (pipe edited output to `onto-oracle note -`)");
     for a in anchors {
         let stem: String = Path::new(&a.id)
             .file_stem()
@@ -695,10 +695,24 @@ fn is_anchorable_repo_file(rel: &str, ext: &str) -> bool {
     if is_code_ext(ext) {
         return true;
     }
-    if matches!(ext, "sh" | "bash" | "mk" | "cmake" | "sql" | "proto") {
-        return true;
+    if rel.contains(".egg-info/") || rel.contains(".dist-info/") {
+        return false;
     }
     let fname = Path::new(rel).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if matches!(
+        fname,
+        "Cargo.lock" | "uv.lock" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "poetry.lock"
+    ) {
+        return false;
+    }
+    if matches!(
+        ext,
+        "sh" | "bash" | "mk" | "cmake" | "sql" | "proto"
+            | "html" | "htm" | "jinja" | "jinja2" | "j2" | "css" | "scss"
+            | "toml" | "yaml" | "yml" | "txt"
+    ) {
+        return true;
+    }
     matches!(
         fname,
         "Makefile"
@@ -1098,7 +1112,14 @@ pub fn ingest_code_from_source(g: &mut OntologyGraph, view: &dyn SourceView, qui
         if !is_anchorable_repo_file(&rel, &ext) {
             continue;
         }
-        let txt = view.read(&rel)?;
+        let txt = if is_code_ext(&ext) {
+            view.read(&rel)?
+        } else {
+            match view.read(&rel) {
+                Ok(t) if t.len() <= 256 * 1024 => t,
+                _ => continue,
+            }
+        };
         let anchor_path = match view.host_root() {
             Some(hr) if hr.is_file() => hr.to_string_lossy().to_string(),
             Some(hr) => hr.join(&rel).to_string_lossy().to_string(),
@@ -1204,6 +1225,9 @@ fn ingest_code_entries(
             rel.clone(),
             Anchor { id: rel.clone(), raw_date: String::new(), iso_date: String::new(), path: anchor_path.clone() },
         );
+        if !is_code_ext(ext) {
+            continue;
+        }
         let spref = sym_prefix_for(rel, &stem_counts);
         let is_c_like = matches!(ext.as_str(), "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh");
         let mut cur_class: Option<String> = None;
@@ -4131,6 +4155,7 @@ pub fn compute_plan_slices_with_source(
 ) -> (Vec<PlanSlice>, usize, Vec<String>) {
     let mut touched_files: BTreeSet<String> = BTreeSet::new();
     let mut file_nodes: BTreeMap<String, Vec<&Node>> = BTreeMap::new();
+    let mut valid_working: Vec<&Node> = Vec::new();
     for n in g.nodes.values().filter(|n| {
         !is_raw_code_node(n)
             && n.kind != "proof"
@@ -4139,16 +4164,29 @@ pub fn compute_plan_slices_with_source(
                 "DISPROVED" | "UNVERIFIED" | "STALE" | "STALE_PROOF" | "AMBIGUOUS_RELOC"
             )
     }) {
-        if !matches!(n.kind.as_str(), "plan" | "bug" | "edit" | "invariant" | "constraint") {
-            continue;
+        if matches!(n.kind.as_str(), "plan" | "bug" | "edit" | "invariant" | "constraint") {
+            valid_working.push(n);
         }
+    }
+    let has_explicit_plan_or_edit = valid_working
+        .iter()
+        .any(|n| matches!(n.kind.as_str(), "plan" | "edit") && !n.anchor.is_empty());
+    let mut evidence_only_files: BTreeSet<String> = BTreeSet::new();
+    for n in &valid_working {
         let (base_a, _) = parse_line_anchor(&n.anchor);
         if let Some(a) = resolve_anchor(g, &base_a) {
             if !a.id.is_empty() {
-                touched_files.insert(a.id.clone());
+                if !has_explicit_plan_or_edit || matches!(n.kind.as_str(), "plan" | "edit") {
+                    touched_files.insert(a.id.clone());
+                } else {
+                    evidence_only_files.insert(a.id.clone());
+                }
                 file_nodes.entry(a.id.clone()).or_default().push(n);
             }
         }
+    }
+    for f in &touched_files {
+        evidence_only_files.remove(f);
     }
     let mut sync_counts: BTreeMap<String, usize> = BTreeMap::new();
     for n in g.nodes.values().filter(|n| n.kind == "sync_site") {
@@ -4161,8 +4199,21 @@ pub fn compute_plan_slices_with_source(
     }
     let mut auto_lock_hotspots: BTreeSet<String> = BTreeSet::new();
     if !touched_files.is_empty() {
+        let mut connected_to_touched: BTreeSet<String> = BTreeSet::new();
+        for e in &g.edges {
+            if matches!(e.rel.as_str(), "imports" | "async_boundary") {
+                let src_f = e.src.strip_prefix("file:").unwrap_or(&e.src);
+                let dst_f = e.dst.strip_prefix("file:").unwrap_or(&e.dst);
+                if touched_files.contains(src_f) {
+                    connected_to_touched.insert(dst_f.to_string());
+                }
+                if touched_files.contains(dst_f) {
+                    connected_to_touched.insert(src_f.to_string());
+                }
+            }
+        }
         for (f, cnt) in &sync_counts {
-            if *cnt >= 3 && !touched_files.contains(f) {
+            if *cnt >= 3 && !touched_files.contains(f) && connected_to_touched.contains(f) {
                 touched_files.insert(f.clone());
                 auto_lock_hotspots.insert(f.clone());
             }
@@ -4343,14 +4394,21 @@ pub fn compute_plan_slices_with_source(
                     ro_deps.entry(src_sk.clone()).or_default().insert(dst_f.to_string());
                 }
             }
-        } else if matches!(e.rel.as_str(), "depends_on" | "requires") {
+        } else if matches!(e.rel.as_str(), "depends_on" | "requires" | "guards" | "satisfies" | "fixes") {
             if let (Some(sn), Some(dn)) = (g.nodes.get(&e.src), g.nodes.get(&e.dst)) {
                 let (sa, _) = parse_line_anchor(&sn.anchor);
                 let (da, _) = parse_line_anchor(&dn.anchor);
                 if let (Some(src_a), Some(dst_a)) = (resolve_anchor(g, &sa), resolve_anchor(g, &da)) {
-                    if let (Some(src_sk), Some(dst_sk)) = (file_to_slice.get(&src_a.id), file_to_slice.get(&dst_a.id)) {
-                        if src_sk != dst_sk {
-                            deps.entry(src_sk.clone()).or_default().insert(dst_sk.clone());
+                    if let Some(src_sk) = file_to_slice.get(&src_a.id) {
+                        if matches!(e.rel.as_str(), "depends_on" | "requires") {
+                            if let Some(dst_sk) = file_to_slice.get(&dst_a.id) {
+                                if src_sk != dst_sk {
+                                    deps.entry(src_sk.clone()).or_default().insert(dst_sk.clone());
+                                }
+                            }
+                        }
+                        if evidence_only_files.contains(&dst_a.id) {
+                            ro_deps.entry(src_sk.clone()).or_default().insert(dst_a.id.clone());
                         }
                     }
                 }
@@ -7103,7 +7161,7 @@ mod tests {
         // 2. Structured JSON receipt (P0-14 / P1-A) emits separate `anchor_status` and `evidence_status`.
         let r = compute_receipt(&g, None);
         let js = format_receipt_json(&g, &r, 0, 0);
-        assert!(js.starts_with("{\"schema_version\":1,\"oracle_version\":\"0.12.0\","), "got: {js}");
+        assert!(js.starts_with("{\"schema_version\":1,\"oracle_version\":\"0.12.1\","), "got: {js}");
         assert!(js.contains("\"verdict\":\"UNKNOWN\""), "got: {js}");
         assert!(js.contains("\"anchor_status\":\"ANCHORED_LINE\""), "got: {js}");
         assert!(js.contains("\"evidence_status\":\"UNVERIFIED\""), "got: {js}");

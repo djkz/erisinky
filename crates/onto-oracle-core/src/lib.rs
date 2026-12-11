@@ -1284,4 +1284,45 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&td);
     }
+
+    #[test]
+    fn v0121_evidence_files_excluded_from_editable_slices_and_templates_indexed() {
+        let mut mem = MemorySourceView::new("mem://v0121_slices_and_templates");
+        mem.insert("crash_report.txt", "Flush 352 missed key pk:000237\n");
+        mem.insert("templates/layout.html", "<nav><a href=\"/home\">Home</a></nav>\n");
+        mem.insert("src/core.py", "def fix_me(x):\n    return x\n");
+        mem.insert(
+            "src/unrelated_locks.py",
+            "import threading\na = threading.Lock()\nb = threading.Lock()\nc = threading.Lock()\nd = threading.Lock()\n",
+        );
+
+        let mut o = Oracle::new();
+        o.init_from_source(&mem).unwrap();
+        assert!(o.graph().anchors.contains_key("crash_report.txt"), ".txt incident report must be anchored on init");
+        assert!(o.graph().anchors.contains_key("templates/layout.html"), ".html template must be anchored on init");
+        assert!(
+            !o.graph().nodes.values().any(|n| n.kind == "symbol" && n.anchor.starts_with("templates/layout.html")),
+            "non-code template must not generate fake symbol nodes"
+        );
+
+        o.note_with_source(
+            "@inc = bug(\"flush 352 missed key\", crash_report.txt:L1)\n\
+             @nav = constraint(\"preserve layout nav\", templates/layout.html:L1)\n\
+             @p_fix = plan(\"fix core\", src/core.py:L1)\n\
+             @p_fix -guards-> @inc\n\
+             @p_fix -satisfies-> @nav",
+            &mem,
+        )
+        .unwrap();
+
+        let (slices, _, _) = o.ask_plan_with_source(&mem);
+        assert_eq!(slices.len(), 1, "only editable plan/edit file src/core.py should form an editable slice: {:?}", slices);
+        assert_eq!(slices[0].editable, vec!["src/core.py".to_string()]);
+        assert!(
+            slices[0].readonly_deps.contains(&"crash_report.txt".to_string())
+                && slices[0].readonly_deps.contains(&"templates/layout.html".to_string()),
+            "evidence-only files should stay in readonly_deps: {:?}",
+            slices[0].readonly_deps
+        );
+    }
 }
