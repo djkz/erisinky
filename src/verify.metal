@@ -808,9 +808,11 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
         }
 
         float pr[MAX_T];
+        float l_prev[MAX_T];
         #pragma unroll
         for (uint t = 0u; t < (uint) MAX_T; t++) {
             pr[t] = 0.0f;
+            l_prev[t] = l[t];
             if (t < T) {
                 float scv = acc[t];
                 scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
@@ -822,7 +824,8 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
                     const float mx = max(m[t], blk_mx);
                     const float sc = (m[t] > SPARSE_NEG_THR) ? exp(m[t] - mx) : 0.0f;
                     pr[t] = vt ? exp(scv - mx) : 0.0f;
-                    l[t] = l[t] * sc + simd_sum(pr[t]) * 0.25f;
+                    l_prev[t] = l[t] * sc;
+                    l[t] = l_prev[t] + simd_sum(pr[t]) * 0.25f;
                     m[t] = mx;
                     o[t] *= sc;
                     if (vskip_far) l_ref[t] *= sc;
@@ -841,8 +844,8 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
                 #pragma unroll
                 for (uint t = 0u; t < (uint) MAX_T; t++) {
                     if (t < T) {
-                        const float dropped = (jvalid && !keep_k) ? pr[t] : 0.0f;
-                        l[t] = max(0.0f, l[t] - simd_sum(dropped) * 0.25f);
+                        const float kept_p = (jvalid && keep_k) ? pr[t] : 0.0f;
+                        l[t] = l_prev[t] + simd_sum(kept_p) * 0.25f;
                     }
                 }
             }
@@ -882,13 +885,13 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
 
     if (lane == 0) {
         #pragma unroll
-        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = l[t]; }
+        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = (l[t] > 1e-30f) ? l[t] : 0.0f; }
     }
     #pragma unroll
     for (uint t = 0u; t < (uint) MAX_T; t++) {
         if (t < T) {
-            const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
-            os_[sg][t][lane] = half4(o[t] * inv_l);
+            const float inv_l = (l[t] > 1e-30f) ? (1.0f / l[t]) : 0.0f;
+            os_[sg][t][lane] = half4(clamp(o[t] * inv_l, -65000.0f, 65000.0f));
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -918,7 +921,8 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
                 O += w * O0;
             }
             const ulong oi = (ulong) (t0 + t) * (NH * HD) + H * HD + tid;
-            out[oi] = half((O / L) * sigm(float(gate[oi])));
+            const float ratio = (L > 1e-30f) ? (O / L) : 0.0f;
+            out[oi] = half(clamp(ratio * sigm(float(gate[oi])), -65000.0f, 65000.0f));
         }
     } else {
         device float * P = A + a.part_off;
@@ -968,7 +972,8 @@ kernel void k_attn_combine_verify(device float * A [[buffer(2)]], constant Dense
     const ulong oi = (ulong) t * (NH * HD) + H * HD + tid;
     device const half * gate = (device const half *) (A + a.gate_off);
     device half * out = (device half *) (A + a.out_off);
-    out[oi] = half((O / L) * sigm(float(gate[oi])));
+    const float ratio = (L > 1e-30f) ? (O / L) : 0.0f;
+    out[oi] = half(clamp(ratio * sigm(float(gate[oi])), -65000.0f, 65000.0f));
 }
 
 // ============================================================================================================
@@ -1290,13 +1295,13 @@ kernel void k_attn_wht_verify_t(device const uchar * PB [[buffer(1)]], device fl
 
     if (lane == 0) {
         #pragma unroll
-        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = l[t]; }
+        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = (l[t] > 1e-30f) ? l[t] : 0.0f; }
     }
     #pragma unroll
     for (uint t = 0u; t < (uint) MAX_T; t++) {
         if (t < T) {
-            const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
-            os_[sg][t][lane] = half4(o[t] * inv_l);
+            const float inv_l = (l[t] > 1e-30f) ? (1.0f / l[t]) : 0.0f;
+            os_[sg][t][lane] = half4(clamp(o[t] * inv_l, -65000.0f, 65000.0f));
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1627,13 +1632,13 @@ kernel void k_attn_swa_tiered_verify_t(device const uchar * PB [[buffer(1)]], de
 
     if (lane == 0) {
         #pragma unroll
-        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = l[t]; }
+        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = (l[t] > 1e-30f) ? l[t] : 0.0f; }
     }
     #pragma unroll
     for (uint t = 0u; t < (uint) MAX_T; t++) {
         if (t < T) {
-            const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
-            os_[sg][t][lane] = half4(o[t] * inv_l);
+            const float inv_l = (l[t] > 1e-30f) ? (1.0f / l[t]) : 0.0f;
+            os_[sg][t][lane] = half4(clamp(o[t] * inv_l, -65000.0f, 65000.0f));
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1667,7 +1672,8 @@ kernel void k_attn_swa_tiered_verify_t(device const uchar * PB [[buffer(1)]], de
             const float L = exp(-M) + wi;
             const float O = wi * float(o_in[t][tid]);
             const ulong oi = (ulong) (t0 + t) * (NH * HD) + H * HD + tid;
-            out[oi] = half((O / L) * sigm(float(gate[oi])));
+            const float ratio = (L > 1e-30f) ? (O / L) : 0.0f;
+            out[oi] = half(clamp(ratio * sigm(float(gate[oi])), -65000.0f, 65000.0f));
         }
         return;
     }
@@ -1739,13 +1745,13 @@ kernel void k_attn_swa_tiered_verify_t(device const uchar * PB [[buffer(1)]], de
 
     if (lane == 0) {
         #pragma unroll
-        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = l[t]; }
+        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = (l[t] > 1e-30f) ? l[t] : 0.0f; }
     }
     #pragma unroll
     for (uint t = 0u; t < (uint) MAX_T; t++) {
         if (t < T) {
-            const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
-            os_[sg][t][lane] = half4(o[t] * inv_l);
+            const float inv_l = (l[t] > 1e-30f) ? (1.0f / l[t]) : 0.0f;
+            os_[sg][t][lane] = half4(clamp(o[t] * inv_l, -65000.0f, 65000.0f));
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -6289,13 +6295,13 @@ kernel void k_attn_swa_tiered_verify_sk_t(device const uchar * PB [[buffer(1)]],
 
     if (lane == 0u) {
         #pragma unroll
-        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = l[t]; }
+        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = (l[t] > 1e-30f) ? l[t] : 0.0f; }
     }
     #pragma unroll
     for (uint t = 0u; t < (uint) MAX_T; t++) {
         if (t < T) {
-            const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
-            os_[sg][t][lane] = half4(o[t] * inv_l);
+            const float inv_l = (l[t] > 1e-30f) ? (1.0f / l[t]) : 0.0f;
+            os_[sg][t][lane] = half4(clamp(o[t] * inv_l, -65000.0f, 65000.0f));
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -6392,13 +6398,13 @@ kernel void k_attn_swa_tiered_verify_sk_t(device const uchar * PB [[buffer(1)]],
 
     if (lane == 0u) {
         #pragma unroll
-        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = l[t]; }
+        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = (l[t] > 1e-30f) ? l[t] : 0.0f; }
     }
     #pragma unroll
     for (uint t = 0u; t < (uint) MAX_T; t++) {
         if (t < T) {
-            const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
-            os_[sg][t][lane] = half4(o[t] * inv_l);
+            const float inv_l = (l[t] > 1e-30f) ? (1.0f / l[t]) : 0.0f;
+            os_[sg][t][lane] = half4(clamp(o[t] * inv_l, -65000.0f, 65000.0f));
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -6719,13 +6725,13 @@ kernel void k_attn_wht_verify_sk_t(device const uchar * PB [[buffer(1)]], device
 
     if (lane == 0u) {
         #pragma unroll
-        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = l[t]; }
+        for (uint t = 0u; t < (uint) MAX_T; t++) if (t < T) { ms_[sg][t] = m[t]; ls_[sg][t] = (l[t] > 1e-30f) ? l[t] : 0.0f; }
     }
     #pragma unroll
     for (uint t = 0u; t < (uint) MAX_T; t++) {
         if (t < T) {
-            const float inv_l = (l[t] > 0.0f) ? (1.0f / l[t]) : 0.0f;
-            os_[sg][t][lane] = half4(o[t] * inv_l);
+            const float inv_l = (l[t] > 1e-30f) ? (1.0f / l[t]) : 0.0f;
+            os_[sg][t][lane] = half4(clamp(o[t] * inv_l, -65000.0f, 65000.0f));
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

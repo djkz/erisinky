@@ -676,7 +676,7 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
             for (int h = 0; h < 3; h++) acc[h] += dot(rl[h], bb);
         }
         if (!(vskip_rel || vskip_cert) && a.lastbias != 0.0f && j == a.nkeys - 1) for (int h = 0; h < 3; h++) acc[h] += a.lastbias * 0.25f;
-        float pr[3], sc_[3];
+        float pr[3], pr_u[3], sc_[3], l_prev[3];
         for (int h = 0; h < 3; h++) {
             float t = acc[h];
             t += simd_shuffle_xor(t, 1); t += simd_shuffle_xor(t, 2);
@@ -684,7 +684,9 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
             const float mx = max(m[h], simd_max(t));
             sc_[h] = exp(m[h] - mx);
             pr[h] = exp(t - mx);
-            l[h] = l[h] * sc_[h] + simd_sum(pr[h]) * 0.25f;
+            pr_u[h] = pr[h];
+            l_prev[h] = l[h] * sc_[h];
+            l[h] = l_prev[h] + simd_sum(pr[h]) * 0.25f;
             m[h] = mx;
             o[h] *= sc_[h];
             if (vskip_rel || vskip_cert) l_ref[h] *= sc_[h];
@@ -697,14 +699,14 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
         if (vskip_rel) {
             const float tau = a.lastbias;
             const bool keep_k = valid && (
-                (pr[0] > tau * (l[0] + l_ref[0])) ||
-                (pr[1] > tau * (l[1] + l_ref[1])) ||
-                (pr[2] > tau * (l[2] + l_ref[2]))
+                (pr_u[0] > tau * (l[0] + l_ref[0])) ||
+                (pr_u[1] > tau * (l[1] + l_ref[1])) ||
+                (pr_u[2] > tau * (l[2] + l_ref[2]))
             );
             if (vskip_renorm) {
                 for (int h = 0; h < 3; h++) {
-                    const float dropped = (valid && !keep_k) ? pr[h] : 0.0f;
-                    l[h] = max(0.0f, l[h] - simd_sum(dropped) * 0.25f);
+                    const float kept_p = (valid && keep_k) ? pr_u[h] : 0.0f;
+                    l[h] = l_prev[h] + simd_sum(kept_p) * 0.25f;
                 }
             }
             uint kmask = (uint) (simd_vote::vote_t) simd_ballot(pp == 0u && keep_k);
@@ -801,7 +803,8 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
                 O += w * P[s2 * (HD + 2) + 2 + tid];
             }
             const uint i = H * HD + tid;
-            A[a.out_off + i] = O / L * sigm(A[a.gate_off + i]);
+            const float ratio = (L > 1e-30f) ? (O / L) : 0.0f;
+            A[a.out_off + i] = ratio * sigm(A[a.gate_off + i]);
         }
     }
 }
@@ -820,7 +823,8 @@ kernel void k_attn_combine(device float * A [[buffer(2)]], constant CombineArgs 
         o += w * P[s * (HD + 2) + 2 + tid];
     }
     const uint i = h * HD + tid;
-    A[a.out_off + i] = o / L * sigm(A[a.gate_off + i]);
+    const float ratio = (L > 1e-30f) ? (o / L) : 0.0f;
+    A[a.out_off + i] = ratio * sigm(A[a.gate_off + i]);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1402,7 +1406,7 @@ kernel void k_attn_far_kpack_i8(device const uchar * PB [[buffer(1)]], device fl
             const float4 bb = *(device const float4 *) (relb + d * NREL + pp * 4);
             for (int h = 0; h < 3; h++) acc[h] += dot(rl[h], bb);
         }
-        float pr[3], sc_[3];
+        float pr[3], sc_[3], l_prev[3];
         for (int h = 0; h < 3; h++) {
             float t = acc[h];
             t += simd_shuffle_xor(t, 1); t += simd_shuffle_xor(t, 2);
@@ -1410,7 +1414,8 @@ kernel void k_attn_far_kpack_i8(device const uchar * PB [[buffer(1)]], device fl
             const float mx = max(m[h], simd_max(t));
             sc_[h] = exp(m[h] - mx);
             pr[h] = exp(t - mx);
-            l[h] = l[h] * sc_[h] + simd_sum(pr[h]) * 0.25f;
+            l_prev[h] = l[h] * sc_[h];
+            l[h] = l_prev[h] + simd_sum(pr[h]) * 0.25f;
             m[h] = mx;
             o[h] *= sc_[h];
             l_ref[h] *= sc_[h];
@@ -1422,8 +1427,8 @@ kernel void k_attn_far_kpack_i8(device const uchar * PB [[buffer(1)]], device fl
         );
         if (vskip_renorm) {
             for (int h = 0; h < 3; h++) {
-                const float dropped = (valid && !keep_k) ? pr[h] : 0.0f;
-                l[h] = max(0.0f, l[h] - simd_sum(dropped) * 0.25f);
+                const float kept_p = (valid && keep_k) ? pr[h] : 0.0f;
+                l[h] = l_prev[h] + simd_sum(kept_p) * 0.25f;
             }
         }
         uint kmask = (uint) (simd_vote::vote_t) simd_ballot(pp == 0u && keep_k);

@@ -504,11 +504,21 @@ pub fn filtered_target_dist(
     if k == 0 {
         return Vec::new();
     }
-    let inv_t = 1.0 / temp.max(1e-6);
-    let max_sc = softcap(tk.vals[0], cap) * inv_t;
-    let mut probs: Vec<(u32, f32)> = Vec::with_capacity(k);
-    let mut sum = 0.0f32;
+    // Filter out any sentinel (u32::MAX) or non-finite entries defensively so an upstream NaN can never emit OOV tokens.
+    let mut valid_idx: Vec<usize> = Vec::with_capacity(k);
     for i in 0..k {
+        if tk.ids[i] != u32::MAX && tk.vals[i].is_finite() {
+            valid_idx.push(i);
+        }
+    }
+    if valid_idx.is_empty() {
+        return Vec::new();
+    }
+    let inv_t = 1.0 / temp.max(1e-6);
+    let max_sc = softcap(tk.vals[valid_idx[0]], cap) * inv_t;
+    let mut probs: Vec<(u32, f32)> = Vec::with_capacity(valid_idx.len());
+    let mut sum = 0.0f32;
+    for i in valid_idx {
         let p = (softcap(tk.vals[i], cap) * inv_t - max_sc).exp();
         probs.push((tk.ids[i], p));
         sum += p;
