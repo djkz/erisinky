@@ -1103,6 +1103,9 @@ pub fn ingest_code_from_source(g: &mut OntologyGraph, view: &dyn SourceView, qui
     manifest.dedup();
 
     let mut entries: Vec<(String, String, String, String)> = Vec::new();
+    let mut skipped_non_code: Vec<String> = Vec::new();
+    let mut skipped_non_code_paths: BTreeSet<String> = BTreeSet::new();
+    let mut skipped_non_code_total = 0usize;
     for raw_rel in manifest {
         let rel = raw_rel.replace('\\', "/").trim_start_matches("./").to_string();
         if rel.is_empty() || path_has_skip_dir(&rel) {
@@ -1117,7 +1120,22 @@ pub fn ingest_code_from_source(g: &mut OntologyGraph, view: &dyn SourceView, qui
         } else {
             match view.read(&rel) {
                 Ok(t) if t.len() <= 256 * 1024 => t,
-                _ => continue,
+                Ok(t) => {
+                    skipped_non_code_total += 1;
+                    skipped_non_code_paths.insert(rel.clone());
+                    if skipped_non_code.len() < 16 {
+                        skipped_non_code.push(format!("{rel}(oversized:{}B)", t.len()));
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    skipped_non_code_total += 1;
+                    skipped_non_code_paths.insert(rel.clone());
+                    if skipped_non_code.len() < 16 {
+                        skipped_non_code.push(format!("{rel}(unreadable)"));
+                    }
+                    continue;
+                }
             }
         };
         let anchor_path = match view.host_root() {
@@ -1127,6 +1145,17 @@ pub fn ingest_code_from_source(g: &mut OntologyGraph, view: &dyn SourceView, qui
         };
         entries.push((anchor_path, rel, ext, txt));
     }
+    if skipped_non_code.is_empty() {
+        g.meta.remove("skipped_non_code");
+    } else {
+        let extra = skipped_non_code_total.saturating_sub(skipped_non_code.len());
+        let summary = if extra > 0 {
+            format!("{}, ... (+{extra} more)", skipped_non_code.join(", "))
+        } else {
+            skipped_non_code.join(", ")
+        };
+        g.meta.insert("skipped_non_code".into(), summary);
+    }
 
     let root_label = view.root_label();
     let is_single_file = view.host_root().map(|p| p.is_file()).unwrap_or(false);
@@ -1135,6 +1164,27 @@ pub fn ingest_code_from_source(g: &mut OntologyGraph, view: &dyn SourceView, qui
     }
     if !is_single_file {
         let live_rels: BTreeSet<&str> = entries.iter().map(|(_, rel, _, _)| rel.as_str()).collect();
+        let mut deleted_anchors: Vec<String> = Vec::new();
+        for (id, a) in &g.anchors {
+            if a.iso_date.is_empty()
+                && !live_rels.contains(id.as_str())
+                && !skipped_non_code_paths.contains(id.as_str())
+            {
+                deleted_anchors.push(format!("{id}(deleted)"));
+            }
+        }
+        deleted_anchors.sort();
+        if deleted_anchors.is_empty() {
+            g.meta.remove("pruned_deleted_anchors");
+        } else {
+            let cap = deleted_anchors.len().min(16);
+            let extra = deleted_anchors.len().saturating_sub(cap);
+            let mut summary = deleted_anchors[..cap].join(", ");
+            if extra > 0 {
+                summary.push_str(&format!(", ... (+{extra} more)"));
+            }
+            g.meta.insert("pruned_deleted_anchors".into(), summary);
+        }
         // Prune deleted code anchors on full-dir refresh while keeping memory-bank episode anchors.
         g.anchors.retain(|id, a| !a.iso_date.is_empty() || live_rels.contains(id.as_str()));
         g.nodes.retain(|_, n| !is_raw_code_node(n));
@@ -1617,7 +1667,15 @@ fn ingest_code_entries(
         }
     }
 
-    // Pass 2: Qualified & alias-aware O(tokens) call-edge scan with ambiguity notes
+    // Pass 2: Qualified & alias-aware O(tokens) call-edge scan with ambiguity & inferred notes
+    let mut pass1_imports: HashSet<(String, String)> = HashSet::new();
+    for e in &g.edges {
+        if e.rel == "imports" {
+            let sf = e.src.strip_prefix("file:").unwrap_or(&e.src).to_string();
+            let df = e.dst.strip_prefix("file:").unwrap_or(&e.dst).to_string();
+            pass1_imports.insert((sf, df));
+        }
+    }
     let mut call_edges = 0usize;
     let mut gpu_edge_idx: HashMap<(String, String), usize> = HashMap::new();
     for (_, rel, ext, txt) in entries {
@@ -1791,13 +1849,13 @@ fn ingest_code_entries(
                         }
                         // Prefer `super::` / unqualified same-file match first, else qualified match (`Class::Method` / `stem::...`).
                         let file_prefix = format!("{rel}:");
-                        let narrowed: Vec<&String> = if lookup_qual.as_deref() == Some("super") {
+                        let (narrowed, matched_by_qual_or_local): (Vec<&String>, bool) = if lookup_qual.as_deref() == Some("super") {
                             let same_file: Vec<&String> = targets
                                 .iter()
                                 .copied()
                                 .filter(|nid| g.nodes.get(nid.as_str()).is_some_and(|dn| dn.anchor.starts_with(&file_prefix)))
                                 .collect();
-                            if !same_file.is_empty() { same_file } else { targets }
+                            if !same_file.is_empty() { (same_file, true) } else { (targets, false) }
                         } else if let Some(ref q) = lookup_qual {
                             let ql = q.to_lowercase();
                             let exact: Vec<&String> = targets
@@ -1811,24 +1869,39 @@ fn ingest_code_entries(
                                         || nl.contains(&format!("sym:{ql}/"))
                                 })
                                 .collect();
-                            if !exact.is_empty() { exact } else { targets }
+                            if !exact.is_empty() { (exact, true) } else { (targets, false) }
                         } else {
                             let same_file: Vec<&String> = targets
                                 .iter()
                                 .copied()
                                 .filter(|nid| g.nodes.get(nid.as_str()).is_some_and(|dn| dn.anchor.starts_with(&file_prefix)))
                                 .collect();
-                            if same_file.len() == 1 { same_file } else { targets }
+                            if same_file.len() == 1 { (same_file, true) } else { (targets, false) }
                         };
 
                         if narrowed.len() <= 3 {
-                            let note = if narrowed.len() > 1 {
-                                format!("ambiguous({} defs)", narrowed.len())
-                            } else {
-                                String::new()
-                            };
+                            let narrowed_len = narrowed.len();
                             for dst in narrowed {
-                                if dst != src && add_edge_fast(g, src.clone(), "calls".into(), dst.clone(), format!("{rel}:L{}", li + 1), note.clone()) {
+                                if dst == src {
+                                    continue;
+                                }
+                                let dfile = g
+                                    .nodes
+                                    .get(dst.as_str())
+                                    .map(|dn| dn.anchor.split(":L").next().unwrap_or(&dn.anchor))
+                                    .unwrap_or("");
+                                let same_file_dst = dfile == rel.as_str();
+                                let imported_dst = pass1_imports.contains(&(rel.clone(), dfile.to_string()));
+                                let same_go_pkg = ext == "go"
+                                    && Path::new(rel).parent() == Path::new(dfile).parent();
+                                let note = if narrowed_len > 1 {
+                                    format!("ambiguous({} defs)", narrowed_len)
+                                } else if !same_file_dst && !matched_by_qual_or_local && !imported_dst && !same_go_pkg {
+                                    "inferred:bare_call".to_string()
+                                } else {
+                                    String::new()
+                                };
+                                if add_edge_fast(g, src.clone(), "calls".into(), dst.clone(), format!("{rel}:L{}", li + 1), note) {
                                     call_edges += 1;
                                 }
                             }
@@ -1882,7 +1955,7 @@ fn ingest_code_entries(
     let is_generic_local_res = |r: &str| -> bool {
         matches!(
             r.to_ascii_lowercase().as_str(),
-            "lock" | "shared_lock" | "mutex" | "rwlock" | "guard" | "cpp_mutex" | "py_lock" | "worker_task" | "mu" | "mtx"
+            "lock" | "shared_lock" | "shared" | "mutex" | "rwlock" | "guard" | "cpp_mutex" | "py_lock" | "worker_task" | "mu" | "mtx"
         )
     };
     let mut async_seen: HashSet<(String, String, String)> = HashSet::new();
@@ -1918,6 +1991,43 @@ fn ingest_code_entries(
                         let src_e = format!("file:{fa}");
                         let dst_e = format!("file:{fb}");
                         let note_e = format!("chan_type:{domain_ty}");
+                        if async_seen.insert((src_e.clone(), dst_e.clone(), note_e.clone())) {
+                            g.edges.push(Edge {
+                                src: src_e,
+                                rel: "async_boundary".into(),
+                                dst: dst_e,
+                                anchor: format!("{fa}:L{lno}"),
+                                note: note_e,
+                            });
+                        }
+                    }
+                }
+            }
+            // Undirected Python Queue[DomainType] annotations: pair deterministically (fa < fb) as `inferred_queue_type:<T>`.
+            let queues: Vec<&str> = sites
+                .iter()
+                .filter(|(_, tag, _)| tag == "CHAN_TYPE_QUEUE")
+                .map(|(f, _, _)| f.as_str())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if queues.len() >= 2 && queues.len() <= 8 {
+                for i in 0..queues.len() {
+                    for j in (i + 1)..queues.len() {
+                        let (fa, fb) = (queues[i], queues[j]);
+                        let related = connected_files.contains(&(fa.to_string(), fb.to_string()))
+                            || Path::new(fa).parent() == Path::new(fb).parent();
+                        if !related {
+                            continue;
+                        }
+                        let lno = sites
+                            .iter()
+                            .find(|(f, tag, _)| f == fa && tag == "CHAN_TYPE_QUEUE")
+                            .map(|(_, _, l)| *l)
+                            .unwrap_or(1);
+                        let src_e = format!("file:{fa}");
+                        let dst_e = format!("file:{fb}");
+                        let note_e = format!("inferred_queue_type:{domain_ty}");
                         if async_seen.insert((src_e.clone(), dst_e.clone(), note_e.clone())) {
                             g.edges.push(Edge {
                                 src: src_e,
@@ -3524,7 +3634,7 @@ fn is_raw_code_node(n: &Node) -> bool {
     n.kind == "symbol" || n.kind == "sync_site"
 }
 
-fn is_raw_code_edge(e: &Edge) -> bool {
+pub fn is_raw_code_edge(e: &Edge) -> bool {
     e.rel == "calls" || e.rel == "imports" || e.rel == "async_boundary"
 }
 
@@ -4213,7 +4323,11 @@ pub fn compute_plan_slices_with_source(
             }
         }
         for (f, cnt) in &sync_counts {
-            if *cnt >= 3 && !touched_files.contains(f) && connected_to_touched.contains(f) {
+            if *cnt >= 3
+                && !touched_files.contains(f)
+                && !evidence_only_files.contains(f)
+                && connected_to_touched.contains(f)
+            {
                 touched_files.insert(f.clone());
                 auto_lock_hotspots.insert(f.clone());
             }
@@ -4343,8 +4457,46 @@ pub fn compute_plan_slices_with_source(
         }
         t.out
     };
+    // Detect explicit working-node `depends_on`/`requires` cycles BEFORE SCC collapse so standalone
+    // `ask plan --json` ALWAYS flags `cycle_broken = true` even when the explicit cycle sits inside an import SCC!
+    let explicit_cycle_nodes: HashSet<String> = {
+        let mut nadj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for e in &g.edges {
+            if matches!(e.rel.as_str(), "depends_on" | "requires") {
+                nadj.entry(e.src.as_str()).or_default().push(e.dst.as_str());
+            }
+        }
+        // Any node participating in an explicit depends_on/requires SCC of size >= 2 or a self-loop is cyclic.
+        let mut cyc = HashSet::new();
+        for (u, nbrs) in &nadj {
+            if nbrs.iter().any(|v| v == u) {
+                cyc.insert((*u).to_string());
+            }
+            // BFS reachability back to `u`
+            let mut vis: HashSet<&str> = HashSet::new();
+            let mut stack: Vec<&str> = nbrs.clone();
+            while let Some(cur) = stack.pop() {
+                if cur == *u {
+                    cyc.insert((*u).to_string());
+                    break;
+                }
+                if vis.insert(cur) {
+                    if let Some(nxts) = nadj.get(cur) {
+                        stack.extend(nxts.iter().copied());
+                    }
+                }
+            }
+        }
+        cyc
+    };
     if sccs.iter().any(|c| c.len() >= 2) {
         let mut merged_slices: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let existing_singletons: HashSet<String> = sccs
+            .iter()
+            .filter(|c| c.len() == 1)
+            .map(|c| c[0].clone())
+            .collect();
+        let mut scc_seq = 0usize;
         for comp in sccs {
             if comp.len() == 1 {
                 let k = &comp[0];
@@ -4354,11 +4506,16 @@ pub fn compute_plan_slices_with_source(
             } else {
                 let all_test = comp.iter().all(|k| k.starts_with("zzz_test_"));
                 let clean_parts: Vec<&str> = comp.iter().map(|k| k.trim_start_matches("zzz_test_")).collect();
-                let merged_key = if all_test {
+                let base_key = if all_test {
                     format!("zzz_test_{}", clean_parts.join("+"))
                 } else {
                     clean_parts.join("+")
                 };
+                let mut merged_key = base_key.clone();
+                while existing_singletons.contains(&merged_key) || merged_slices.contains_key(&merged_key) {
+                    scc_seq += 1;
+                    merged_key = format!("{base_key}#scc{scc_seq}");
+                }
                 let mut files = BTreeSet::new();
                 for k in &comp {
                     if let Some(fl) = slice_files.get(k) {
@@ -4376,9 +4533,12 @@ pub fn compute_plan_slices_with_source(
     }
     let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut ro_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut slice_evidence_nodes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut linked_evidence_files: BTreeSet<String> = BTreeSet::new();
     for sk in slice_files.keys() {
         deps.insert(sk.clone(), BTreeSet::new());
         ro_deps.insert(sk.clone(), BTreeSet::new());
+        slice_evidence_nodes.insert(sk.clone(), BTreeSet::new());
     }
     for e in &g.edges {
         if e.rel == "imports" {
@@ -4394,7 +4554,7 @@ pub fn compute_plan_slices_with_source(
                     ro_deps.entry(src_sk.clone()).or_default().insert(dst_f.to_string());
                 }
             }
-        } else if matches!(e.rel.as_str(), "depends_on" | "requires" | "guards" | "satisfies" | "fixes") {
+        } else if matches!(e.rel.as_str(), "depends_on" | "requires" | "guards" | "satisfies" | "fixes" | "causes") {
             if let (Some(sn), Some(dn)) = (g.nodes.get(&e.src), g.nodes.get(&e.dst)) {
                 let (sa, _) = parse_line_anchor(&sn.anchor);
                 let (da, _) = parse_line_anchor(&dn.anchor);
@@ -4409,7 +4569,30 @@ pub fn compute_plan_slices_with_source(
                         }
                         if evidence_only_files.contains(&dst_a.id) {
                             ro_deps.entry(src_sk.clone()).or_default().insert(dst_a.id.clone());
+                            slice_evidence_nodes.entry(src_sk.clone()).or_default().insert(dn.id.clone());
+                            linked_evidence_files.insert(dst_a.id.clone());
                         }
+                    }
+                    // Also handle reverse-linked evidence edges (e.g. `@bug_in_evidence -causes-> @inv_or_plan_in_slice`).
+                    if let Some(dst_sk) = file_to_slice.get(&dst_a.id) {
+                        if evidence_only_files.contains(&src_a.id) {
+                            ro_deps.entry(dst_sk.clone()).or_default().insert(src_a.id.clone());
+                            slice_evidence_nodes.entry(dst_sk.clone()).or_default().insert(sn.id.clone());
+                            linked_evidence_files.insert(src_a.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Preserve any unlinked evidence-only files/obligations on the first slice's read-only context so zero obligations vanish.
+    if let Some(first_sk) = slice_files.keys().next().cloned() {
+        for ef in &evidence_only_files {
+            if !linked_evidence_files.contains(ef) {
+                ro_deps.entry(first_sk.clone()).or_default().insert(ef.clone());
+                if let Some(ns) = file_nodes.get(ef) {
+                    for n in ns {
+                        slice_evidence_nodes.entry(first_sk.clone()).or_default().insert(n.id.clone());
                     }
                 }
             }
@@ -4474,6 +4657,15 @@ pub fn compute_plan_slices_with_source(
                 }
             }
         }
+        if let Some(ev_ns) = slice_evidence_nodes.get(&sk) {
+            for nid in ev_ns {
+                if !node_ids.contains(nid) {
+                    node_ids.push(nid.clone());
+                }
+            }
+        }
+        let has_explicit_node_cycle = node_ids.iter().any(|nid| explicit_cycle_nodes.contains(nid));
+        let cycle_broken = cycle_broken || has_explicit_node_cycle;
         let sync_n = g.nodes.values().filter(|n| n.kind == "sync_site" && flist.iter().any(|f| n.anchor.starts_with(f))).count();
         let est_prompt = ed_toks + ro_toks + (spec_bytes / 4) + 500;
         let est_gen = (2 * ed_toks + 700 * (bugs + invs).max(1) + 500 * sync_n).max(2048);
@@ -4570,9 +4762,18 @@ pub fn compute_boundary_cut_for_targets(
 }
 
 pub fn format_boundary_cut(g: &OntologyGraph, targets: &[String]) -> String {
+    format_boundary_cut_bounded(g, targets, usize::MAX)
+}
+
+/// Budget-aware boundary cut formatter: caps `CORE_FILES` and allocates space fairly across
+/// `OUTSIDE_EDGE`, `UNTESTED_PUB`, and `ASYNC_EDGE` with explicit omitted counts so large dirty sets
+/// never crowd out actionable boundary findings.
+pub fn format_boundary_cut_bounded(g: &OntologyGraph, targets: &[String], max_bytes: usize) -> String {
     let cut = compute_boundary_cut_for_targets(g, targets);
     let tc = g.meta.get("native_toolchains").map(String::as_str).unwrap_or("scanner-only");
     let diag = g.meta.get("adapter_diagnostics").map(String::as_str).unwrap_or("");
+    let skipped = g.meta.get("skipped_non_code").map(String::as_str).unwrap_or("");
+    let pruned = g.meta.get("pruned_deleted_anchors").map(String::as_str).unwrap_or("");
     let mut out = String::new();
     out.push_str(&format!(
         "=== GRAPH BOUNDARY CUT (core={} files | outside={} files | untested_public={} | async={} | toolchains={}) ===\n",
@@ -4585,16 +4786,74 @@ pub fn format_boundary_cut(g: &OntologyGraph, targets: &[String]) -> String {
     if !diag.is_empty() {
         out.push_str(&format!("  ADAPTER_DIAGNOSTICS: {diag}\n"));
     }
-    out.push_str(&format!("  CORE_FILES: {:?}\n", cut.core_files));
-    for (f, cnt, why) in cut.outside_boundaries.iter().take(25) {
-        out.push_str(&format!("  OUTSIDE_EDGE  [{cnt}e | {why}] {f}\n"));
+    if !skipped.is_empty() {
+        out.push_str(&format!("  SKIPPED_NON_CODE: {skipped}\n"));
     }
-    for pe in cut.untested_public_entries.iter().take(25) {
-        out.push_str(&format!("  UNTESTED_PUB  {pe}\n"));
+    if !pruned.is_empty() {
+        out.push_str(&format!("  PRUNED_DELETED: {pruned}\n"));
     }
-    for ae in cut.async_boundaries.iter().take(25) {
-        out.push_str(&format!("  ASYNC_EDGE    {ae}\n"));
+    let max_core_show = if max_bytes < 8_000 { 8 } else { cut.core_files.len() };
+    if cut.core_files.len() <= max_core_show {
+        out.push_str(&format!("  CORE_FILES: {:?}\n", cut.core_files));
+    } else {
+        out.push_str(&format!(
+            "  CORE_FILES ({} total, showing {max_core_show}): {:?} (+{} more)\n",
+            cut.core_files.len(),
+            &cut.core_files[..max_core_show],
+            cut.core_files.len() - max_core_show
+        ));
     }
+    let rem = max_bytes.saturating_sub(out.len());
+    let outside_budget = if max_bytes == usize::MAX { usize::MAX } else { (rem * 45) / 100 };
+    let untested_budget = if max_bytes == usize::MAX { usize::MAX } else { (rem * 30) / 100 };
+    let async_budget = if max_bytes == usize::MAX { usize::MAX } else { rem.saturating_sub(outside_budget + untested_budget) };
+
+    let mut append_section = |items: Vec<String>, total: usize, cap_bytes: usize, label: &str| {
+        let mut used = 0usize;
+        let mut shown = 0usize;
+        for line in items {
+            if used + line.len() > cap_bytes && shown > 0 {
+                break;
+            }
+            if out.len() + line.len() > max_bytes && max_bytes != usize::MAX {
+                break;
+            }
+            out.push_str(&line);
+            used += line.len();
+            shown += 1;
+        }
+        if total > shown {
+            let note = format!("  ... (+{} more {label} omitted)\n", total - shown);
+            if max_bytes == usize::MAX || out.len() + note.len() <= max_bytes {
+                out.push_str(&note);
+            }
+        }
+    };
+
+    let outside_lines: Vec<String> = cut
+        .outside_boundaries
+        .iter()
+        .take(25)
+        .map(|(f, cnt, why)| format!("  OUTSIDE_EDGE  [{cnt}e | {why}] {f}\n"))
+        .collect();
+    append_section(outside_lines, cut.outside_boundaries.len(), outside_budget, "OUTSIDE_EDGE");
+
+    let untested_lines: Vec<String> = cut
+        .untested_public_entries
+        .iter()
+        .take(25)
+        .map(|pe| format!("  UNTESTED_PUB  {pe}\n"))
+        .collect();
+    append_section(untested_lines, cut.untested_public_entries.len(), untested_budget, "UNTESTED_PUB");
+
+    let async_lines: Vec<String> = cut
+        .async_boundaries
+        .iter()
+        .take(25)
+        .map(|ae| format!("  ASYNC_EDGE    {ae}\n"))
+        .collect();
+    append_section(async_lines, cut.async_boundaries.len(), async_budget, "ASYNC_EDGE");
+
     out
 }
 

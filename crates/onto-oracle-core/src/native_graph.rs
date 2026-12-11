@@ -449,8 +449,8 @@ fn extract_chan_payload_types(
                     if let Some(end) = after.find(']') {
                         let ty = after[..end].trim().rsplit('.').next().unwrap_or("");
                         if is_domain_payload_type(ty) && ty.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                            out.push(("CHAN_TYPE_SEND".into(), format!("type:{ty}"), lno, snip.to_string()));
-                            out.push(("CHAN_TYPE_RECV".into(), format!("type:{ty}"), lno, snip.to_string()));
+                            // Queue[T] annotation alone does not observe send vs receive direction; record undirected queue role.
+                            out.push(("CHAN_TYPE_QUEUE".into(), format!("type:{ty}"), lno, snip.to_string()));
                         }
                     }
                 }
@@ -1087,6 +1087,7 @@ def emit_calls(rel, src_sid, fn_node, cls_name, spref):
         if not callee or callee not in bare_syms: continue
         cands = bare_syms[callee]
         chosen = None
+        conf = "exact"
         if is_self and cls_name:
             want = f"sym:{spref}::{cls_name}::{callee}"
             for r, sid in cands:
@@ -1101,12 +1102,14 @@ def emit_calls(rel, src_sid, fn_node, cls_name, spref):
                 if len(imp_hits) == 1:
                     chosen = imp_hits
                 elif len(cands) == 1:
+                    # Global unique-name fallback without receiver/import proof is inferred only (must not clear UNTESTED_PUB).
                     chosen = [cands[0][1]]
+                    conf = "inferred"
         if chosen:
             for dst_sid in chosen:
                 if dst_sid != src_sid and (src_sid, dst_sid) not in seen_calls:
                     seen_calls.add((src_sid, dst_sid))
-                    print(f"C\t{src_sid}\t{rel}\t{dst_sid}\t{next((r for r, s in cands if s == dst_sid), rel)}\t{rel}:L{sub.lineno}")
+                    print(f"C\t{src_sid}\t{rel}\t{dst_sid}\t{next((r for r, s in cands if s == dst_sid), rel)}\t{rel}:L{sub.lineno}\t{conf}")
 
 for rel, spref, tree in parsed:
     for node in tree.body:
@@ -1147,7 +1150,12 @@ for rel, spref, tree in parsed:
             if existing_files.contains(p[2]) && existing_files.contains(p[4]) {
                 let src_id = canonicalize_adapter_sym_id(p[1], p[2], existing_files);
                 let dst_id = canonicalize_adapter_sym_id(p[3], p[4], existing_files);
-                facts.extra_edges.push((src_id, "calls".into(), dst_id, p[5].into(), "py_ast_call".into()));
+                let note = if p.get(6).copied() == Some("inferred") {
+                    "inferred:py_ast_call".into()
+                } else {
+                    "py_ast_call".into()
+                };
+                facts.extra_edges.push((src_id, "calls".into(), dst_id, p[5].into(), note));
                 added += 1;
             }
         }
@@ -1445,7 +1453,7 @@ pub fn compute_boundary_cut(g: &OntologyGraph, core_files: &BTreeSet<String>, is
 
     let mut test_called_syms: BTreeSet<&str> = BTreeSet::new();
     for e in &g.edges {
-        if e.rel == "calls" && !e.note.starts_with("ambiguous(") {
+        if e.rel == "calls" && !e.note.starts_with("ambiguous(") && !e.note.starts_with("inferred:") {
             let src_is_test = test_syms.contains(e.src.as_str())
                 || is_test_fn(
                     sym_file

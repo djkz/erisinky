@@ -19,9 +19,9 @@ pub use engine::{
     cmd_dsl, cmd_dsl_with_source, cmd_prove_in_dir, cmd_prove_quiet,
     compute_boundary_cut_for_targets, compute_plan_slices, compute_plan_slices_with_source,
     compute_receipt, compute_receipt_with_source, dispatch, dispatch_with_source,
-    format_boundary_cut, format_plan_json, format_receipt_json, format_worker_packet,
+    format_boundary_cut, format_boundary_cut_bounded, format_plan_json, format_receipt_json, format_worker_packet,
     format_worker_packet_with_counter, format_worker_packet_with_counter_and_source,
-    format_worker_packet_with_source, ingest_code_from_source, is_invalid_red_failure,
+    format_worker_packet_with_source, ingest_code_from_source, is_invalid_red_failure, is_raw_code_edge,
     refresh_working_anchors, refresh_working_anchors_with_source, run_cli, IngestStats, PlanSlice,
     ReceiptReport,
 };
@@ -361,6 +361,22 @@ impl Oracle {
     /// Render the scale-invariant boundary cut in the exact CLI `ask boundaries` format.
     pub fn format_boundaries(&self, targets: &[String]) -> String {
         format_boundary_cut(&self.graph, targets)
+    }
+
+    /// Render a byte-budgeted boundary cut that allocates space fairly across `OUTSIDE_EDGE`,
+    /// `UNTESTED_PUB`, and `ASYNC_EDGE` without letting a long `CORE_FILES` list starve findings.
+    pub fn format_boundaries_bounded(&self, targets: &[String], max_bytes: usize) -> String {
+        format_boundary_cut_bounded(&self.graph, targets, max_bytes)
+    }
+
+    /// Diagnostics for non-code files skipped during indexing (`oversized:<N>B` / `unreadable`).
+    pub fn skipped_non_code(&self) -> Option<&str> {
+        self.graph.meta.get("skipped_non_code").map(String::as_str)
+    }
+
+    /// Diagnostics for previously-anchored files pruned because they were deleted from the workspace.
+    pub fn pruned_deleted_anchors(&self) -> Option<&str> {
+        self.graph.meta.get("pruned_deleted_anchors").map(String::as_str)
     }
 
     /// Read-only live receipt evaluation: refreshes anchors on an ephemeral copy (identical to CLI
@@ -1248,6 +1264,14 @@ mod tests {
         );
         assert_eq!(slices.len(), 2, "expected leaf + merged app+commands slice, got {:?}", slices);
         assert_eq!(waves, 2, "expected leaf in wave 0 and merged app+commands in wave 1");
+        // Adding an explicit cycle (`@p_app -depends_on-> @p_cmd -depends_on-> @p_app`) sets `cycle_broken=true`.
+        o.note_with_source("@p_app -depends_on-> @p_cmd\n@p_cmd -depends_on-> @p_app\n", &mem).unwrap();
+        let (cyc_slices, _, _) = o.ask_plan_with_source(&mem);
+        assert!(
+            cyc_slices.iter().any(|s| s.cycle_broken),
+            "explicit depends_on cycle must still set cycle_broken=true, got {:?}",
+            cyc_slices
+        );
 
         // 2. Channel payload-type pairing links renamed/wrapped `Sender<WorkEvent>` -> `Receiver<WorkEvent>`.
         let mut mem2 = MemorySourceView::new("mem://v0121_chan_type");
@@ -1323,6 +1347,121 @@ mod tests {
                 && slices[0].readonly_deps.contains(&"templates/layout.html".to_string()),
             "evidence-only files should stay in readonly_deps: {:?}",
             slices[0].readonly_deps
+        );
+    }
+
+    #[test]
+    fn v0121_astra_audit_p1_scc_cycles_evidence_disjoint_inferred_py_and_bounded_cut() {
+        // 1. P1-12: Connected evidence-only file with >=3 sync sites stays READ-ONLY (never promoted to editable),
+        //    and both reverse-linked & unlinked evidence obligations remain represented in the DAG!
+        let mut mem = MemorySourceView::new("mem://p1_12_evidence");
+        mem.insert("src/edit_me.py", "from src.ev_locks import run_ev\ndef fix():\n    return run_ev()\n");
+        mem.insert(
+            "src/ev_locks.py",
+            "import threading\na = threading.Lock()\nb = threading.Lock()\nc = threading.Lock()\ndef run_ev():\n    with a:\n        with b:\n            with c:\n                return 1\n",
+        );
+        mem.insert("incident.txt", "root cause line\n");
+        let mut o = Oracle::new();
+        o.init_from_source(&mem).unwrap();
+        o.note_with_source(
+            "@ev_bug = bug(\"ev lock bug\", src/ev_locks.py:L5)\n\
+             @unlinked_note = constraint(\"unlinked incident constraint\", incident.txt:L1)\n\
+             @p_fix = plan(\"fix edit_me\", src/edit_me.py:L2)\n\
+             @ev_bug -causes-> @p_fix",
+            &mem,
+        )
+        .unwrap();
+        let (slices, _, _) = o.ask_plan_with_source(&mem);
+        assert_eq!(slices.len(), 1, "evidence-only lock file must NOT be promoted to editable: {:?}", slices);
+        assert_eq!(slices[0].editable, vec!["src/edit_me.py".to_string()]);
+        assert!(slices[0].readonly_deps.contains(&"src/ev_locks.py".to_string()));
+        assert!(slices[0].readonly_deps.contains(&"incident.txt".to_string()));
+        assert!(slices[0].nodes.contains(&"ev_bug".to_string()), "reverse-linked evidence node must survive");
+        assert!(slices[0].nodes.contains(&"unlinked_note".to_string()), "unlinked evidence node must survive");
+
+        // 2. P1-13: SCC key collision (`a+b.py` singleton alongside `a.py <-> b.py` SCC) preserves ALL files,
+        //    AND explicit intra-SCC `depends_on` cycle flags `cycle_broken = true` even in standalone `ask plan`!
+        let mut mem_scc = MemorySourceView::new("mem://p1_13_scc");
+        mem_scc.insert("src/a.py", "from src.b import fb\ndef fa():\n    return fb()\n");
+        mem_scc.insert("src/b.py", "from src.a import fa\ndef fb():\n    return fa()\n");
+        mem_scc.insert("src/a+b.py", "def fab():\n    return 42\n");
+        let mut o_scc = Oracle::new();
+        o_scc.init_from_source(&mem_scc).unwrap();
+        o_scc
+            .note_with_source(
+                "@pa = plan(\"edit a\", src/a.py:L2)\n\
+                 @pb = plan(\"edit b\", src/b.py:L2)\n\
+                 @pab = plan(\"edit a+b\", src/a+b.py:L1)\n\
+                 @pa -depends_on-> @pb\n\
+                 @pb -depends_on-> @pa",
+                &mem_scc,
+            )
+            .unwrap();
+        let (scc_slices, _, _) = o_scc.ask_plan_with_source(&mem_scc);
+        let all_editable: std::collections::BTreeSet<String> = scc_slices.iter().flat_map(|s| s.editable.iter().cloned()).collect();
+        assert_eq!(all_editable.len(), 3, "SCC merge key collision must never drop files: {:?}", scc_slices);
+        assert!(
+            scc_slices.iter().any(|s| s.editable.contains(&"src/a.py".to_string()) && s.cycle_broken),
+            "explicit depends_on cycle inside import SCC MUST flag cycle_broken=true in standalone ask plan: {:?}",
+            scc_slices
+        );
+
+        // 3. P1-14: Global-fallback Python call on unrelated receiver stays `inferred:py_ast_call` and does NOT clear UNTESTED_PUB;
+        //    Queue[T] emits undirected `inferred_queue_type:T` (not fake send->recv).
+        let td = std::env::temp_dir().join(format!("onto_v0121_p1_14_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(td.join("pkg")).unwrap();
+        fs::create_dir_all(td.join("tests")).unwrap();
+        fs::write(td.join("pkg/real_svc.py"), "class Svc:\n    def unique_secret_op(self):\n        return 1\n").unwrap();
+        fs::write(td.join("tests/test_unrelated.py"), "def test_other(dummy):\n    dummy.unique_secret_op()\n").unwrap();
+        fs::write(td.join("pkg/q1.py"), "from queue import Queue\nq: Queue[WorkPayload] = Queue()\n").unwrap();
+        fs::write(td.join("pkg/q2.py"), "from queue import Queue\nq2: Queue[WorkPayload] = Queue()\n").unwrap();
+        let mut o_py = Oracle::new();
+        o_py.init(&td).unwrap();
+        let cut_py = o_py.ask_boundaries(&["pkg/real_svc.py".into(), "pkg/q1.py".into()]);
+        assert!(
+            cut_py.untested_public_entries.iter().any(|s| s.contains("unique_secret_op")),
+            "inferred global fallback call on unrelated receiver must NOT clear UNTESTED_PUB: {:?}",
+            cut_py.untested_public_entries
+        );
+        assert!(
+            cut_py.async_boundaries.iter().any(|s| s.contains("inferred_queue_type:WorkPayload")),
+            "Queue[T] annotation should emit undirected inferred_queue_type: {:?}",
+            cut_py.async_boundaries
+        );
+        let _ = fs::remove_dir_all(&td);
+
+        // 4. P1-16 & P2-18: Bounded boundary cut preserves OUTSIDE_EDGE / UNTESTED_PUB even with 20+ core files,
+        //    and oversized non-code files are surfaced in SKIPPED_NON_CODE!
+        let mut mem_big = MemorySourceView::new("mem://p1_16_bounded");
+        let mut targets = Vec::new();
+        for i in 0..20 {
+            let f = format!("src/long_module_name_number_{i:02}.py");
+            mem_big.insert(&f, format!("from src.outside_dep import ext_fn\ndef pub_fn_{i:02}():\n    return ext_fn()\n"));
+            targets.push(f);
+        }
+        mem_big.insert("src/outside_dep.py", "def ext_fn():\n    return 1\n");
+        mem_big.insert("huge.txt", "x".repeat(300 * 1024));
+        mem_big.insert("tpl.html", "<div>ok</div>\n");
+        let mut o_big = Oracle::new();
+        o_big.init_from_source(&mem_big).unwrap();
+        let bounded = o_big.format_boundaries_bounded(&targets, 1400);
+        assert!(bounded.len() <= 1400, "bounded cut exceeded budget: {}", bounded.len());
+        assert!(bounded.contains("SKIPPED_NON_CODE: huge.txt(oversized:"), "missing skipped diagnostic:\n{bounded}");
+        assert!(bounded.contains("OUTSIDE_EDGE"), "long CORE_FILES starved OUTSIDE_EDGE:\n{bounded}");
+        assert!(bounded.contains("UNTESTED_PUB"), "long CORE_FILES starved UNTESTED_PUB:\n{bounded}");
+        // Removing a previously-anchored template reports PRUNED_DELETED distinctly from SKIPPED_NON_CODE.
+        mem_big.remove("tpl.html");
+        o_big.refresh(&mem_big, 1).unwrap();
+        assert!(
+            o_big.pruned_deleted_anchors().unwrap_or("").contains("tpl.html(deleted)"),
+            "expected deleted anchor diagnostic, got {:?}",
+            o_big.pruned_deleted_anchors()
+        );
+        assert!(
+            o_big.skipped_non_code().unwrap_or("").contains("huge.txt(oversized:"),
+            "expected oversized diagnostic, got {:?}",
+            o_big.skipped_non_code()
         );
     }
 }
