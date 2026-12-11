@@ -835,21 +835,23 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
 
         if (vskip_far) {
             const float tau = a.vs_tau;
-            bool keep_k = false;
+            bool any_keep_k = false;
+            float kept_pr[MAX_T];
             #pragma unroll
             for (uint t = 0u; t < (uint) MAX_T; t++) {
-                if (t < T && jvalid && pr[t] > tau * (l[t] + l_ref[t])) keep_k = true;
+                const bool kt = (t < T && jvalid && pr[t] > tau * (l[t] + l_ref[t]));
+                kept_pr[t] = kt ? pr[t] : 0.0f;
+                if (kt) any_keep_k = true;
             }
             if (vskip_renorm) {
                 #pragma unroll
                 for (uint t = 0u; t < (uint) MAX_T; t++) {
                     if (t < T) {
-                        const float kept_p = (jvalid && keep_k) ? pr[t] : 0.0f;
-                        l[t] = l_prev[t] + simd_sum(kept_p) * 0.25f;
+                        l[t] = l_prev[t] + simd_sum(kept_pr[t]) * 0.25f;
                     }
                 }
             }
-            uint kmask = (uint) (simd_vote::vote_t) simd_ballot(pp == 0u && keep_k);
+            uint kmask = (uint) (simd_vote::vote_t) simd_ballot(pp == 0u && any_keep_k);
             while (kmask != 0u) {
                 const ushort bit = ctz(kmask);
                 kmask &= kmask - 1u;
@@ -859,7 +861,7 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
                 const float4 v = float4(*(device const half4 *) (vbase + (ulong) pq * HD + lane * 4u));
                 #pragma unroll
                 for (uint t = 0u; t < (uint) MAX_T; t++) {
-                    if (t < T) o[t] += simd_shuffle(pr[t], q2 * 4) * v;
+                    if (t < T) o[t] += simd_shuffle(kept_pr[t], q2 * 4) * v;
                 }
             }
         } else {

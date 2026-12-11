@@ -1676,6 +1676,8 @@ impl Engine {
         self.go(e, C_ARGMAX, "k_loopcd_logits_stats", &ca, (128, 1, 1), 256);
         self.go(e, C_ARGMAX, "k_loopcd_logits_reduce", &ca, (1, 1, 1), 128);
         self.go(e, C_ARGMAX, "k_loopcd_logits_apply", &ca, (self.n_vocab.div_ceil(256), 1, 1), 256);
+        // Restore PersonaHook AD0/AD1 bindings on slots 10/11 in case caller continues encoding on `e`.
+        self.bind_pb(e, self.persona.borrow().as_ref());
     }
 
     /// Single-weight-read `T = 1..=8` Q6_K dual Verify LM head (`ver_fout_h` + `lc.fout_ref`) followed by
@@ -1741,6 +1743,8 @@ impl Engine {
             pad0: 0,
         };
         self.go(e, C_ARGMAX, "k_ver_topk_final_bitonic", &tf, (t, 1, 1), 256);
+        // Restore PersonaHook AD0/AD1 bindings on slots 10/11 in case caller continues encoding on `e`.
+        self.bind_pb(e, self.persona.borrow().as_ref());
     }
 
     /// (k_base, v_base, cap) of a slot's K/V inside its buffer (offsets in cache elements: fp16, or bytes with --kv8)
@@ -2070,6 +2074,23 @@ impl Engine {
         if s > t.stg.borrow().length() { *t.stg.borrow_mut() = self.gpu.buffer(s); t.half.set(0); }
         t.next.set(pos + 64);
     }
+    /// Exact `(start_pass, n_pass)` range executed by BOTH the disk-tier planner (`step`) and the
+    /// step encoder (`encode_step`) so `skip_pass0` + `n_pass_override` can never drift out of sync
+    /// (Astra Audit Rank-8 fix).
+    #[inline]
+    pub fn compute_loop_pass_range(skip_pass0: bool, n_pass_override: usize, max_passes: usize) -> (usize, usize) {
+        if skip_pass0 {
+            (1usize, N_PASS)
+        } else {
+            (0usize, n_pass_override.clamp(1, max_passes))
+        }
+    }
+
+    #[inline]
+    fn loop_pass_range(&self) -> (usize, usize) {
+        Self::compute_loop_pass_range(self.skip_pass0.get(), self.n_pass_override.get(), self.max_passes)
+    }
+
     /// One decode step, committed: returns the command buffer whose completion means the step is done.
     pub fn step(&self, pos: usize, logits: bool, argmax: bool) -> CmdBuf {
         let cb = self.gpu.cmd();
@@ -2100,8 +2121,8 @@ impl Engine {
         let (mut plan, mut execs) = (Vec::new(), Vec::new());
         let (mut round, mut room) = (0usize, half_recs);
         let mut order: Vec<usize> = (0..LOOP_START).collect();
-        let n_pass = self.n_pass_override.get().clamp(1, self.max_passes);
-        for pass in 0..n_pass { for ip in LOOP_START..LOOP_END { order.push(slot_of(pass, ip)); } }
+        let (start_pass, n_pass) = self.loop_pass_range();
+        for pass in start_pass..n_pass { for ip in LOOP_START..LOOP_END { order.push(slot_of(pass, ip)); } }
         order.extend(LOOP_END..N_PHYS);
         for (exec, &slot) in order.iter().enumerate() {
             let (swa, i) = self.slot_kind[slot];
@@ -2439,7 +2460,7 @@ impl Engine {
             if want_tiles > t0 {
                 let (kb, _, cap) = self.kv_slot(slot);
                 let nt = want_tiles - t0;
-                e.buf(buf, fi * NKV * *cap_t * 1056, 10);
+                e.buf(buf, fi * NKV * *cap_t * 1056, 12);
                 e.bytes(&[kb, cap, t0 as u32, *cap_t as u32], 5);
                 e.dispatch((nt, NKV, 1), 256);
                 packed[fi] = want_tiles;
@@ -2449,7 +2470,7 @@ impl Engine {
         e.end();
         if dispatched {
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_ok(&cb, "pack_far_k_i8");
             (buf.length(), (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3)
         } else {
             (buf.length(), 0.0)
@@ -3239,7 +3260,7 @@ impl Engine {
         let prelude_blocks = blocks.clone();
         let skip_p0 = self.skip_pass0.get();
         let mut bank = (0usize, 0usize);
-        let n_pass = if skip_p0 { N_PASS } else { self.n_pass_override.get().clamp(1, self.max_passes) };
+        let (start_pass, n_pass) = self.loop_pass_range();
         let use_bridge = !skip_p0 && n_pass == 2 && self.ws_bridge_active();
         let loopcd = self.loopcd.get();
         let loopcd_ref_pass = if logits {
@@ -3253,7 +3274,7 @@ impl Engine {
         };
         let need_p0_ref = loopcd_ref_pass.or(if use_bridge { Some(0) } else { None });
         let mut ref_bank: Option<(usize, usize)> = None;
-        let start_pass = if skip_p0 {
+        if skip_p0 {
             if self.ws_p0_bridge_active() {
                 let mut live = prelude_blocks.clone();
                 live.push(prelude);
@@ -3266,10 +3287,7 @@ impl Engine {
             } else {
                 bank = (prelude, prelude);
             }
-            1usize
-        } else {
-            0usize
-        };
+        }
         for pass in start_pass..n_pass {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
@@ -3545,7 +3563,13 @@ impl Engine {
                 std::env::var("INK_VSKIP_RENORM").map(|v| v != "0" && !v.is_empty()).unwrap_or(true)
             });
             let tau = self.vskip_tau.get();
-            let (vs_mode, vs_param) = if tau > 0.0 { (if renorm { 4u32 } else { 2u32 }, tau) } else if cert_eps > 0.0 { (3u32, cert_eps) } else { (0u32, 0.0) };
+            let (vs_mode, vs_param) = if cert_eps > 0.0 {
+                (3u32, cert_eps)
+            } else if tau > 0.0 {
+                (if renorm { 4u32 } else { 2u32 }, tau)
+            } else {
+                (0u32, 0.0)
+            };
             self.bind_kv(e, l.swa);
             let nkeys = if l.swa { (pos + 1).min(EXT) } else { pos + 1 };
             if !l.swa && vs_mode != 0 && nkeys > EXT + 1024 {
@@ -3582,14 +3606,15 @@ impl Engine {
                     let t0 = packed[fi];
                     if want_tiles > t0 {
                         let (kb, _, cap) = self.kv_slot(slot);
-                        e.buf(buf, fi * NKV * *cap_t * 1056, 10);
+                        // Bind INT8 Far-K pack to dedicated slot 12 (NEVER slot 10, which holds PersonaHook AD0!).
+                        e.buf(buf, fi * NKV * *cap_t * 1056, 12);
                         e.pso(&self.gpu.pso("k_pack_k_i8"));
                         e.bytes(&[kb, cap, t0 as u32, *cap_t as u32], 5);
                         e.dispatch((want_tiles - t0, NKV, 1), 256);
                         e.barrier();
                         packed[fi] = want_tiles;
                     }
-                    e.buf(buf, fi * NKV * *cap_t * 1056, 10);
+                    e.buf(buf, fi * NKV * *cap_t * 1056, 12);
                     let a_far = AttnArgs {
                         nkeys: n_far as u32, first_pos: 0, ring: *cap_t as u32,
                         kps: kps_f as u32, nsplit: nsplit as u32, sp0: 0,
@@ -5000,12 +5025,17 @@ impl Engine {
         // 4. Query-tiled Split-K causal attention reading SWA history directly from kv_swa + verify keys from SWA_VER!
         //    Fixed kps=256 (SWA, max 5 splits) / kps=128 (Full, up to 32 splits) guarantees bit-exact T=1..8 invariance!
         //    Per sequence; its split-K partials start at its first row's place for the most splits (32).
+        static VER_VSKIP_CERT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let ver_cert_eps = *VER_VSKIP_CERT.get_or_init(|| {
+            std::env::var("INK_VSKIP_CERT").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)
+        });
         static VER_VSKIP_RENORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let ver_vskip_renorm = *VER_VSKIP_RENORM.get_or_init(|| {
             std::env::var("INK_VSKIP_RENORM").map(|v| v != "0" && !v.is_empty()).unwrap_or(true)
         });
         let ver_vskip_tau = self.vskip_tau.get();
-        let use_ver_vskip = |r: &VerRow| !is_swa && ver_vskip_tau > 0.0 && r.p0 > EXT + 1024;
+        // Match decode precedence: an explicit positive `INK_VSKIP_CERT` suppresses relative mode 2/4.
+        let use_ver_vskip = |r: &VerRow| !is_swa && ver_cert_eps <= 0.0 && ver_vskip_tau > 0.0 && r.p0 > EXT + 1024;
         let attn_args = |r: &VerRow| {
             let (kb, vb_kv, kcap) = self.kv_slot_of(r.st, slot);
             let (p0, t) = (r.p0, r.t);
@@ -5607,5 +5637,21 @@ impl Engine {
         self.set_tokens(pos + 1, &[top1]);
         if used_loops < max_loops { self.propagate_kv_cs_from_pass(pos, used_loops - 1, max_loops); }
         (top1, used_loops, margin)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_loop_pass_range_skip_pass0_alignment() {
+        // Normal mode: pass 0..n_pass_override clamped to 1..=max_passes.
+        assert_eq!(Engine::compute_loop_pass_range(false, 4, 5), (0, 4));
+        assert_eq!(Engine::compute_loop_pass_range(false, 0, 5), (0, 1));
+        assert_eq!(Engine::compute_loop_pass_range(false, 9, 5), (0, 5));
+        // skip_pass0 mode: both disk-tier planner and encoder execute 1..N_PASS.
+        assert_eq!(Engine::compute_loop_pass_range(true, 4, 5), (1, N_PASS));
+        assert_eq!(Engine::compute_loop_pass_range(true, 1, 5), (1, N_PASS));
     }
 }

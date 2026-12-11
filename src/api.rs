@@ -456,7 +456,7 @@ fn move_full_rows(eng: &Engine, slots: &[usize], src: usize, dst: usize, n: usiz
         }
     }
     cb.commit();
-    cb.waitUntilCompleted();
+    crate::metal::wait_ok(&cb, "kv_shift_blit");
 }
 
 /// What `fork_session_timed` did.
@@ -625,7 +625,7 @@ fn decode_many(
                 ahead = Some((next, sc, cb));
             }
         }
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "batch_decode_step");
         // one step in flight (sampled or steered), so the block's top-64 rows are still this step's
         let top = if greedy && !steered { Vec::new() } else { eng.read_verify_topk(rows.len()) };
         for (a, &(b, p)) in rows.iter().enumerate() {
@@ -1935,7 +1935,7 @@ impl Inkling {
                 let cb = eng.gpu.cmd();
                 eng.encode_prefill(&cb, p0 + off, take, last, last);
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_ok(&cb, "run_prefill_chunk");
                 off += take;
             }
             eng.token_at(end)
@@ -2190,7 +2190,7 @@ impl Inkling {
             loop {
                 eng.set_tokens(pos, &[cur]);
                 let cb = eng.step(pos, true, greedy);
-                cb.waitUntilCompleted();
+                crate::metal::wait_ok(&cb, "generate_decode_step");
                 steps += 1;
                 pos += 1;
                 cur = if greedy {

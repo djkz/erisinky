@@ -923,17 +923,23 @@ impl DiskExpertLoader {
         self.try_wait_layer(buf_idx).expect("offload async pread failed")
     }
 
-    /// Synchronously load ONLY `active_experts` of layer `ip` via parallel `F_NOCACHE pread` into `stg[buf_idx]`.
-    pub fn load_sparse_experts(&mut self, ip: usize, buf_idx: usize, active_experts: &[usize]) -> (u64, Duration) {
+    /// Synchronously load ONLY `active_experts` of layer `ip` via parallel `F_NOCACHE pread` into `stg[buf_idx]`,
+    /// propagating I/O errors instead of panicking.
+    pub fn try_load_sparse_experts(&mut self, ip: usize, buf_idx: usize, active_experts: &[usize]) -> Result<(u64, Duration), String> {
         assert!(buf_idx < 2 && ip < N_PHYS);
         assert!(!self.in_flight[buf_idx], "staging slot {buf_idx} is in-flight");
         if active_experts.is_empty() {
-            return (0, Duration::ZERO);
+            return Ok((0, Duration::ZERO));
         }
         let t0 = Instant::now();
         let tasks = build_sparse_tasks(&self.specs[ip], self.stg_ptrs[buf_idx], active_experts);
-        let bytes = self.pool.execute(tasks).expect("sparse pread");
-        (bytes, t0.elapsed())
+        let bytes = self.pool.execute(tasks).map_err(|e| format!("sparse pread ip={ip}: {e}"))?;
+        Ok((bytes, t0.elapsed()))
+    }
+
+    /// Synchronously load ONLY `active_experts` of layer `ip` via parallel `F_NOCACHE pread` into `stg[buf_idx]`.
+    pub fn load_sparse_experts(&mut self, ip: usize, buf_idx: usize, active_experts: &[usize]) -> (u64, Duration) {
+        self.try_load_sparse_experts(ip, buf_idx, active_experts).expect("sparse pread")
     }
 
     /// Synchronously load full layer `ip` into `stg[buf_idx]`.
@@ -948,7 +954,7 @@ impl DiskExpertLoader {
     }
 
     /// Read a single expert `(gu, dn)` directly into caller-provided buffers using `F_NOCACHE pread`.
-    fn read_expert_into(&self, ip: usize, e: usize, gu_dst: *mut u8, dn_dst: *mut u8) -> u64 {
+    fn read_expert_into(&self, ip: usize, e: usize, gu_dst: *mut u8, dn_dst: *mut u8) -> Result<u64, String> {
         let s = &self.specs[ip];
         let mut tasks = Vec::with_capacity(4);
         push_chunked_tasks(
@@ -963,7 +969,7 @@ impl DiskExpertLoader {
             dn_dst as usize,
             s.dn_expert_bytes as usize,
         );
-        self.pool.execute(tasks).expect("hot-cache pread")
+        self.pool.execute(tasks).map_err(|err| format!("hot-cache pread ip={ip} e={e}: {err}"))
     }
 }
 
@@ -1697,7 +1703,7 @@ fn run_offloaded_body(
     sample: Option<SampleCfg>,
     compute_next_tokens: bool,
     mut expert_hist: Option<&mut [[u64; NEXP]; N_PHYS]>,
-) -> OffloadStepStats {
+) -> Result<OffloadStepStats, String> {
     let b_len = seqs.len();
     assert!(b_len >= 1 && b_len <= be.max_batch);
     let need_slice = !compute_next_tokens || sample.is_some_and(|s| !s.greedy());
@@ -1779,7 +1785,7 @@ fn run_offloaded_body(
 
         if sparse_io {
             // Sparse active-expert path: wait for router/topk, read back active IDs, pread ONLY active experts!
-            cb.waitUntilCompleted();
+            crate::metal::wait_ok(&cb, "offload_sparse_router");
             all_cbs.push(cb);
 
             let active = read_active_experts(be, b_len, expert_hist.as_deref_mut().map(|h| &mut h[ex.ip]));
@@ -1787,7 +1793,7 @@ fn run_offloaded_body(
             stats.total_expert_slots += NEXP as u64;
 
             let t_w = Instant::now();
-            let (bytes, io_dur) = loader.load_sparse_experts(ex.ip, 0, &active);
+            let (bytes, io_dur) = loader.try_load_sparse_experts(ex.ip, 0, &active)?;
             stats.ssd_wait_time += t_w.elapsed();
             stats.ssd_io_time += io_dur;
             stats.ssd_bytes += bytes;
@@ -1812,7 +1818,16 @@ fn run_offloaded_body(
             all_cbs.push(cb);
 
             let t_w = Instant::now();
-            let (bytes, io_dur) = loader.wait_layer(cur_buf);
+            let (bytes, io_dur) = match loader.try_wait_layer(cur_buf) {
+                Ok(v) => v,
+                Err(e) => {
+                    for p in pending_gpu.iter_mut() {
+                        if let Some(pcb) = p.take() { pcb.waitUntilCompleted(); }
+                    }
+                    let _ = loader.try_wait_layer(cur_buf ^ 1);
+                    return Err(e);
+                }
+            };
             stats.ssd_wait_time += t_w.elapsed();
             stats.ssd_io_time += io_dur;
             stats.ssd_bytes += bytes;
@@ -1878,7 +1893,7 @@ fn run_offloaded_body(
     let io_s = stats.ssd_io_time.as_secs_f64();
     let wait_s = stats.ssd_wait_time.as_secs_f64();
     stats.overlap_pct = if io_s > 1e-9 { ((io_s - wait_s) / io_s).clamp(0.0, 1.0) * 100.0 } else { 0.0 };
-    stats
+    Ok(stats)
 }
 
 /// Advance `seqs` by ONE offloaded decode step (Mode A) and return `(next_tokens, OffloadStepStats)`.
@@ -1889,8 +1904,8 @@ pub fn step_offloaded_tokens(
     offload_mask: &[bool; N_PHYS],
     sparse_io: bool,
     sample: Option<SampleCfg>,
-) -> (Vec<u32>, OffloadStepStats) {
-    let stats = run_offloaded_body(be, loader, seqs, offload_mask, sparse_io, sample, true, None);
+) -> Result<(Vec<u32>, OffloadStepStats), String> {
+    let stats = run_offloaded_body(be, loader, seqs, offload_mask, sparse_io, sample, true, None)?;
     let out_p = be.toks[1].contents().as_ptr() as *const i32;
     let mut out = Vec::with_capacity(seqs.len());
     for (b, s) in seqs.iter_mut().enumerate() {
@@ -1900,7 +1915,7 @@ pub fn step_offloaded_tokens(
         s.next_tok = tok;
         out.push(tok);
     }
-    (out, stats)
+    Ok((out, stats))
 }
 
 /// Advance `seqs` by ONE offloaded decode step and return exact full-vocab f32 logits `[B][n_vocab]` (for exactness checks!).
@@ -1910,9 +1925,9 @@ pub fn step_offloaded_logits(
     seqs: &mut [SeqSlot],
     offload_mask: &[bool; N_PHYS],
     sparse_io: bool,
-) -> (Vec<Vec<f32>>, OffloadStepStats) {
+) -> Result<(Vec<Vec<f32>>, OffloadStepStats), String> {
     let b_len = seqs.len();
-    let stats = run_offloaded_body(be, loader, seqs, offload_mask, sparse_io, None, false, None);
+    let stats = run_offloaded_body(be, loader, seqs, offload_mask, sparse_io, None, false, None)?;
 
     let eng = be.eng;
     let d = be.da;
@@ -1958,7 +1973,7 @@ pub fn step_offloaded_logits(
         s.pos += 1;
         s.suf += 1;
     }
-    (out, stats)
+    Ok((out, stats))
 }
 
 // ----------------------------------------------------------------------------- Mode B: Zipf Hot/Cold Expert Cache
@@ -1982,7 +1997,7 @@ impl HotExpertCache {
         hist: &[[u64; NEXP]; N_PHYS],
         requested_hot_per_layer: usize,
         max_cache_bytes: usize,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let mut per_expert_sum = 0usize;
         for (ip, &off) in offload_mask.iter().enumerate() {
             if off {
@@ -2018,13 +2033,13 @@ impl HotExpertCache {
                 cursor += sp.dn_expert_bytes as usize;
                 let gu_dst = unsafe { data.as_mut_ptr().add(gu_off) };
                 let dn_dst = unsafe { data.as_mut_ptr().add(dn_off) };
-                loader.read_expert_into(ip, e, gu_dst, dn_dst);
+                loader.read_expert_into(ip, e, gu_dst, dn_dst)?;
                 slots[ip][e] = Some((gu_off, dn_off));
             }
         }
 
         let hot_fraction_profiled = if total_picks > 0 { hot_picks as f64 / total_picks as f64 } else { 0.0 };
-        HotExpertCache { hot_per_layer, offload_mask: *offload_mask, data, slots, hot_fraction_profiled }
+        Ok(HotExpertCache { hot_per_layer, offload_mask: *offload_mask, data, slots, hot_fraction_profiled })
     }
 
     #[inline]
@@ -2079,7 +2094,7 @@ pub fn step_hot_cold_tokens(
     cache: &HotExpertCache,
     seqs: &mut [SeqSlot],
     sample: Option<SampleCfg>,
-) -> (Vec<u32>, HotColdStats) {
+) -> Result<(Vec<u32>, HotColdStats), String> {
     let b_len = seqs.len();
     assert!(b_len >= 1 && b_len <= be.max_batch);
     let need_slice = sample.is_some_and(|s| !s.greedy());
@@ -2170,7 +2185,7 @@ pub fn step_hot_cold_tokens(
             loader.prefetch_sparse_experts(ex.ip, 0, &cold_misses);
         }
         cache.copy_hot_into_staging(loader, ex.ip, 0, &hot_hits);
-        let (bytes, io_dur) = if !cold_misses.is_empty() { loader.wait_layer(0) } else { (0, Duration::ZERO) };
+        let (bytes, io_dur) = if !cold_misses.is_empty() { loader.try_wait_layer(0)? } else { (0, Duration::ZERO) };
         hc.step.ssd_wait_time += t_w.elapsed();
         hc.step.ssd_io_time += io_dur;
         hc.step.ssd_bytes += bytes;
@@ -2213,7 +2228,7 @@ pub fn step_hot_cold_tokens(
         s.next_tok = tok;
         out.push(tok);
     }
-    (out, hc)
+    Ok((out, hc))
 }
 
 // ----------------------------------------------------------------------------- Mode C: Layer-Pipelined Macro-Batching
@@ -2549,7 +2564,16 @@ pub fn run_macro_batch_bench(
 
             if is_off {
                 let t_w = Instant::now();
-                let (bytes, io_dur) = loader.wait_layer(cur_buf);
+                let (bytes, io_dur) = match loader.try_wait_layer(cur_buf) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        for p in pending_gpu.iter_mut() {
+                            if let Some(pcb) = p.take() { pcb.waitUntilCompleted(); }
+                        }
+                        let _ = loader.try_wait_layer(cur_buf ^ 1);
+                        return Err(e);
+                    }
+                };
                 step_wait += t_w.elapsed();
                 step_io += io_dur;
                 step_bytes += bytes;
@@ -2733,7 +2757,13 @@ pub fn verify_offload_exactness(eng: &Engine, loader: &mut DiskExpertLoader, wor
             for (b, s) in seqs_off.iter_mut().enumerate() {
                 s.next_tok = (100 + ((b * 997 + step * 31 + 17) % vocab_span)) as u32;
             }
-            let (lgs, _) = step_offloaded_logits(&mut be_off, loader, &mut seqs_off, &mask, sparse_io);
+            let (lgs, _) = match step_offloaded_logits(&mut be_off, loader, &mut seqs_off, &mask, sparse_io) {
+                Ok(v) => v,
+                Err(e) => {
+                    println!("  [{label}] FAILED: {e}");
+                    return false;
+                }
+            };
             off_logits_all.push(lgs);
         }
         drop(be_off);
@@ -2900,7 +2930,10 @@ pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
                 s.next_tok = (100 + ((i * 7919 + 11) % vocab_span)) as u32;
             }
             // 1 warmup step + n_timed measured steps
-            let _ = step_offloaded_tokens(&mut be, &mut loader, &mut seqs, &mask, sparse, None);
+            if let Err(e) = step_offloaded_tokens(&mut be, &mut loader, &mut seqs, &mask, sparse, None) {
+                println!("  B={b:3} | FAILED ({e})");
+                continue;
+            }
             let mut sum_wall = Duration::ZERO;
             let mut sum_gpu = Duration::ZERO;
             let mut sum_io = Duration::ZERO;
@@ -2908,8 +2941,16 @@ pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
             let mut sum_bytes = 0u64;
             let mut sum_uniq = 0u64;
             let mut sum_tot = 0u64;
+            let mut step_failed = false;
             for _ in 0..n_timed {
-                let (_, st) = step_offloaded_tokens(&mut be, &mut loader, &mut seqs, &mask, sparse, None);
+                let (_, st) = match step_offloaded_tokens(&mut be, &mut loader, &mut seqs, &mask, sparse, None) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        println!("  B={b:3} | FAILED ({e})");
+                        step_failed = true;
+                        break;
+                    }
+                };
                 sum_wall += st.wall_time;
                 sum_gpu += st.gpu_time;
                 sum_io += st.ssd_io_time;
@@ -2918,6 +2959,7 @@ pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
                 sum_uniq += st.unique_experts_read;
                 sum_tot += st.total_expert_slots;
             }
+            if step_failed { continue; }
             let ram = measure_ram(eng, &mask);
             let wall_ms = sum_wall.as_secs_f64() * 1e3 / n_timed as f64;
             let gpu_ms = sum_gpu.as_secs_f64() * 1e3 / n_timed as f64;
@@ -3000,12 +3042,15 @@ pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
                 for (i, s) in seqs_r.iter_mut().enumerate() {
                     s.next_tok = (100 + ((i * 7919 + 11) % vocab_span)) as u32;
                 }
-                let (_, st) = step_offloaded_tokens(&mut be_r, loader, &mut seqs_r, &mask, false, None);
+                let wall = match step_offloaded_tokens(&mut be_r, loader, &mut seqs_r, &mask, false, None) {
+                    Ok((_, st)) => st.wall_time.as_secs_f64() * 1e3,
+                    Err(_) => 0.0,
+                };
                 for mut s in seqs_r {
                     s.free_pages(&mut be_r.pool);
                     be_r.free_cs(s.cs_slot);
                 }
-                st.wall_time.as_secs_f64() * 1e3
+                wall
             } else {
                 0.0
             }
@@ -3020,7 +3065,13 @@ pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
         for &hot_k in &[32usize, 64usize] {
             // Keep at least 1 GiB of working budget free for BatchEngine(B=64)
             let cache_budget = working_budget.saturating_sub(1usize << 30);
-            let cache = HotExpertCache::build_from_histogram(&loader, &mask, &hist, hot_k, cache_budget);
+            let cache = match HotExpertCache::build_from_histogram(&loader, &mask, &hist, hot_k, cache_budget) {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("  hot={hot_k}/128 | FAILED ({e})");
+                    continue;
+                }
+            };
             if cache.hot_per_layer == 0 {
                 println!("  hot={hot_k}/128 | SKIPPED (exceeds memory cap)");
                 continue;
@@ -3045,21 +3096,33 @@ pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
                     s.next_tok = (100 + ((i * 7919 + 23) % vocab_span)) as u32;
                 }
                 // Warmup + 2 timed steps
-                let _ = step_hot_cold_tokens(&mut be, &mut loader, &cache, &mut seqs, None);
+                if let Err(e) = step_hot_cold_tokens(&mut be, &mut loader, &cache, &mut seqs, None) {
+                    println!("    B={b:2} | FAILED ({e})");
+                    continue;
+                }
                 let n_timed = 2usize;
                 let mut sum_wall = Duration::ZERO;
                 let mut sum_hits = 0u64;
                 let mut sum_miss = 0u64;
                 let mut sum_ssd = 0u64;
                 let mut sum_full = 0u64;
+                let mut hc_failed = false;
                 for _ in 0..n_timed {
-                    let (_, hc) = step_hot_cold_tokens(&mut be, &mut loader, &cache, &mut seqs, None);
+                    let (_, hc) = match step_hot_cold_tokens(&mut be, &mut loader, &cache, &mut seqs, None) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            println!("    B={b:2} | FAILED ({e})");
+                            hc_failed = true;
+                            break;
+                        }
+                    };
                     sum_wall += hc.step.wall_time;
                     sum_hits += hc.hot_hits;
                     sum_miss += hc.cold_misses;
                     sum_ssd += hc.step.ssd_bytes;
                     sum_full += hc.full_layer_bytes;
                 }
+                if hc_failed { continue; }
                 let ram = measure_ram(eng, &mask);
                 let wall_ms = sum_wall.as_secs_f64() * 1e3 / n_timed as f64;
                 let tot_lookups = (sum_hits + sum_miss).max(1) as f64;

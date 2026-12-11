@@ -564,7 +564,7 @@ impl DSpark {
                 e.dispatch((expected_k / 32, expected_n, 1), 32);
                 e.end();
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_ok(&cb, "dspark_gpu");
                 *total_vram += qs.length() + sc.length();
                 return Ok(DsLinear::Q4 { qs, sc, n: expected_n, k: expected_k });
             }
@@ -581,7 +581,7 @@ impl DSpark {
             e.dispatch((expected_k / 32, expected_n, 1), 32);
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_ok(&cb, "dspark_gpu");
             *total_vram += qs.length() + sc.length();
             Ok(DsLinear::Q8 { qs, sc, n: expected_n, k: expected_k })
         };
@@ -760,7 +760,7 @@ impl DSpark {
             }
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_ok(&cb, "dspark_gpu");
         }
 
         // 5. Allocate compact reusable activation scratch
@@ -1024,7 +1024,7 @@ impl DSpark {
         e.dispatch((size, 1, 1), 256);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "dspark_gpu");
 
         self.shortlist = Some(DsShortlist { size, ids: ids_buf, lm_qs, lm_sc, fold_qs, fold_sc, fold_bias });
         size
@@ -1102,7 +1102,7 @@ impl DSpark {
             e.dispatch((nv.div_ceil(4), 1, 1), 128);
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_ok(&cb, "dspark_gpu");
             unsafe {
                 let d_ptr = delta_buf.contents().as_ptr() as *const f32;
                 let dst = self.fold_bias.contents().as_ptr() as *mut f32;
@@ -1353,7 +1353,7 @@ impl DSpark {
             self.encode_ingest_context_kv_chunk(&e, taps, tap_stride, row_off + done, chunk, p0 + done, update_frnn && is_last);
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_ok(&cb, "dspark_gpu");
             done += chunk;
         }
     }
@@ -1389,7 +1389,7 @@ impl DSpark {
             self.encode_ingest_context_kv_chunk(&e, &stage, t, 0, t, p0 + done, frnn && done + t == n_rows);
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_ok(&cb, "dspark_gpu");
             done += t;
         }
     }
@@ -1418,7 +1418,7 @@ impl DSpark {
             self.encode_draft(eng, &e, p0, toks[p0], k, 1.0, 1e-6, 64, &mut rng);
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_ok(&cb, "dspark_gpu");
             let (mut ids, mut tids, mut tvals) = (vec![0u32; k], vec![0u32; k * 64], vec![0f32; k * 64]);
             unsafe {
                 std::ptr::copy_nonoverlapping(self.draft_out_buf.contents().as_ptr() as *const u32, ids.as_mut_ptr(), k);
@@ -2018,7 +2018,7 @@ impl DSpark {
         self.encode_draft(eng, &e, p0, anchor_tok, n_spec, temp, top_p, top_k, rng);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "dspark_gpu");
         let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
         (self.read_draft_result(n_spec, temp, top_p, top_k), gpu_ms)
     }
@@ -2026,13 +2026,17 @@ impl DSpark {
 
 #[inline]
 fn sample_dist(dist: &[(u32, f32)], rng: &mut u64) -> u32 {
+    assert!(
+        !dist.is_empty(),
+        "dspark sample_dist: filtered target distribution is empty (all top-k entries were sentinel or NaN)"
+    );
     let u = next_u01(rng);
     let mut acc = 0.0f32;
     for &(id, p) in dist {
         acc += p;
         if u <= acc { return id; }
     }
-    dist.last().map_or(0, |&(id, _)| id)
+    dist.last().unwrap().0
 }
 
 // ----------------------------------------------------------------------------- M5 Pro Cost-Aware Adaptive K Controller
@@ -2467,7 +2471,7 @@ impl<'a> Ride<'a> {
         for (a, &r) in self.rows.iter().enumerate() {
             let row = &top[self.w + a];
             let tok = if self.temp <= 0.0 {
-                row.ids[0]
+                crate::spec::greedy_best_token(row)
             } else {
                 let o = verify_draft_topk_with_policy_masked(
                     std::slice::from_ref(row), &no_draft, self.temp, self.top_p, self.top_k, softcap, AcceptPolicy::exact(), 0, &mut self.rngs[r],
@@ -2611,7 +2615,7 @@ pub fn prefill_dense_append_with_dspark_taps(
             Some((&taps_buf, t)),
         );
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "dspark_prefill_chunk");
         if let Some(ref mut out) = taps_out {
             let src = taps_buf.contents().as_ptr() as *const u16;
             for tap in 0..4usize {
@@ -2838,7 +2842,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                 dspark.encode_ingest_context_kv_chunk(&e_pre, &taps_buf, 8, 0, emit_pre, p0, true);
                 e_pre.end();
                 cb_pre.commit();
-                cb_pre.waitUntilCompleted();
+                crate::metal::wait_ok(&cb_pre, "dspark_escalate_pre_commit");
                 stats.ingest_ms += (cb_pre.GPUEndTime() - cb_pre.GPUStartTime()) * 1e3;
                 eng.mirror_pass_kv_cs_range(p0, emit_pre, min_l - 1, max_l, true);
                 p0 += emit_pre;
@@ -2860,7 +2864,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                 h.rows(p0, &top64_hi[..1], eng.effective_decode_softcap(), max_l);
             }
             let tok_hi = if temp <= 0.0 {
-                top64_hi[0].ids[0]
+                crate::spec::greedy_best_token(&top64_hi[0])
             } else {
                 let mut tk = top64_hi[0].clone();
                 tk.k = top_k.clamp(1, 64);
@@ -2922,7 +2926,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
             }
             e_hi.end();
             cb_hi.commit();
-            cb_hi.waitUntilCompleted();
+            crate::metal::wait_ok(&cb_hi, "dspark_escalate_hi_commit");
             let fused_ms = (cb_hi.GPUEndTime() - cb_hi.GPUStartTime()) * 1e3;
 
             p0 = next_p0;
@@ -3193,7 +3197,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
         }
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "dspark_fused_commit_verify");
         let fused_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
         if let Some(r) = ride.as_deref_mut() {
             r.accept(eng);
@@ -3245,7 +3249,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                         inflight.push_back((pos_n, cbn));
                         submitted += 1;
                     }
-                    cbi.waitUntilCompleted();
+                    crate::metal::wait_ok(&cbi, "dspark_k0_greedy_step");
                     let b1_ms = (cbi.GPUEndTime() - cbi.GPUStartTime()) * 1e3;
                     stats.verify_ms += b1_ms;
                     adapt.observe_b1(b1_ms);
@@ -3281,7 +3285,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                     let cb0 = eng.gpu.cmd();
                     eng.encode_step_with_taps(&cb0, p0, true, false, Some((&dspark.taps_k0, k0_len, 64)));
                     cb0.commit();
-                    cb0.waitUntilCompleted();
+                    crate::metal::wait_ok(&cb0, "dspark_k0_sample_step");
                     let b1_ms = (cb0.GPUEndTime() - cb0.GPUStartTime()) * 1e3;
                     stats.verify_ms += b1_ms;
                     adapt.observe_b1(b1_ms);
@@ -3341,7 +3345,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                 }
                 ei.end();
                 cbi.commit();
-                cbi.waitUntilCompleted();
+                crate::metal::wait_ok(&cbi, "dspark_k0_exit_ingest");
                 let ms_i = (cbi.GPUEndTime() - cbi.GPUStartTime()) * 1e3;
                 if let Some(prop) = sam_hit {
                     stats.verify_ms += ms_i;
@@ -3458,7 +3462,7 @@ pub fn generate_spec_sparse<F: FnMut(u32) -> bool>(
         pool.encode_verify_body(&e0, &prep0, true);
         e0.end();
         cb0.commit();
-        cb0.waitUntilCompleted();
+        crate::metal::wait_ok(&cb0, "dspark_sparse_init_verify");
         let gpu_ms = (cb0.GPUEndTime() - cb0.GPUStartTime()) * 1e3;
         let est_d = adapt.est_draft_ms(k0).min(gpu_ms * 0.30);
         let est_v = (gpu_ms - est_d).max(1.0);
@@ -3640,7 +3644,7 @@ pub fn generate_spec_sparse_tree<F: FnMut(u32) -> bool>(
         pool.encode_verify_body(&e0, &prep0, true);
         e0.end();
         cb0.commit();
-        cb0.waitUntilCompleted();
+        crate::metal::wait_ok(&cb0, "dspark_sparse_init_verify");
         let gpu_ms = (cb0.GPUEndTime() - cb0.GPUStartTime()) * 1e3;
         let est_d = est_tree_draft_ms(&tr0).min(gpu_ms * 0.30);
         stats.draft_ms += est_d;
@@ -4039,7 +4043,7 @@ impl BatchDSpark {
             self.encode_ingest_chunk(&e, ds, taps, tap_stride, slice, if is_last { frnn_rows } else { &[] });
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_ok(&cb, "dspark_gpu");
             total_ms += (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
             done += ch;
         }
@@ -4064,7 +4068,7 @@ impl BatchDSpark {
         }
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "dspark_gpu");
         // Copy frnn[0] -> frnn[1..b_len]
         unsafe {
             let base = (self.act_h.contents().as_ptr() as *mut u16).add(self.off_frnn);
@@ -4414,7 +4418,7 @@ impl BatchDSpark {
         self.encode_draft_batch(&e, eng, ds, active_ids, p0s, anchor_toks, n_spec, temp, top_p, top_k);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "dspark_gpu");
         let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
         let proposals = self.read_draft_proposals(eng, ds, active_ids.len(), n_spec.clamp(1, self.max_spec), temp, top_p, top_k);
         (proposals, gpu_ms)
@@ -4620,7 +4624,7 @@ fn run_batch_spec_loop(
         }
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "dspark_fused_commit_verify");
         let fused_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
         if next_active.is_empty() {
             stats.commit_ms += fused_ms;
@@ -4735,7 +4739,7 @@ pub fn prefill_seq_with_bds(
         let cb = eng_r.gpu.cmd();
         eng_r.encode_prefill_with_taps(&cb, cur, t, last, last && temp <= 0.0, draft.as_ref().map(|_| (&taps, t)));
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "dspark_gpu");
         if let Some((ds, bds)) = draft.as_mut() {
             let rows: Vec<(usize, usize, usize)> = (0..t).map(|j| (j, b, cur + j)).collect();
             let frnn: &[(usize, usize)] = if last { &[(t - 1, b)] } else { &[] };
@@ -4816,7 +4820,7 @@ pub fn generate_multiseq_spec(
         eng.encode_verify_tokens_dense_multi(&e, &jobs, draft.is_some());
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "dspark_gpu");
         stats.verify_ms += (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
         stats.steps += 1;
         stats.active_stream_steps += cur_b;
@@ -4873,7 +4877,7 @@ pub fn generate_multiseq_spec(
         }
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "dspark_gpu");
         let ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
         match draft.as_mut() {
             Some((ds, bds)) if !next_active.is_empty() => {
@@ -4947,7 +4951,7 @@ fn generate_multiseq_plain(
             inflight.push_back((rows, cb));
         }
         let Some((rows, cb)) = inflight.pop_front() else { break };
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "dspark_gpu");
         stats.verify_ms += (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
         stats.steps += 1;
         stats.active_stream_steps += rows.len();

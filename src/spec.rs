@@ -352,10 +352,10 @@ pub fn verify_tree_topk_with_policy(
     let mut u = 0usize;
     path.push(0);
 
-    // Greedy path: exact argmax walk down the tree
+    // Greedy path: exact argmax walk down the tree (skipping u32::MAX / non-finite sentinels)
     if temp <= 0.0 {
         loop {
-            let t_best = target_top64[u].ids[0];
+            let t_best = greedy_best_token(&target_top64[u]);
             let mut matched = None;
             for &c in &draft.tree.children[u] {
                 if draft.node_tokens[c] == t_best {
@@ -376,6 +376,10 @@ pub fn verify_tree_topk_with_policy(
     // Stochastic exact lossless SpecInfer / Sequoia without-replacement residual verification
     loop {
         let q0 = filtered_target_dist(&target_top64[u], temp, top_p, top_k, softcap_val);
+        assert!(
+            !q0.is_empty(),
+            "spec tree verify: target_top64[{u}] has zero valid finite tokens (upstream NaN or GPU fault)"
+        );
         let children = &draft.tree.children[u];
         if children.is_empty() {
             let u_bonus = next_u01(rng_state);
@@ -557,8 +561,30 @@ pub fn next_u01(rng_state: &mut u64) -> f32 {
     ((z >> 40) as f32) / ((1u32 << 24) as f32)
 }
 
+/// Return the highest-scoring valid token id in `tk`, skipping `u32::MAX` sentinels and non-finite logits.
+/// Panics loudly if ALL entries are invalid rather than silently returning an OOV sentinel or token 0.
+#[inline]
+pub fn greedy_best_token(tk: &TopKLogits) -> u32 {
+    let k = tk.k.min(SPEC_TOP_K);
+    let mut best_id = None;
+    let mut best_val = f32::NEG_INFINITY;
+    for i in 0..k {
+        let id = tk.ids[i];
+        let val = tk.vals[i];
+        if id != u32::MAX && val.is_finite() && (best_id.is_none() || val > best_val) {
+            best_id = Some(id);
+            best_val = val;
+        }
+    }
+    best_id.expect("spec verify: target_top64 row has zero valid finite tokens (upstream NaN or GPU fault)")
+}
+
 #[inline]
 fn sample_categorical(dist: &[(u32, f32)], u: f32) -> u32 {
+    assert!(
+        !dist.is_empty(),
+        "spec verify: filtered target distribution is empty (all top-k entries were sentinel or NaN)"
+    );
     let mut acc = 0.0f32;
     for &(id, p) in dist {
         acc += p;
@@ -566,7 +592,7 @@ fn sample_categorical(dist: &[(u32, f32)], u: f32) -> u32 {
             return id;
         }
     }
-    dist.last().map_or(0, |&(id, _)| id)
+    dist.last().unwrap().0
 }
 
 /// Exact lossless Leviathan / Chen speculative rejection sampling over Top-64 target logits.
@@ -624,10 +650,10 @@ pub fn verify_draft_topk_with_policy_masked(
     let k = draft.tokens.len();
     assert_eq!(target_top64.len(), k + 1, "expected K+1 target logit rows");
 
-    // Greedy path: exact argmax comparison (100% bit-exact parity)
+    // Greedy path: exact argmax comparison (skipping u32::MAX / non-finite sentinels)
     if temp <= 0.0 {
         for i in 0..k {
-            let t_best = target_top64[i].ids[0];
+            let t_best = greedy_best_token(&target_top64[i]);
             if draft.tokens[i] != t_best {
                 return VerifyOutcome {
                     n_acc: i + 1,
@@ -637,7 +663,7 @@ pub fn verify_draft_topk_with_policy_masked(
         }
         return VerifyOutcome {
             n_acc: k + 1,
-            next_token: target_top64[k].ids[0],
+            next_token: greedy_best_token(&target_top64[k]),
         };
     }
 
@@ -645,6 +671,10 @@ pub fn verify_draft_topk_with_policy_masked(
     for i in 0..k {
         let d_tok = draft.tokens[i];
         let q = filtered_target_dist(&target_top64[i], temp, top_p, top_k, softcap_val);
+        assert!(
+            !q.is_empty(),
+            "spec linear verify: target_top64[{i}] has zero valid finite tokens (upstream NaN or GPU fault)"
+        );
         let q_d = q.iter().find(|&&(id, _)| id == d_tok).map_or(0.0f32, |&(_, p)| p);
 
         let p_dist = draft.dists.as_ref().and_then(|ds| ds.get(i));
@@ -1247,5 +1277,60 @@ mod tests {
         assert!(acc_ears > 2050 && acc_ears < 2350, "EARS(2.0) unmasked should be ~73.3% (~2200/3000), got {acc_ears}");
         assert!(acc_gated > 900 && acc_gated < 1100, "EARS(2.0) SAM-gated must drop to exact 33.3% (~1000/3000), got {acc_gated}");
         assert!(acc_minp_gated > 900 && acc_minp_gated < 1100, "min_p(0.10) SAM-gated must drop to exact 33.3% (~1000/3000), got {acc_minp_gated}");
+    }
+
+    #[test]
+    fn test_greedy_linear_and_tree_skip_sentinel_entries() {
+        let mut tk = TopKLogits::default();
+        tk.k = 3;
+        tk.ids[0] = u32::MAX;
+        tk.vals[0] = 100.0;
+        tk.ids[1] = 42;
+        tk.vals[1] = f32::NAN;
+        tk.ids[2] = 77;
+        tk.vals[2] = 1.5;
+
+        assert_eq!(greedy_best_token(&tk), 77);
+
+        // Greedy linear verification skips sentinel ids[0] and accepts valid token 77.
+        let prop = DraftProposal { tokens: vec![77], dists: None };
+        let mut rng = 1u64;
+        let out = verify_draft_topk(&[tk.clone(), tk.clone()], &prop, 0.0, 1.0, 64, 0.0, &mut rng);
+        assert_eq!(out.n_acc, 2);
+        assert_eq!(out.next_token, 77);
+
+        // Greedy tree verification also skips sentinel ids[0].
+        let tree = TreeSpec::chain(1);
+        let td = TreeDraftProposal {
+            tree,
+            node_tokens: vec![0, 77],
+            node_dists: vec![Some(vec![(77, 1.0)]), None],
+        };
+        let tout = verify_tree_topk_with_policy(
+            &[tk.clone(), tk.clone()],
+            &td,
+            0.0,
+            1.0,
+            64,
+            0.0,
+            AcceptPolicy::exact(),
+            &mut rng,
+        );
+        assert_eq!(tout.accepted_drafts, vec![77]);
+        assert_eq!(tout.next_token, 77);
+    }
+
+    #[test]
+    #[should_panic(expected = "zero valid finite tokens")]
+    fn test_stochastic_all_invalid_panics_instead_of_token_zero() {
+        let mut bad = TopKLogits::default();
+        bad.k = 2;
+        bad.ids[0] = u32::MAX;
+        bad.vals[0] = 5.0;
+        bad.ids[1] = 9;
+        bad.vals[1] = f32::NAN;
+        let prop = DraftProposal { tokens: vec![1], dists: None };
+        let mut rng = 7u64;
+        let _ = verify_draft_topk(&[bad.clone(), bad], &prop, 1.0, 1.0, 64, 0.0, &mut rng);
     }
 }

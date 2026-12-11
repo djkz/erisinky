@@ -1307,7 +1307,7 @@ kernel void k_loopcd_logits_apply(constant LoopCdLogitsArgs & a [[buffer(5)]],
 //   [1024..1056): float[8] per-key symmetric INT8 scales (max|K| / 127).
 struct KPackArgs { uint k_base, cap, tile0, cap_tiles; };
 
-kernel void k_pack_k_i8(device const kv_t * KV [[buffer(3)]], device uchar * out [[buffer(10)]],
+kernel void k_pack_k_i8(device const kv_t * KV [[buffer(3)]], device uchar * out [[buffer(12)]],
                         constant KPackArgs & a [[buffer(5)]],
                         uint2 tg [[threadgroup_position_in_grid]],
                         ushort sg [[simdgroup_index_in_threadgroup]],
@@ -1331,7 +1331,7 @@ kernel void k_pack_k_i8(device const kv_t * KV [[buffer(3)]], device uchar * out
 // Convention: a.ctr = packed_keys (multiple of 8), a.ring = cap_tiles stride per KV head in PACK.
 kernel void k_attn_far_kpack_i8(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                                 device const kv_t * KV [[buffer(3)]], constant AttnArgs & a [[buffer(5)]],
-                                device const uchar * PACK [[buffer(10)]],
+                                device const uchar * PACK [[buffer(12)]],
                                 uint2 tgp [[threadgroup_position_in_grid]],
                                 ushort tid [[thread_index_in_threadgroup]],
                                 ushort sg [[simdgroup_index_in_threadgroup]],

@@ -20,7 +20,7 @@ use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::sync::{mpsc, Arc};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1480,13 +1480,18 @@ impl RadixPageTable {
         Some((entry.logical_id, entry.sum_pid))
     }
 
-    pub fn insert_new(&mut self, hash: u64, logical_id: u64, sum_pid: u32, tok_count: u32) {
-        if let Some(e) = self.map.get_mut(&hash) {
-            e.ref_count += 1;
-        } else {
-            self.map.insert(hash, RadixPage { hash, logical_id, ref_count: 1, sum_pid, tok_count });
+    /// Register a newly computed `(logical_id, sum_pid)` under `hash`.
+    /// Returns `true` iff this page became the canonical owner of `hash`; returns `false` if `hash`
+    /// already exists (pointing to a different `(logical_id, sum_pid)`), leaving the existing entry's
+    /// `ref_count` untouched so the caller knows its private page is NOT shared and MUST be freed
+    /// independently on reset (Astra Audit Rank-5 fix).
+    pub fn insert_new(&mut self, hash: u64, logical_id: u64, sum_pid: u32, tok_count: u32) -> bool {
+        if self.map.contains_key(&hash) {
+            return false;
         }
+        self.map.insert(hash, RadixPage { hash, logical_id, ref_count: 1, sum_pid, tok_count });
         self.total_refs += 1;
+        true
     }
 
     pub fn release(&mut self, hash: u64) -> Option<RadixPage> {
@@ -1531,6 +1536,10 @@ impl RadixPageTable {
 struct SendBuf(#[allow(dead_code)] Buf);
 unsafe impl Send for SendBuf {}
 
+const COLD_STATE_INFLIGHT: u8 = 0;
+const COLD_STATE_READY: u8 = 1;
+const COLD_STATE_FAILED: u8 = 2;
+
 struct AsyncColdTask {
     jobs: Vec<(u64, u32)>,
     _kv_comp_keepalive: SendBuf,
@@ -1541,7 +1550,7 @@ struct AsyncColdTask {
     psb: usize,
     ssb: usize,
     rec_bytes: usize,
-    done_flag: Arc<AtomicBool>,
+    done_state: Arc<AtomicU8>,
     done_tx: mpsc::SyncSender<Result<(u64, Duration), String>>,
 }
 
@@ -1671,11 +1680,12 @@ impl NvmeColdStore {
                         }
                     });
                     let res = if err_flag.load(Ordering::Relaxed) {
+                        task.done_state.store(COLD_STATE_FAILED, Ordering::Release);
                         Err("async cold store parallel read_exact_at failed".into())
                     } else {
+                        task.done_state.store(COLD_STATE_READY, Ordering::Release);
                         Ok(((jobs.len() * rec_bytes) as u64, t0.elapsed()))
                     };
-                    task.done_flag.store(true, Ordering::Release);
                     let _ = task.done_tx.send(res);
                 }
             })
@@ -1704,14 +1714,14 @@ impl NvmeColdStore {
     pub fn prefetch_pages_async(
         &self, jobs: Vec<(u64, u32)>, kv_comp: &Buf, kv_scales: &Buf, hot_cap: usize,
     ) -> ColdPrefetchHandle {
-        self.prefetch_pages_async_with_flag(jobs, kv_comp, kv_scales, hot_cap, Arc::new(AtomicBool::new(false)))
+        self.prefetch_pages_async_with_state(jobs, kv_comp, kv_scales, hot_cap, Arc::new(AtomicU8::new(COLD_STATE_INFLIGHT)))
     }
 
-    fn prefetch_pages_async_with_flag(
-        &self, jobs: Vec<(u64, u32)>, kv_comp: &Buf, kv_scales: &Buf, hot_cap: usize, done_flag: Arc<AtomicBool>,
+    fn prefetch_pages_async_with_state(
+        &self, jobs: Vec<(u64, u32)>, kv_comp: &Buf, kv_scales: &Buf, hot_cap: usize, done_state: Arc<AtomicU8>,
     ) -> ColdPrefetchHandle {
         if jobs.is_empty() {
-            done_flag.store(true, Ordering::Release);
+            done_state.store(COLD_STATE_READY, Ordering::Release);
             return ColdPrefetchHandle::empty();
         }
         let n_jobs = jobs.len();
@@ -1726,15 +1736,15 @@ impl NvmeColdStore {
             psb: self.payload_slot_bytes,
             ssb: self.scale_slot_bytes,
             rec_bytes: self.aligned_page_bytes,
-            done_flag: Arc::clone(&done_flag),
+            done_state: Arc::clone(&done_state),
             done_tx,
         };
         if let Some(tx) = &self.async_tx {
             if tx.send(task).is_err() {
-                done_flag.store(true, Ordering::Release);
+                done_state.store(COLD_STATE_FAILED, Ordering::Release);
             }
         } else {
-            done_flag.store(true, Ordering::Release);
+            done_state.store(COLD_STATE_FAILED, Ordering::Release);
         }
         ColdPrefetchHandle { done_rx: Some(done_rx), n_jobs }
     }
@@ -1837,7 +1847,7 @@ pub struct HotRamLruCache {
     logical_to_hot: HashMap<u64, u32>,
     logical_to_cold: HashMap<u64, u64>,
     pin_count: Vec<u32>,
-    inflight_pids: Vec<(u32, Arc<AtomicBool>)>,
+    inflight_pids: Vec<(u64, u32, Arc<AtomicU8>)>,
     dirty: Vec<bool>,
     last_used: Vec<u64>,
     clock: u64,
@@ -1866,8 +1876,43 @@ impl HotRamLruCache {
         }
     }
 
+    /// Reap finished async lookahead slots and roll back any failed async DMA reads so
+    /// unpopulated hot slots can never be observed as resident (Astra Audit Rank-2 fix).
+    fn reap_inflight(&mut self) {
+        let mut failed: Vec<(u64, u32)> = Vec::new();
+        self.inflight_pids.retain(|(lid, pid, st)| match st.load(Ordering::Acquire) {
+            COLD_STATE_INFLIGHT => true,
+            COLD_STATE_READY => false,
+            _ => {
+                failed.push((*lid, *pid));
+                false
+            }
+        });
+        for (lid, pid) in failed {
+            if self.logical_to_hot.get(&lid) == Some(&pid) {
+                self.logical_to_hot.remove(&lid);
+                self.hot_to_logical[pid as usize] = None;
+                self.pin_count[pid as usize] = 0;
+                self.dirty[pid as usize] = false;
+                self.free_pids.push(pid);
+            }
+        }
+    }
+
+    /// Wait for any in-flight async lookahead targeting `logical_id` to finish before reading its hot slot.
+    fn wait_inflight_logical(&mut self, logical_id: u64) {
+        self.reap_inflight();
+        while let Some(st) = self.inflight_pids.iter().find(|(lid, _, _)| *lid == logical_id).map(|(_, _, s)| Arc::clone(s)) {
+            while st.load(Ordering::Acquire) == COLD_STATE_INFLIGHT {
+                thread::yield_now();
+            }
+            self.reap_inflight();
+        }
+    }
+
     #[inline]
     pub fn lookup_hot(&mut self, logical_id: u64) -> Option<u32> {
+        self.wait_inflight_logical(logical_id);
         let &pid = self.logical_to_hot.get(&logical_id)?;
         self.clock += 1;
         self.last_used[pid as usize] = self.clock;
@@ -1876,7 +1921,11 @@ impl HotRamLruCache {
 
     #[inline]
     pub fn peek_hot(&self, logical_id: u64) -> Option<u32> {
-        self.logical_to_hot.get(&logical_id).copied()
+        let pid = self.logical_to_hot.get(&logical_id).copied()?;
+        if self.inflight_pids.iter().any(|(_, ip, st)| *ip == pid && st.load(Ordering::Acquire) != COLD_STATE_READY) {
+            return None;
+        }
+        Some(pid)
     }
 
     pub fn pin(&mut self, pid: u32) {
@@ -1903,15 +1952,14 @@ impl HotRamLruCache {
             if dirty { self.dirty[pid as usize] = true; }
             return Ok(pid);
         }
+        self.reap_inflight();
         let pid = if let Some(p) = self.free_pids.pop() {
             p
         } else {
-            // Reap finished async lookahead slots before selecting an LRU victim so in-flight DMA targets are never evicted.
-            self.inflight_pids.retain(|(_, done)| !done.load(Ordering::Acquire));
             // Find LRU unpinned & non-inflight victim
             let mut victim: Option<(usize, u64)> = None;
             for p in 0..self.hot_cap {
-                if self.pin_count[p] == 0 && !self.inflight_pids.iter().any(|(ip, _)| *ip as usize == p) {
+                if self.pin_count[p] == 0 && !self.inflight_pids.iter().any(|(_, ip, _)| *ip as usize == p) {
                     let ts = self.last_used[p];
                     if victim.map_or(true, |(_, best_ts)| ts < best_ts) {
                         victim = Some((p, ts));
@@ -1919,11 +1967,23 @@ impl HotRamLruCache {
                 }
             }
             let (vp, _) = victim.ok_or_else(|| "HotRamLruCache exhausted: all hot pages are pinned or in-flight!".to_string())?;
-            if let Some(old_lid) = self.hot_to_logical[vp].take() {
+            // Spill victim BEFORE mutating hot_to_logical / logical_to_hot / logical_to_cold so a failed
+            // spill leaves all mappings intact and never strands or corrupts cold state (Astra Audit Rank-2 fix).
+            if let Some(old_lid) = self.hot_to_logical[vp] {
                 if self.dirty[vp] || !self.logical_to_cold.contains_key(&old_lid) {
-                    let cslot = *self.logical_to_cold.entry(old_lid).or_insert_with(|| cold.alloc_slot());
-                    cold.spill_hot_page(cslot, vp as u32, kv_comp, kv_scales, self.hot_cap)?;
+                    let existing_cslot = self.logical_to_cold.get(&old_lid).copied();
+                    let cslot = existing_cslot.unwrap_or_else(|| cold.alloc_slot());
+                    if let Err(e) = cold.spill_hot_page(cslot, vp as u32, kv_comp, kv_scales, self.hot_cap) {
+                        if existing_cslot.is_none() {
+                            cold.free_slot(cslot);
+                        }
+                        return Err(e);
+                    }
+                    if existing_cslot.is_none() {
+                        self.logical_to_cold.insert(old_lid, cslot);
+                    }
                 }
+                self.hot_to_logical[vp] = None;
                 self.logical_to_hot.remove(&old_lid);
                 self.evictions += 1;
             }
@@ -1939,8 +1999,8 @@ impl HotRamLruCache {
         Ok(pid)
     }
 
-    /// Ensure `logical_id` is resident in Hot RAM (fetching from `NvmeColdStore` if it was evicted!)
-    /// before pinning and returning its hot `pid` (Astra Audit Rank-2 fix).
+    /// Ensure `logical_id` is resident in Hot RAM (waiting on any in-flight lookahead or fetching
+    /// from `NvmeColdStore` if evicted!) before pinning and returning its hot `pid` (Astra Audit Rank-2 fix).
     pub fn fetch_or_alloc_for_logical(
         &mut self, logical_id: u64, pin_now: bool, dirty: bool,
         cold: &mut NvmeColdStore, kv_comp: &Buf, kv_scales: &Buf,
@@ -2040,16 +2100,17 @@ impl HotRamLruCache {
                 }
             }
         }
-        let done_flag = Arc::new(AtomicBool::new(false));
-        for &(_, pid) in &allocated {
-            self.inflight_pids.push((pid, Arc::clone(&done_flag)));
+        let done_state = Arc::new(AtomicU8::new(COLD_STATE_INFLIGHT));
+        for &(lid, pid) in &allocated {
+            self.inflight_pids.push((lid, pid, Arc::clone(&done_state)));
             self.unpin(pid);
         }
-        let handle = cold.prefetch_pages_async_with_flag(jobs, kv_comp, kv_scales, self.hot_cap, done_flag);
+        let handle = cold.prefetch_pages_async_with_state(jobs, kv_comp, kv_scales, self.hot_cap, done_state);
         Ok((hit, miss, handle))
     }
 
     pub fn free_logical(&mut self, logical_id: u64, cold: &mut NvmeColdStore) {
+        self.wait_inflight_logical(logical_id);
         if let Some(pid) = self.logical_to_hot.remove(&logical_id) {
             self.hot_to_logical[pid as usize] = None;
             self.pin_count[pid as usize] = 0;
@@ -2074,7 +2135,7 @@ struct PrefetchReq {
 struct PrefetchDone {
     seq_id: usize,
     gen: u64,
-    data: Vec<u8>,
+    data: Option<Vec<u8>>,
     elapsed: Duration,
 }
 
@@ -2086,7 +2147,56 @@ pub struct WaveSwapRecord {
     pub cs_bytes: usize,
     pub sum_bytes: usize,
     pub n_swa_pages: usize,
+    pub n_outer_pages: usize,
     pub n_sum_pages: usize,
+    pub is_tiered: bool,
+}
+
+impl WaveSwapRecord {
+    fn validate_restore_layout(
+        &self,
+        expected_tiered: bool,
+        n_swa_pages: usize,
+        n_outer_pages: usize,
+        n_sum_pages: usize,
+        swa_bytes: usize,
+        cs_bytes: usize,
+        sum_bytes: usize,
+        blob_len: usize,
+    ) -> Result<(), String> {
+        if self.is_tiered != expected_tiered {
+            return Err(format!(
+                "wave swap restore mode mismatch: record is_tiered={} vs caller expected_tiered={}",
+                self.is_tiered, expected_tiered
+            ));
+        }
+        if n_swa_pages != self.n_swa_pages
+            || n_outer_pages != self.n_outer_pages
+            || n_sum_pages != self.n_sum_pages
+        {
+            return Err(format!(
+                "wave swap restore page count mismatch: got ({n_swa_pages}, {n_outer_pages}, {n_sum_pages}) vs record ({}, {}, {})",
+                self.n_swa_pages, self.n_outer_pages, self.n_sum_pages
+            ));
+        }
+        if swa_bytes != self.swa_bytes || cs_bytes != self.cs_bytes || sum_bytes != self.sum_bytes {
+            return Err(format!(
+                "wave swap restore byte layout mismatch: got ({swa_bytes}, {cs_bytes}, {sum_bytes}) vs record ({}, {}, {})",
+                self.swa_bytes, self.cs_bytes, self.sum_bytes
+            ));
+        }
+        let payload_bytes = swa_bytes
+            .checked_add(cs_bytes)
+            .and_then(|v| v.checked_add(sum_bytes))
+            .ok_or_else(|| "wave swap restore byte size overflow".to_string())?;
+        if blob_len < payload_bytes || blob_len != self.total_bytes {
+            return Err(format!(
+                "wave swap restore blob length mismatch: blob_len={blob_len}, payload_bytes={payload_bytes}, record.total_bytes={}",
+                self.total_bytes
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub struct WaveSwapManager {
@@ -2094,10 +2204,18 @@ pub struct WaveSwapManager {
     next_offset: u64,
     next_gen: u64,
     records: HashMap<usize, WaveSwapRecord>,
+    /// Free disk extents `(offset, size)` reclaimed ONLY after a new generation is published
+    /// and no in-flight prefetch still reads the old extent (Astra Audit Rank-7 fix).
+    free_extents: Vec<(u64, usize)>,
+    /// Extents retired while an in-flight prefetch was still reading them, keyed by `(seq_id, gen)`.
+    deferred_extents: HashMap<(usize, u64), (u64, usize)>,
     req_tx: Option<mpsc::Sender<PrefetchReq>>,
     done_rx: mpsc::Receiver<PrefetchDone>,
     worker: Option<thread::JoinHandle<()>>,
     prefetched: HashMap<usize, (u64, Vec<u8>)>,
+    /// In-flight prefetches `(seq_id, gen) -> reserved_bytes` charged on enqueue (P1-7 fix).
+    inflight_prefetches: HashMap<(usize, u64), usize>,
+    pub reserved_prefetch_bytes: usize,
     pub max_staging_bytes: usize,
     pub staged_bytes: usize,
     pub bytes_swapped_out: u64,
@@ -2117,9 +2235,17 @@ impl WaveSwapManager {
             while let Ok(req) = req_rx.recv() {
                 let t0 = Instant::now();
                 let mut data = vec![0u8; req.bytes];
-                if bg_file.read_exact_at(&mut data, req.offset).is_ok() {
-                    let _ = done_tx.send(PrefetchDone { seq_id: req.seq_id, gen: req.gen, data, elapsed: t0.elapsed() });
-                }
+                let payload = if bg_file.read_exact_at(&mut data, req.offset).is_ok() {
+                    Some(data)
+                } else {
+                    None
+                };
+                let _ = done_tx.send(PrefetchDone {
+                    seq_id: req.seq_id,
+                    gen: req.gen,
+                    data: payload,
+                    elapsed: t0.elapsed(),
+                });
             }
         });
 
@@ -2128,10 +2254,14 @@ impl WaveSwapManager {
             next_offset: 0,
             next_gen: 1,
             records: HashMap::new(),
+            free_extents: Vec::new(),
+            deferred_extents: HashMap::new(),
             req_tx: Some(req_tx),
             done_rx,
             worker: Some(worker),
             prefetched: HashMap::new(),
+            inflight_prefetches: HashMap::new(),
+            reserved_prefetch_bytes: 0,
             max_staging_bytes,
             staged_bytes: 0,
             bytes_swapped_out: 0,
@@ -2141,20 +2271,109 @@ impl WaveSwapManager {
         })
     }
 
+    fn alloc_extent(&mut self, bytes: usize) -> (u64, usize, bool) {
+        if let Some(pos) = self.free_extents.iter().position(|&(_, sz)| sz >= bytes) {
+            let (off, sz) = self.free_extents.swap_remove(pos);
+            (off, sz, true)
+        } else {
+            let off = self.next_offset;
+            (off, bytes, false)
+        }
+    }
+
+    fn commit_extent(&mut self, offset: u64, alloc_size: usize, from_free: bool, replaced: Option<(usize, u64, u64, usize)>) {
+        if !from_free {
+            self.next_offset = self.next_offset.max(offset + alloc_size as u64);
+        }
+        if let Some((seq_id, old_gen, old_off, old_sz)) = replaced {
+            if self.inflight_prefetches.contains_key(&(seq_id, old_gen)) {
+                self.deferred_extents.insert((seq_id, old_gen), (old_off, old_sz));
+            } else {
+                self.free_extents.push((old_off, old_sz));
+            }
+        }
+    }
+
+    fn release_unused_extent(&mut self, offset: u64, alloc_size: usize, from_free: bool) {
+        if from_free {
+            self.free_extents.push((offset, alloc_size));
+        }
+    }
+
     fn drain_done(&mut self) {
         while let Ok(d) = self.done_rx.try_recv() {
-            // Discard stale completions from superseded swap-out generations (Astra Audit Rank-7 fix).
+            if let Some(reserved) = self.inflight_prefetches.remove(&(d.seq_id, d.gen)) {
+                self.reserved_prefetch_bytes = self.reserved_prefetch_bytes.saturating_sub(reserved);
+            }
+            if let Some(ext) = self.deferred_extents.remove(&(d.seq_id, d.gen)) {
+                self.free_extents.push(ext);
+            }
+            // Discard failed or stale completions from superseded swap-out generations (Astra Audit Rank-7 fix).
+            let Some(data) = d.data else {
+                continue;
+            };
             let current = self.records.get(&d.seq_id).is_some_and(|r| r.gen == d.gen);
             if !current {
                 continue;
             }
-            self.bytes_swapped_in += d.data.len() as u64;
+            self.bytes_swapped_in += data.len() as u64;
             self.swap_in_time += d.elapsed;
-            self.staged_bytes += d.data.len();
-            if let Some((_, old)) = self.prefetched.insert(d.seq_id, (d.gen, d.data)) {
+            self.staged_bytes += data.len();
+            if let Some((_, old)) = self.prefetched.insert(d.seq_id, (d.gen, data)) {
                 self.staged_bytes = self.staged_bytes.saturating_sub(old.len());
             }
         }
+    }
+
+    fn validate_cs_buf(label: &str, cs_slot: u32, max_batch: usize, cs_len: usize) -> Result<(), String> {
+        let req = N_SLOT
+            .checked_mul(max_batch)
+            .and_then(|v| v.checked_mul(3))
+            .and_then(|v| v.checked_mul(NCH))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| format!("{label} cs_hcs byte size overflow"))?;
+        if (cs_slot as usize) >= max_batch || cs_len < req {
+            return Err(format!(
+                "{label} cs_hcs bounds error: cs_slot={cs_slot}, max_batch={max_batch}, len={cs_len}, req={req}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_indexed_buf(
+        label: &str,
+        pages: &[u32],
+        cap: usize,
+        n_slots: usize,
+        elem_bytes: usize,
+        buf_len: usize,
+    ) -> Result<(), String> {
+        if elem_bytes == 0 || pages.is_empty() {
+            return Ok(());
+        }
+        if n_slots == 0 {
+            return Err(format!("{label} n_slots must be > 0"));
+        }
+        let max_slot_base = (n_slots - 1)
+            .checked_mul(cap)
+            .ok_or_else(|| format!("{label} cap*n_slots overflow"))?;
+        for &pid in pages {
+            let p = pid as usize;
+            if p >= cap {
+                return Err(format!("{label} page id out of range: pid={pid}, cap={cap}"));
+            }
+            let end_bytes = max_slot_base
+                .checked_add(p)
+                .and_then(|v| v.checked_add(1))
+                .and_then(|v| v.checked_mul(elem_bytes))
+                .ok_or_else(|| format!("{label} byte offset overflow: pid={pid}, cap={cap}"))?;
+            if end_bytes > buf_len {
+                return Err(format!(
+                    "{label} buffer too small: need {end_bytes} bytes for pid={pid}, cap={cap}, got {buf_len}"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Serialize an instance's live SWA pages + FP16 CS slot + private page summaries to `F_NOCACHE` NVMe.
@@ -2166,12 +2385,22 @@ impl WaveSwapManager {
         sum_buf: &Buf, sum_pool_cap: usize, sum_pids: &[u32],
     ) -> Result<Duration, String> {
         let t0 = Instant::now();
+        self.drain_done();
         let swa_slot_pb = PagedKvPool::slot_page_bytes(kvb);
-        let swa_bytes = swa_pages.len() * N_SWA * swa_slot_pb;
+        let swa_bytes = swa_pages.len().checked_mul(N_SWA).and_then(|v| v.checked_mul(swa_slot_pb))
+            .ok_or_else(|| "wave swap_out swa_bytes overflow".to_string())?;
         let cs_bytes = CS_SEQ_ELEMS * 2; // FP16 CS = 1.83 MiB
-        let sum_page_all_bytes = N_FULL * NKV * KV_PAGE_SUM_BYTES;
-        let sum_bytes = sum_pids.len() * sum_page_all_bytes;
-        let total_bytes = (swa_bytes + cs_bytes + sum_bytes).div_ceil(ALIGN_4K) * ALIGN_4K;
+        let head_row_bytes = NKV * KV_PAGE_SUM_BYTES;
+        let sum_bytes = sum_pids.len().checked_mul(N_FULL).and_then(|v| v.checked_mul(head_row_bytes))
+            .ok_or_else(|| "wave swap_out sum_bytes overflow".to_string())?;
+        let raw_bytes = swa_bytes.checked_add(cs_bytes).and_then(|v| v.checked_add(sum_bytes))
+            .ok_or_else(|| "wave swap_out total_bytes overflow".to_string())?;
+        let total_bytes = raw_bytes.checked_next_multiple_of(ALIGN_4K)
+            .ok_or_else(|| "wave swap_out align overflow".to_string())?;
+        // Validate ALL source buffer bounds with checked arithmetic BEFORE raw pointer reads!
+        Self::validate_indexed_buf("wave swap_out swa_buf", swa_pages, swa_cap, N_SWA, swa_slot_pb, swa_buf.length())?;
+        Self::validate_cs_buf("wave swap_out", cs_slot, max_batch, cs_hcs.length())?;
+        Self::validate_indexed_buf("wave swap_out sum_buf", sum_pids, sum_pool_cap, N_FULL, head_row_bytes, sum_buf.length())?;
 
         let mut blob = vec![0u8; total_bytes];
         let mut off = 0usize;
@@ -2212,19 +2441,12 @@ impl WaveSwapManager {
             }
         }
 
-        let offset = if let Some(prev) = self.records.get(&seq_id) {
-            if prev.total_bytes >= total_bytes { prev.offset } else {
-                let o = self.next_offset;
-                self.next_offset += total_bytes as u64;
-                o
-            }
-        } else {
-            let o = self.next_offset;
-            self.next_offset += total_bytes as u64;
-            o
-        };
-
-        self.file.write_all_at(&blob, offset).map_err(|e| format!("wave swap_out write: {e}"))?;
+        // Allocate a fresh/free extent so a failed partial write NEVER corrupts the previous generation!
+        let (offset, alloc_size, from_free) = self.alloc_extent(total_bytes);
+        if let Err(e) = self.file.write_all_at(&blob, offset) {
+            self.release_unused_extent(offset, alloc_size, from_free);
+            return Err(format!("wave swap_out write: {e}"));
+        }
         let elapsed = t0.elapsed();
         self.bytes_swapped_out += total_bytes as u64;
         self.swap_out_time += elapsed;
@@ -2233,24 +2455,33 @@ impl WaveSwapManager {
         if let Some((_, old)) = self.prefetched.remove(&seq_id) {
             self.staged_bytes = self.staged_bytes.saturating_sub(old.len());
         }
-        self.records.insert(seq_id, WaveSwapRecord {
+        let prev = self.records.insert(seq_id, WaveSwapRecord {
             gen, offset, total_bytes, swa_bytes, cs_bytes, sum_bytes,
-            n_swa_pages: swa_pages.len(), n_sum_pages: sum_pids.len(),
+            n_swa_pages: swa_pages.len(), n_outer_pages: 0, n_sum_pages: sum_pids.len(),
+            is_tiered: false,
         });
+        let replaced = prev.map(|p| (seq_id, p.gen, p.offset, p.total_bytes));
+        self.commit_extent(offset, alloc_size, from_free, replaced);
         Ok(elapsed)
     }
 
-    /// Enqueue async background prefetch for wave `w + 1` (strictly respects `max_staging_bytes`!).
+    /// Enqueue async background prefetch for wave `w + 1` (strictly respects `max_staging_bytes` including in-flight!).
     pub fn request_prefetch(&mut self, seq_id: usize) -> bool {
         self.drain_done();
         let Some(rec) = self.records.get(&seq_id) else { return false; };
         if self.prefetched.get(&seq_id).is_some_and(|(g, _)| *g == rec.gen) { return true; }
-        if self.staged_bytes + rec.total_bytes > self.max_staging_bytes {
-            return false; // respect hard RAM cap; will load synchronously when swapped in
+        if self.inflight_prefetches.contains_key(&(seq_id, rec.gen)) { return true; }
+        if self.staged_bytes + self.reserved_prefetch_bytes + rec.total_bytes > self.max_staging_bytes {
+            return false; // respect hard RAM cap including in-flight requests; will load synchronously on swap_in
         }
         if let Some(tx) = &self.req_tx {
-            let _ = tx.send(PrefetchReq { seq_id, gen: rec.gen, offset: rec.offset, bytes: rec.total_bytes });
-            true
+            if tx.send(PrefetchReq { seq_id, gen: rec.gen, offset: rec.offset, bytes: rec.total_bytes }).is_ok() {
+                self.reserved_prefetch_bytes += rec.total_bytes;
+                self.inflight_prefetches.insert((seq_id, rec.gen), rec.total_bytes);
+                true
+            } else {
+                false
+            }
         } else {
             false
         }
@@ -2267,13 +2498,25 @@ impl WaveSwapManager {
         let t0 = Instant::now();
         self.drain_done();
         let rec = self.records.get(&seq_id).ok_or_else(|| format!("seq {seq_id} not found in wave swap"))?;
+        let swa_slot_pb = PagedKvPool::slot_page_bytes(kvb);
+        let swa_bytes = swa_pages.len().checked_mul(N_SWA).and_then(|v| v.checked_mul(swa_slot_pb))
+            .ok_or_else(|| "wave swap_in swa_bytes overflow".to_string())?;
+        let cs_bytes = CS_SEQ_ELEMS * 2;
+        let head_row_bytes = NKV * KV_PAGE_SUM_BYTES;
+        let sum_bytes = sum_pids.len().checked_mul(N_FULL).and_then(|v| v.checked_mul(head_row_bytes))
+            .ok_or_else(|| "wave swap_in sum_bytes overflow".to_string())?;
+        // Validate exact record layout & destination buffer bounds with checked arithmetic BEFORE raw copies!
+        rec.validate_restore_layout(false, swa_pages.len(), 0, sum_pids.len(), swa_bytes, cs_bytes, sum_bytes, rec.total_bytes)?;
+        Self::validate_cs_buf("wave swap_in", cs_slot, max_batch, cs_hcs.length())?;
+        Self::validate_indexed_buf("wave swap_in swa_buf", swa_pages, swa_cap, N_SWA, swa_slot_pb, swa_buf.length())?;
+        Self::validate_indexed_buf("wave swap_in sum_buf", sum_pids, sum_pool_cap, N_FULL, head_row_bytes, sum_buf.length())?;
         let gen = rec.gen;
         let offset = rec.offset;
         let total_bytes = rec.total_bytes;
 
         let blob = if let Some((pg, b)) = self.prefetched.remove(&seq_id) {
             self.staged_bytes = self.staged_bytes.saturating_sub(b.len());
-            if pg == gen {
+            if pg == gen && b.len() == total_bytes {
                 b
             } else {
                 let mut fresh = vec![0u8; total_bytes];
@@ -2289,7 +2532,6 @@ impl WaveSwapManager {
         };
 
         let mut off = 0usize;
-        let swa_slot_pb = PagedKvPool::slot_page_bytes(kvb);
         let swa_ptr = swa_buf.contents().as_ptr() as *mut u8;
         for &pid in swa_pages {
             for s in 0..N_SWA {
@@ -2314,7 +2556,6 @@ impl WaveSwapManager {
         }
 
         let sum_ptr = sum_buf.contents().as_ptr() as *mut u8;
-        let head_row_bytes = NKV * KV_PAGE_SUM_BYTES;
         for &spid in sum_pids {
             for s in 0..N_FULL {
                 let dst_off = (s * sum_pool_cap + spid as usize) * head_row_bytes;
@@ -2337,17 +2578,34 @@ impl WaveSwapManager {
         sum_buf: &Buf, sum_pool_cap: usize, sum_pids: &[u32], sum_elem_bytes: usize,
     ) -> Result<Duration, String> {
         let t0 = Instant::now();
+        self.drain_done();
         let inner_elem_b = if inner_fp16 { 2 } else { 1 };
         let inner_slot_pb = 2 * NKV * KV_BLK * HD * inner_elem_b;
         let inner_sc_pb = if inner_fp16 { 0 } else { 2 * NKV * KV_BLK * 2 };
         let outer_comp_pb = 2 * NKV * KV_BLK * 32;
         let outer_sc_pb = 2 * NKV * KV_BLK * 2;
-        let swa_bytes = inner_pages.len() * N_SWA * (inner_slot_pb + inner_sc_pb)
-            + outer_pages.len() * N_SWA * (outer_comp_pb + outer_sc_pb);
+        let inner_bytes = inner_pages.len().checked_mul(N_SWA).and_then(|v| v.checked_mul(inner_slot_pb + inner_sc_pb))
+            .ok_or_else(|| "wave swap_out_tiered inner_bytes overflow".to_string())?;
+        let outer_bytes = outer_pages.len().checked_mul(N_SWA).and_then(|v| v.checked_mul(outer_comp_pb + outer_sc_pb))
+            .ok_or_else(|| "wave swap_out_tiered outer_bytes overflow".to_string())?;
+        let swa_bytes = inner_bytes.checked_add(outer_bytes)
+            .ok_or_else(|| "wave swap_out_tiered swa_bytes overflow".to_string())?;
         let cs_bytes = CS_SEQ_ELEMS * 2;
-        let sum_page_all_bytes = N_FULL * NKV * sum_elem_bytes;
-        let sum_bytes = sum_pids.len() * sum_page_all_bytes;
-        let total_bytes = (swa_bytes + cs_bytes + sum_bytes).div_ceil(ALIGN_4K) * ALIGN_4K;
+        let head_row_bytes = NKV.checked_mul(sum_elem_bytes)
+            .ok_or_else(|| "wave swap_out_tiered head_row_bytes overflow".to_string())?;
+        let sum_bytes = sum_pids.len().checked_mul(N_FULL).and_then(|v| v.checked_mul(head_row_bytes))
+            .ok_or_else(|| "wave swap_out_tiered sum_bytes overflow".to_string())?;
+        let raw_bytes = swa_bytes.checked_add(cs_bytes).and_then(|v| v.checked_add(sum_bytes))
+            .ok_or_else(|| "wave swap_out_tiered total_bytes overflow".to_string())?;
+        let total_bytes = raw_bytes.checked_next_multiple_of(ALIGN_4K)
+            .ok_or_else(|| "wave swap_out_tiered align overflow".to_string())?;
+        // Validate ALL source buffer bounds with checked arithmetic BEFORE raw pointer reads!
+        Self::validate_indexed_buf("wave swap_out_tiered swa_inner", inner_pages, swa_inner_cap, N_SWA, inner_slot_pb, swa_inner.length())?;
+        Self::validate_indexed_buf("wave swap_out_tiered swa_inner_sc", inner_pages, swa_inner_cap, N_SWA, inner_sc_pb, swa_inner_sc.length())?;
+        Self::validate_indexed_buf("wave swap_out_tiered swa_outer_comp", outer_pages, swa_outer_cap, N_SWA, outer_comp_pb, swa_outer_comp.length())?;
+        Self::validate_indexed_buf("wave swap_out_tiered swa_outer_sc", outer_pages, swa_outer_cap, N_SWA, outer_sc_pb, swa_outer_sc.length())?;
+        Self::validate_cs_buf("wave swap_out_tiered", cs_slot, max_batch, cs_hcs.length())?;
+        Self::validate_indexed_buf("wave swap_out_tiered sum_buf", sum_pids, sum_pool_cap, N_FULL, head_row_bytes, sum_buf.length())?;
 
         let mut blob = vec![0u8; total_bytes];
         let mut off = 0usize;
@@ -2406,15 +2664,12 @@ impl WaveSwapManager {
             }
         }
 
-        let offset = if let Some(prev) = self.records.get(&seq_id) {
-            if prev.total_bytes >= total_bytes { prev.offset } else {
-                let o = self.next_offset; self.next_offset += total_bytes as u64; o
-            }
-        } else {
-            let o = self.next_offset; self.next_offset += total_bytes as u64; o
-        };
-
-        self.file.write_all_at(&blob, offset).map_err(|e| format!("wave swap_out_tiered write: {e}"))?;
+        // Allocate a fresh/free extent so a failed partial write NEVER corrupts the previous generation!
+        let (offset, alloc_size, from_free) = self.alloc_extent(total_bytes);
+        if let Err(e) = self.file.write_all_at(&blob, offset) {
+            self.release_unused_extent(offset, alloc_size, from_free);
+            return Err(format!("wave swap_out_tiered write: {e}"));
+        }
         let elapsed = t0.elapsed();
         self.bytes_swapped_out += total_bytes as u64;
         self.swap_out_time += elapsed;
@@ -2423,10 +2678,13 @@ impl WaveSwapManager {
         if let Some((_, old)) = self.prefetched.remove(&seq_id) {
             self.staged_bytes = self.staged_bytes.saturating_sub(old.len());
         }
-        self.records.insert(seq_id, WaveSwapRecord {
+        let prev = self.records.insert(seq_id, WaveSwapRecord {
             gen, offset, total_bytes, swa_bytes, cs_bytes, sum_bytes,
-            n_swa_pages: inner_pages.len() + outer_pages.len(), n_sum_pages: sum_pids.len(),
+            n_swa_pages: inner_pages.len(), n_outer_pages: outer_pages.len(), n_sum_pages: sum_pids.len(),
+            is_tiered: true,
         });
+        let replaced = prev.map(|p| (seq_id, p.gen, p.offset, p.total_bytes));
+        self.commit_extent(offset, alloc_size, from_free, replaced);
         Ok(elapsed)
     }
 
@@ -2442,13 +2700,37 @@ impl WaveSwapManager {
         let t0 = Instant::now();
         self.drain_done();
         let rec = self.records.get(&seq_id).ok_or_else(|| format!("seq {seq_id} not found in wave swap"))?;
+        let inner_elem_b = if inner_fp16 { 2 } else { 1 };
+        let inner_slot_pb = 2 * NKV * KV_BLK * HD * inner_elem_b;
+        let inner_sc_pb = if inner_fp16 { 0 } else { 2 * NKV * KV_BLK * 2 };
+        let outer_comp_pb = 2 * NKV * KV_BLK * 32;
+        let outer_sc_pb = 2 * NKV * KV_BLK * 2;
+        let inner_bytes = inner_pages.len().checked_mul(N_SWA).and_then(|v| v.checked_mul(inner_slot_pb + inner_sc_pb))
+            .ok_or_else(|| "wave swap_in_tiered inner_bytes overflow".to_string())?;
+        let outer_bytes = outer_pages.len().checked_mul(N_SWA).and_then(|v| v.checked_mul(outer_comp_pb + outer_sc_pb))
+            .ok_or_else(|| "wave swap_in_tiered outer_bytes overflow".to_string())?;
+        let swa_bytes = inner_bytes.checked_add(outer_bytes)
+            .ok_or_else(|| "wave swap_in_tiered swa_bytes overflow".to_string())?;
+        let cs_bytes = CS_SEQ_ELEMS * 2;
+        let head_row_bytes = NKV.checked_mul(sum_elem_bytes)
+            .ok_or_else(|| "wave swap_in_tiered head_row_bytes overflow".to_string())?;
+        let sum_bytes = sum_pids.len().checked_mul(N_FULL).and_then(|v| v.checked_mul(head_row_bytes))
+            .ok_or_else(|| "wave swap_in_tiered sum_bytes overflow".to_string())?;
+        // Validate exact record layout & destination buffer bounds with checked arithmetic BEFORE raw copies!
+        rec.validate_restore_layout(true, inner_pages.len(), outer_pages.len(), sum_pids.len(), swa_bytes, cs_bytes, sum_bytes, rec.total_bytes)?;
+        Self::validate_cs_buf("wave swap_in_tiered", cs_slot, max_batch, cs_hcs.length())?;
+        Self::validate_indexed_buf("wave swap_in_tiered swa_inner", inner_pages, swa_inner_cap, N_SWA, inner_slot_pb, swa_inner.length())?;
+        Self::validate_indexed_buf("wave swap_in_tiered swa_inner_sc", inner_pages, swa_inner_cap, N_SWA, inner_sc_pb, swa_inner_sc.length())?;
+        Self::validate_indexed_buf("wave swap_in_tiered swa_outer_comp", outer_pages, swa_outer_cap, N_SWA, outer_comp_pb, swa_outer_comp.length())?;
+        Self::validate_indexed_buf("wave swap_in_tiered swa_outer_sc", outer_pages, swa_outer_cap, N_SWA, outer_sc_pb, swa_outer_sc.length())?;
+        Self::validate_indexed_buf("wave swap_in_tiered sum_buf", sum_pids, sum_pool_cap, N_FULL, head_row_bytes, sum_buf.length())?;
         let gen = rec.gen;
         let offset = rec.offset;
         let total_bytes = rec.total_bytes;
 
         let blob = if let Some((pg, b)) = self.prefetched.remove(&seq_id) {
             self.staged_bytes = self.staged_bytes.saturating_sub(b.len());
-            if pg == gen {
+            if pg == gen && b.len() == total_bytes {
                 b
             } else {
                 let mut fresh = vec![0u8; total_bytes];
@@ -2464,12 +2746,6 @@ impl WaveSwapManager {
         };
 
         let mut off = 0usize;
-        let inner_elem_b = if inner_fp16 { 2 } else { 1 };
-        let inner_slot_pb = 2 * NKV * KV_BLK * HD * inner_elem_b;
-        let inner_sc_pb = if inner_fp16 { 0 } else { 2 * NKV * KV_BLK * 2 };
-        let outer_comp_pb = 2 * NKV * KV_BLK * 32;
-        let outer_sc_pb = 2 * NKV * KV_BLK * 2;
-
         let in_ptr = swa_inner.contents().as_ptr() as *mut u8;
         let insc_ptr = swa_inner_sc.contents().as_ptr() as *mut u8;
         for &pid in inner_pages {
@@ -2511,7 +2787,6 @@ impl WaveSwapManager {
             }
         }
         let sum_ptr = sum_buf.contents().as_ptr() as *mut u8;
-        let head_row_bytes = NKV * sum_elem_bytes;
         for &spid in sum_pids {
             for s in 0..N_FULL {
                 let dst_off = (s * sum_pool_cap + spid as usize) * head_row_bytes;
@@ -2763,9 +3038,6 @@ pub struct Kv256kPool<'a> {
     pub kv_scales: Buf,    // [N_FULL][hot_cap][2][NKV][page_toks] half
     pub k_dc_mean: Buf,    // [N_FULL][NKV][HD] half (16 KiB static per-head DC key mean!)
     pub use_dc_mean: bool, // active only once calibrated (or enabled with non-zero k_dc_mean)
-    chunk_swa_comp: Option<Buf>,   // 1-slot SWA scratch for streaming chunked prefill
-    chunk_swa_scales: Option<Buf>,
-    chunk_swa_cap: usize,
     chunk_swa_kv: Option<Buf>,     // 1-layer FP16 SWA scratch ([2][NKV][chunk_cap][HD], 1 MiB @ 256) for Tiered-SWA chunked append
     pub kv_sum: Buf,       // [N_FULL][sum_pool_cap][NKV] KvPageWht2 (416 B) or KvPageSummary (528 B)
     pub swa_pool: Buf,     // legacy SWA pool (16 B dummy when use_tiered_swa == true)
@@ -2899,16 +3171,13 @@ impl<'a> Kv256kPool<'a> {
         let sum_cap = cfg.sum_pool_pages.max(1);
         let kv_sum = mem.try_alloc(&eng.gpu, sum_cap * sum_pb, "kv256k_sum")?;
 
-        // 5b. Dedicated 1-slot SWA scratch for streaming chunked prefill (only if chunk_cap > 0)
+        // 5b. Dedicated 1-layer FP16 SWA scratch for Tiered-SWA chunked append (only if chunk_cap > 0)
         let pair_payload = kv_pair_payload_bytes(cfg.kv_bits);
-        let (chunk_swa_comp, chunk_swa_scales, chunk_swa_cap, chunk_swa_kv) = if cfg.chunk_cap > 0 {
-            let ccap = (EXT + cfg.chunk_cap).div_ceil(cfg.page_toks) + 2;
-            let c_comp = mem.try_alloc(&eng.gpu, ccap * NKV * cfg.page_toks * pair_payload, "kv256k_chunk_swa_comp")?;
-            let c_sc = mem.try_alloc(&eng.gpu, ccap * 2 * NKV * cfg.page_toks * 2, "kv256k_chunk_swa_scales")?;
+        let chunk_swa_kv = if cfg.chunk_cap > 0 {
             let c_kv = mem.try_alloc(&eng.gpu, 2 * NKV * cfg.chunk_cap * HD * 2, "kv256k_chunk_swa_kv")?;
-            (Some(c_comp), Some(c_sc), ccap, Some(c_kv))
+            Some(c_kv)
         } else {
-            (None, None, 0, None)
+            None
         };
 
         // 6. Hot RAM compressed Full KV pool (KV4 / K3V2 / KV3 / KV2), capped strictly to remaining budget!
@@ -2957,9 +3226,6 @@ impl<'a> Kv256kPool<'a> {
             kv_scales,
             k_dc_mean,
             use_dc_mean,
-            chunk_swa_comp,
-            chunk_swa_scales,
-            chunk_swa_cap,
             chunk_swa_kv,
             kv_sum,
             swa_pool,
@@ -3623,15 +3889,20 @@ impl<'a> Kv256kPool<'a> {
                 sess.sum_pages.push(u32::MAX);
                 sess.page_hashes.push(None);
             }
-            let is_existing_partial = lp == first_lp && (start_pos % pt) != 0;
-            let pid = self.lru.alloc_for_logical(
+            let pid = match self.lru.fetch_or_alloc_for_logical(
                 sess.logical_pages[lp],
                 true,
-                !is_existing_partial,
+                true,
                 &mut self.cold,
                 &self.kv_comp,
                 &self.kv_scales,
-            )?;
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    for p in hot_pids { self.lru.unpin(p); }
+                    return Err(e);
+                }
+            };
             hot_pids.push(pid);
         }
         let mp = self.meta[1].contents().as_ptr() as *mut u32;
@@ -3675,7 +3946,17 @@ impl<'a> Kv256kPool<'a> {
         let mut to_sum: Vec<(usize, u32, u32)> = Vec::new();
         for lp in first_lp..completed_end {
             if sess.sum_pages[lp] == u32::MAX {
-                let spid = self.alloc_sum_page()?;
+                let spid = match self.alloc_sum_page() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        for &(rlp, _, rsp) in &to_sum {
+                            sess.sum_pages[rlp] = u32::MAX;
+                            self.free_sum_page(rsp);
+                        }
+                        for pid in hot_pids { self.lru.unpin(pid); }
+                        return Err(e);
+                    }
+                };
                 sess.sum_pages[lp] = spid;
                 to_sum.push((lp, hot_pids[lp - first_lp], spid));
             }
@@ -3722,348 +4003,12 @@ impl<'a> Kv256kPool<'a> {
         Ok(())
     }
 
-    /// Streaming chunked 256K+ prefill! Processes arbitrary `toks.len()` in `chunk_size` chunks,
-    /// deduplicating prefix blocks through `RadixPageTable`, summarizing completed pages on GPU,
-    /// and evicting cold far pages directly to `F_NOCACHE` NVMe so RAM NEVER exceeds `max_mem_bytes`!
+    /// Streaming chunked 256K+ prefill! Delegates to `prefill_append_chunked` so EVERY SWA layer
+    /// writes directly into the session SWA pools read by decode (with Tiered-SWA graduation or exact
+    /// step-by-step fallback) rather than a single scratch slot 0 (Astra Audit Rank-6 + SWA fix).
     pub fn prefill_streaming(&mut self, sess: &mut Kv256kSession, toks: &[u32], chunk_size: usize) -> Result<Duration, String> {
         assert!(!toks.is_empty());
-        assert!(self.cfg.chunk_cap >= 64, "Kv256kConfig::chunk_cap must be >= 64 for streaming prefill");
-        let t0 = Instant::now();
-        let chunk_lim = chunk_size.clamp(64, self.cfg.chunk_cap).min(self.cfg.max_ctx);
-        if sess.cs_slot.is_none() {
-            let cs = self.alloc_cs()?;
-            sess.cs_slot = Some(cs);
-            self.zero_cs_slots(&[cs]);
-        }
-        let cs_slot = sess.cs_slot.unwrap();
-        let pt = self.cfg.page_toks;
-
-        let mut p0 = 0usize;
-        while p0 < toks.len() {
-            // Check Radix Prefix Page Table for exact full-page hits strictly BEFORE the final `EXT` SWA+conv window
-            // so the trailing `>= EXT` tokens always populate `sess.swa_pages` and `cs_slot` (Astra Audit Rank-6 fix).
-            if sess.pos % pt == 0 && p0 + pt + EXT <= toks.len() && sess.pos == p0 {
-                let h = RadixPageTable::rolling_page_hash(sess.last_prefix_hash, &toks[p0..p0 + pt]);
-                if let Some((lid, spid)) = self.radix.acquire_existing(h) {
-                    sess.logical_pages.push(lid);
-                    sess.sum_pages.push(spid);
-                    sess.page_hashes.push(Some(h));
-                    sess.last_prefix_hash = h;
-                    sess.pos += pt;
-                    p0 += pt;
-                    continue;
-                }
-            }
-
-            let t = (toks.len() - p0).min(chunk_lim);
-            let tp = self.toks[0].contents().as_ptr() as *mut i32;
-            for (i, &tk) in toks[p0..p0 + t].iter().enumerate() {
-                unsafe { *tp.add(i) = tk as i32; }
-            }
-
-            let first_page = sess.pos / pt;
-            let last_page = (sess.pos + t - 1) / pt;
-            let local_p0_page = if sess.pos + 1 > EXT { (sess.pos + 1 - EXT) / pt } else { 0 };
-            let mut pinned_now: Vec<u32> = Vec::new();
-            let mut chunk_pids: Vec<u32> = Vec::new();
-            let mut local_pids: Vec<u32> = Vec::new();
-
-            for lp in local_p0_page..=last_page {
-                while sess.logical_pages.len() <= lp {
-                    let lid = self.radix.alloc_logical_id();
-                    sess.logical_pages.push(lid);
-                    sess.sum_pages.push(u32::MAX);
-                    sess.page_hashes.push(None);
-                }
-                let lid = sess.logical_pages[lp];
-                let pid = self.lru.alloc_for_logical(lid, true, true, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
-                pinned_now.push(pid);
-                local_pids.push(pid);
-                if lp >= first_page { chunk_pids.push(pid); }
-            }
-            for p in (sess.pos..sess.pos + t).step_by(KV_BLK) {
-                if self.cfg.use_tiered_swa {
-                    let in_idx = (p / KV_BLK) % SWA_INNER_BLKS;
-                    while sess.swa_pages.len() <= in_idx {
-                        let sp = self.alloc_swa_page()?;
-                        sess.swa_pages.push(sp);
-                    }
-                    if p >= SWA_INNER_BLKS * KV_BLK {
-                        let out_idx = ((p / KV_BLK) - SWA_INNER_BLKS) % SWA_OUTER_BLKS;
-                        while sess.swa_outer_pages.len() <= out_idx {
-                            let op = self.alloc_swa_outer_page()?;
-                            sess.swa_outer_pages.push(op);
-                        }
-                    }
-                } else {
-                    let swa_idx = (p / KV_BLK) % SWA_RING_BLKS;
-                    while sess.swa_pages.len() <= swa_idx {
-                        let sp = self.alloc_swa_page()?;
-                        sess.swa_pages.push(sp);
-                    }
-                }
-            }
-
-            let mp = self.meta[0].contents().as_ptr() as *mut u32;
-            unsafe {
-                *mp.add(self.ml.seq_cs as usize) = cs_slot;
-                for (i, &pid) in chunk_pids.iter().enumerate() { *mp.add(self.ml.write_pid as usize + i) = pid; }
-                for (i, &pid) in local_pids.iter().enumerate() {
-                    *mp.add(self.ml.local_pt as usize + i) = pid;
-                    *mp.add(self.ml.far_pt as usize + i) = i as u32;
-                }
-                for lp in 0..local_p0_page { *mp.add(self.ml.sum_pt as usize + lp) = sess.sum_pages[lp]; }
-            }
-
-            let cb = self.eng.gpu.cmd();
-            let e = Enc::new(&cb);
-            e.buf(&self.eng.w, 0, 0);
-            e.buf(&self.eng.pb, 0, 1);
-            e.buf(&self.act, 0, 2);
-            e.buf(&self.kv_comp, 0, 3);
-            e.buf(&self.cs_pool_hcs, 0, 4);
-            e.buf(&self.toks[0], 0, 6);
-            e.buf(&self.meta[0], 0, 7);
-            e.buf(&self.kv_sum, 0, 8);
-            e.buf(&self.aux, 0, 9);
-            e.buf(&self.k_dc_mean, 0, 10);
-
-            let da = &self.da;
-            let ea = EmbedArgs {
-                emb_lo: self.eng.tok_embd.off as u32, emb_hi: (self.eng.tok_embd.off >> 32) as u32, row_bytes: self.eng.tok_embd.row_bytes,
-                norm_off: self.eng.tok_norm, out0: da.vec(0), out1: da.vec(0), tok_index: 0, eps: self.eng.eps,
-            };
-            enc_go(self.eng, &e, 0, C_EMBED, "k_embed", &ea, (t, 1, 1), 256);
-
-            let mut va = VecAlloc { next: 1, n: B_NVEC };
-            let mut blocks: Vec<usize> = Vec::new();
-            let mut cur = 0usize;
-            let cur_p0 = sess.pos;
-
-            let run_chunk_layer = |slot: usize, ip: usize, cur_v: usize, blks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]| -> usize {
-                let l = &self.eng.layers[ip];
-                let ctl = msg.map(|_| &self.eng.loops[ip - LOOP_START]);
-                let es = E as u32;
-
-                // 1. Attention input mix
-                let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
-                let mut st: Vec<u32> = blks.iter().map(|&v| da.vec(v)).collect();
-                st.push(da.vec(cur_v));
-                let nq = if l.attn_res_query >= 0 { l.n_attn_q } else { 1 };
-                if let Some(lw) = ctl {
-                    let (b0, b1) = msg.unwrap();
-                    let mut ja = self.eng.mix_job_off(&st, l.attn_res_query, nq, &da.inp[..nq as usize], &[], es);
-                    let mut jm = self.eng.mix_job_off(&[da.vec(b0), da.vec(b1)], lw.msg_query as i32, 4, &da.msg, &[], es);
-                    if l.swa { ja.hcopy[0] = [da.cath[0] as i32, da.cath[1] as i32, da.cath[2] as i32]; }
-                    else { for j in 0..3 { ja.hcopy[j][0] = da.cath[j] as i32; } }
-                    for j in 0..4 { jm.hcopy[j][0] = (da.cath[j] + (E / 2) as u32) as i32; }
-                    enc_mix_b(self.eng, &e, 0, C_MIXA, &[ja, jm], t);
-                    let jobs: Vec<(usize, u32, u32, u32)> = (0..3).map(|j| (j, if l.swa { da.inp[0] } else { da.inp[j] }, da.msg[j], norms[j] as u32)).collect();
-                    enc_ctrl_b(self.eng, &e, 0, da, lw, &jobs, t, &[da.xh[0], da.xh[1], da.xh[2]]);
-                } else {
-                    let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
-                    let mut ja = self.eng.mix_job_off(&st, l.attn_res_query, nq, &da.inp[..nq as usize], &nn, es);
-                    for q in 0..nq as usize { ja.hout[q] = da.xh[q] as i32; }
-                    ja.nof32 = 0xF;
-                    enc_mix_b(self.eng, &e, 0, C_MIXA, &[ja], t);
-                }
-
-                // 2. QKV projections
-                let xi: [usize; 3] = if ctl.is_some() || !l.swa { [0, 1, 2] } else { [0, 0, 0] };
-                let mut hs = vec![
-                    Engine::hseg(&l.wq, da.xh[xi[0]], da.q),
-                    Engine::hseg(&l.wgate, da.xh[xi[0]], da.gate),
-                    Engine::hseg(&l.wrel, da.xh[xi[0]], da.rel),
-                    Engine::hseg(&l.wsink, da.xh[xi[0]], da.sink),
-                    Engine::hseg(&l.wk, da.xh[xi[1]], da.k),
-                    Engine::hseg(&l.wv, da.xh[xi[2]], da.v),
-                ];
-                hs[0].hout = 1; hs[1].hout = 1;
-                if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) {
-                    hs.push(Engine::hseg(kp, da.xh[xi[1]], da.kdyn));
-                    hs.push(Engine::hseg(vp, da.xh[xi[2]], da.vdyn));
-                }
-                enc_gemm_h(self.eng, &e, 0, C_QKV, &hs, t);
-
-                // 3. WHT compressed KV write + causal chunked WHT attention
-                let (is_swa, slot_idx) = self.eng.slot_kind[slot];
-                let (comp_buf, sc_buf, pool_cap, eff_slot, wp_off, lpt_off) = if is_swa {
-                    (
-                        self.chunk_swa_comp.as_ref().expect("chunk_swa_comp"),
-                        self.chunk_swa_scales.as_ref().expect("chunk_swa_scales"),
-                        self.chunk_swa_cap,
-                        0usize,
-                        self.ml.far_pt + (first_page - local_p0_page) as u32,
-                        self.ml.far_pt,
-                    )
-                } else {
-                    (&self.kv_comp, &self.kv_scales, self.lru.hot_cap, slot_idx, self.ml.write_pid, self.ml.local_pt)
-                };
-                let dc_on = !is_swa && self.use_dc_mean;
-                let sink_for_attn = if dc_on { da.eff_sink } else { da.sink };
-                e.buf(comp_buf, 0, 3);
-                e.buf(sc_buf, 0, 6);
-                let kw = WhtKvPrepArgs {
-                    b: t as u32, pool_cap: pool_cap as u32, slot_idx: eff_slot as u32,
-                    page_toks: pt as u32, kv_bits: self.cfg.kv_bits,
-                    layer_slot: slot as u32, max_batch: self.cfg.max_active_batch as u32,
-                    is_prefill: 1, p0: cur_p0 as u32,
-                    seq_pos_off: 0, seq_cs_off: self.ml.seq_cs, write_pid_off: wp_off,
-                    q_off: da.q, k_off: da.k, v_off: da.v, r_off: da.rel,
-                    kdyn_off: if l.swa { -1 } else { da.kdyn as i32 }, vdyn_off: if l.swa { -1 } else { da.vdyn as i32 },
-                    kconv_t_w: l.k_conv_t, vconv_t_w: l.v_conv_t, qclip_w: l.q_clip, relclip_w: l.rel_clip,
-                    log_alpha: self.eng.log_alpha, log_floor: self.eng.log_floor,
-                    qp_off: da.qp, rp_off: da.rp, sink_off: da.sink, eff_sink_off: sink_for_attn,
-                    use_dc_mean: dc_on as u32, pad0: 0, pad1: 0, pad2: 0,
-                };
-                enc_go(self.eng, &e, 0, C_KVPREP, "k_kvprep_wht_write", &kw, (t, NKV, 1), 128);
-
-                for br in 0..2u32 {
-                    let su = StateHcsArgs {
-                        x_off: if br == 0 { da.k } else { da.v }, ldx: (NKV * HD) as u32,
-                        layer_slot: slot as u32, branch: br, max_batch: self.cfg.max_active_batch as u32,
-                        nch: (NKV * HD) as u32, seq_cs: cs_slot, p0: cur_p0 as u32, t: t as u32, pad0: 0, pad1: 0, pad2: 0,
-                    };
-                    enc_go(self.eng, &e, 0, C_KVPREP, "k_state_upd_hcs", &su, (NKV * HD / 256, 1, 1), 256);
-                }
-
-                let ca = ChunkWhtAttnArgs {
-                    t: t as u32, p0: cur_p0 as u32, pool_cap: pool_cap as u32,
-                    slot_idx: eff_slot as u32, layer_slot: slot as u32,
-                    page_toks: pt as u32, kv_bits: self.cfg.kv_bits,
-                    sum_pool_cap: self.cfg.sum_pool_pages as u32, use_sum_pt: 1,
-                    qp_off: da.qp, rp_off: da.rp, sink_off: sink_for_attn, gate_off: da.gate, out_off: da.agh, relbias_w: l.rel_bias,
-                    local_p0_page: local_p0_page as u32,
-                    local_pt_off: lpt_off, sum_pt_off: self.ml.sum_pt, sum_base: 0,
-                    use_centroids: (!is_swa) as u32,
-                    sum_format: self.cfg.use_wht2_sketch as u32,
-                    use_topk: 0,
-                    score_sub: CHUNK_SCORE_SUB as u32,
-                    far_pt_off: 0,
-                    topk_off: self.al.topk_off,
-                    topk_cnt_off: self.al.topk_cnt_off,
-                    ret_mask_off: self.al.ret_mask_off,
-                    head_mask_off: self.al.head_mask_off,
-                    topk_stride: self.al.topk_stride as u32,
-                    mask_words: self.al.mask_words as u32,
-                    pad0: 0,
-                    pad1: 0,
-                };
-                enc_go(self.eng, &e, 0, C_ATTN, "k_attn_wht_chunk", &ca, (NKV, t, 1), 128);
-
-                // 4. wo + FP16 CS chunk post-conv + ring state update
-                enc_gemm_h(self.eng, &e, 0, C_WO, &[Engine::hseg(&l.wo, da.agh, da.wo_y)], t);
-                let block_start = ip % BLOCK == 0;
-                let mut live: Vec<usize> = blks.clone(); live.push(cur_v); live.extend_from_slice(pinned);
-                let mid = va.alloc(&live);
-                let cv = ChunkConvHcsArgs {
-                    y_off: da.wo_y, ldy: es, res_off: da.vec(cur_v), out_off: da.vec(mid),
-                    layer_slot: slot as u32, branch: 2, max_batch: self.cfg.max_active_batch as u32,
-                    convw_t_off: l.attn_post_conv_t, has_res: (!block_start) as u32,
-                    seq_cs: cs_slot, p0: cur_p0 as u32, t: t as u32,
-                };
-                enc_go(self.eng, &e, 0, C_WOPOST, "k_postconv_hcs_chunk", &cv, (E / 256, t, 1), 256);
-                let su = StateHcsArgs {
-                    x_off: da.wo_y, ldx: es, layer_slot: slot as u32, branch: 2,
-                    max_batch: self.cfg.max_active_batch as u32, nch: es, seq_cs: cs_slot, p0: cur_p0 as u32, t: t as u32,
-                    pad0: 0, pad1: 0, pad2: 0,
-                };
-                enc_go(self.eng, &e, 0, C_WOPOST, "k_state_upd_hcs", &su, (E / 256, 1, 1), 256);
-                if block_start { blks.push(cur_v); }
-
-                // 5. FFN input + 6-class MoE + combine + FP16 CS chunk post-conv
-                let mut st: Vec<u32> = blks.iter().map(|&v| da.vec(v)).collect(); st.push(da.vec(mid));
-                if let Some(lw) = ctl {
-                    let mut jf = self.eng.mix_job_off(&st, l.ffn_res_query as i32, 1, &[da.fin], &[], es);
-                    jf.hcopy[0][0] = da.cath[3] as i32;
-                    enc_mix_b(self.eng, &e, 0, C_MIXF, &[jf], t);
-                    enc_ctrl_b(self.eng, &e, 0, da, lw, &[(3, da.fin, da.msg[3], l.ffn_norm)], t, &[da.fh]);
-                } else {
-                    let mut jf = self.eng.mix_job_off(&st, l.ffn_res_query as i32, 1, &[da.fin], &[l.ffn_norm as i32], es);
-                    jf.hout[0] = da.fh as i32; jf.nof32 = 1;
-                    enc_mix_b(self.eng, &e, 0, C_MIXF, &[jf], t);
-                }
-                enc_moe_dispatch(self.eng, &e, &self.act, 0, da, l, ip, slot, t, self.moe_cfg, false);
-                #[repr(C)] #[derive(Clone, Copy)]
-                struct MoeCombArgsLocal { yd_off: u32, inv_off: u32, sel_off: u32, out_off: u32 }
-                let mca = MoeCombArgsLocal { yd_off: da.yd, inv_off: da.inv, sel_off: da.sel, out_off: da.ffn_y };
-                enc_go(self.eng, &e, 0, C_COMB2, "k_moe_comb_h", &mca, (t, E.div_ceil(1024), 1), 256);
-                let mut live: Vec<usize> = blks.clone(); live.push(mid); live.extend_from_slice(pinned);
-                let out = va.alloc(&live);
-                let cv = ChunkConvHcsArgs {
-                    y_off: da.ffn_y, ldy: es, res_off: da.vec(mid), out_off: da.vec(out),
-                    layer_slot: slot as u32, branch: 3, max_batch: self.cfg.max_active_batch as u32,
-                    convw_t_off: l.ffn_post_conv_t, has_res: 1, seq_cs: cs_slot, p0: cur_p0 as u32, t: t as u32,
-                };
-                enc_go(self.eng, &e, 0, C_FFNPOST, "k_postconv_hcs_chunk", &cv, (E / 256, t, 1), 256);
-                let su = StateHcsArgs {
-                    x_off: da.ffn_y, ldx: es, layer_slot: slot as u32, branch: 3,
-                    max_batch: self.cfg.max_active_batch as u32, nch: es, seq_cs: cs_slot, p0: cur_p0 as u32, t: t as u32,
-                    pad0: 0, pad1: 0, pad2: 0,
-                };
-                enc_go(self.eng, &e, 0, C_FFNPOST, "k_state_upd_hcs", &su, (E / 256, 1, 1), 256);
-                out
-            };
-
-            for ip in 0..LOOP_START { cur = run_chunk_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
-            let prelude = cur;
-            let prelude_blocks = blocks.clone();
-            let skip_p0 = self.eng.skip_pass0.get();
-            let mut bank = (0usize, 0usize);
-            let start_pass = if skip_p0 {
-                if self.eng.ws_p0_bridge_active() {
-                    let mut live = prelude_blocks.clone();
-                    live.push(prelude);
-                    let p0_b0 = va.alloc(&live);
-                    live.push(p0_b0);
-                    let p0_b1 = va.alloc(&live);
-                    self.eng.encode_p0_bridge(&e, t, da.vec(prelude), da.vec(p0_b0), da.vec(p0_b1));
-                    e.buf(&self.kv_comp, 0, 3);
-                    bank = (p0_b0, p0_b1);
-                } else {
-                    bank = (prelude, prelude);
-                }
-                1usize
-            } else {
-                0usize
-            };
-            for pass in start_pass..N_PASS {
-                if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
-                let msg = if pass > 0 { Some(bank) } else { None };
-                let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-                for ip in LOOP_START..LOOP_END {
-                    cur = run_chunk_layer(slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
-                }
-                bank = (blocks[prelude_blocks.len() + 1], cur);
-            }
-            for ip in LOOP_END..N_PHYS { cur = run_chunk_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
-            e.end();
-            cb.commit();
-            cb.waitUntilCompleted();
-
-            let new_pos = sess.pos + t;
-            let completed_end = new_pos / pt;
-            for lp in first_page..completed_end {
-                if sess.sum_pages[lp] == u32::MAX {
-                    let spid = self.alloc_sum_page()?;
-                    let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
-                    self.summarize_completed_page(hot_pid, spid, pt as u32);
-                    sess.sum_pages[lp] = spid;
-                    let p_start = lp * pt;
-                    if p_start >= p0 && p_start + pt <= p0 + t {
-                        let h = RadixPageTable::rolling_page_hash(sess.last_prefix_hash, &toks[p_start..p_start + pt]);
-                        self.radix.insert_new(h, sess.logical_pages[lp], spid, pt as u32);
-                        sess.page_hashes[lp] = Some(h);
-                        sess.last_prefix_hash = h;
-                    }
-                }
-            }
-
-            for pid in pinned_now { self.lru.unpin(pid); }
-            sess.pos = new_pos;
-            p0 += t;
-        }
-        Ok(t0.elapsed())
+        self.prefill_append_chunked(sess, toks, chunk_size)
     }
 
     /// High-throughput batched chunked prefill append (`t <= 256`) at ANY arbitrary `sess.pos >= 0`
@@ -4180,10 +4125,17 @@ impl<'a> Kv256kPool<'a> {
                     sess.page_hashes.push(None);
                 }
                 let lid = sess.logical_pages[lp];
-                let pid = self.lru.alloc_for_logical(lid, true, true, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+                let is_written = lp >= first_page;
+                let pid = match self.lru.fetch_or_alloc_for_logical(lid, true, is_written, &mut self.cold, &self.kv_comp, &self.kv_scales) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        for p in pinned_now { self.lru.unpin(p); }
+                        return Err(e);
+                    }
+                };
                 pinned_now.push(pid);
                 local_pids.push(pid);
-                if lp >= first_page {
+                if is_written {
                     chunk_pids.push(pid);
                 }
             }
@@ -4579,7 +4531,13 @@ impl<'a> Kv256kPool<'a> {
             let completed_end = new_pos / pt;
             for lp in first_page..completed_end {
                 if sess.sum_pages[lp] == u32::MAX {
-                    let spid = self.alloc_sum_page()?;
+                    let spid = match self.alloc_sum_page() {
+                        Ok(s) => s,
+                        Err(e) => {
+                            for pid in pinned_now { self.lru.unpin(pid); }
+                            return Err(e);
+                        }
+                    };
                     let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
                     self.summarize_completed_page(hot_pid, spid, pt as u32);
                     sess.sum_pages[lp] = spid;
@@ -4684,10 +4642,17 @@ impl<'a> Kv256kPool<'a> {
                 sess.page_hashes.push(None);
             }
             let lid = sess.logical_pages[lp];
-            let pid = self.lru.alloc_for_logical(lid, true, true, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+            let is_written = lp >= first_page;
+            let pid = match self.lru.fetch_or_alloc_for_logical(lid, true, is_written, &mut self.cold, &self.kv_comp, &self.kv_scales) {
+                Ok(p) => p,
+                Err(e) => {
+                    for p in pinned_now { self.lru.unpin(p); }
+                    return Err(e);
+                }
+            };
             pinned_now.push(pid);
             local_pids.push(pid);
-            if lp >= first_page {
+            if is_written {
                 chunk_pids.push(pid);
             }
         }
@@ -5414,11 +5379,21 @@ impl<'a> Kv256kPool<'a> {
 
         let mut grad_jobs: Vec<(u32, u32)> = Vec::new();
         let mut sum_jobs: Vec<(u32, u32, u32)> = Vec::new();
+        let mut allocated_sums: Vec<(usize, u32)> = Vec::new();
         let mut commit_write_pids: Vec<u32> = Vec::new();
         let mut commit_cs_slot = 0u32;
+        let old_pos = sess.pos;
 
         if n_acc > 0 {
-            let cs_slot = sess.cs_slot.ok_or("session has no active cs_slot")?;
+            let cs_slot = match sess.cs_slot {
+                Some(cs) => cs,
+                None => {
+                    if let Some(vb) = self.verify_buf.as_mut() {
+                        vb.pending_pinned = pinned_old;
+                    }
+                    return Err("session has no active cs_slot".to_string());
+                }
+            };
             commit_cs_slot = cs_slot;
             let new_pos = p0 + n_acc;
             let pt = self.cfg.page_toks;
@@ -5446,6 +5421,30 @@ impl<'a> Kv256kPool<'a> {
                 commit_write_pids.push(hot_pid);
             }
 
+            // Queue GPU summary jobs for any page cleanly completed by new_pos BEFORE mutating sess.pos!
+            let completed_end = new_pos / pt;
+            for lp in first_page..completed_end {
+                if sess.sum_pages[lp] == u32::MAX {
+                    let spid = match self.alloc_sum_page() {
+                        Ok(s) => s,
+                        Err(e) => {
+                            for &(rlp, rsp) in &allocated_sums {
+                                sess.sum_pages[rlp] = u32::MAX;
+                                self.free_sum_page(rsp);
+                            }
+                            if let Some(vb) = self.verify_buf.as_mut() {
+                                vb.pending_pinned = pinned_old;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
+                    sum_jobs.push((hot_pid, spid, pt as u32));
+                    allocated_sums.push((lp, spid));
+                    sess.sum_pages[lp] = spid;
+                }
+            }
+
             // Free any unused speculative spill full-KV page past (new_pos - 1) / pt
             let used_pages = new_pos.div_ceil(pt);
             while sess.logical_pages.len() > used_pages.max(old_n_pages) {
@@ -5453,17 +5452,6 @@ impl<'a> Kv256kPool<'a> {
                 sess.sum_pages.pop();
                 sess.page_hashes.pop();
                 self.lru.free_logical(lid, &mut self.cold);
-            }
-
-            // Queue GPU summary jobs for any page cleanly completed by new_pos (runs inside SAME CB via meta[1]!)
-            let completed_end = new_pos / pt;
-            for lp in first_page..completed_end {
-                if sess.sum_pages[lp] == u32::MAX {
-                    let spid = self.alloc_sum_page()?;
-                    let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
-                    sum_jobs.push((hot_pid, spid, pt as u32));
-                    sess.sum_pages[lp] = spid;
-                }
             }
             sess.pos = new_pos;
         } else {
@@ -5493,9 +5481,23 @@ impl<'a> Kv256kPool<'a> {
             }
         }
 
-        // Prepare NEXT verify step (superset of swa_inner_pt, never touches swa_grad_src/dst or meta[1]!)
+        // Prepare NEXT verify step; on error roll back sess.pos, allocated_sums, and pending_pinned so
+        // no uncommitted position advance or stranded pin can ever leak!
         let next_prep = if let Some((next_tree, toks_opt)) = next_spec {
-            Some(self.prepare_verify_step_tree(sess, next_tree, toks_opt)?)
+            match self.prepare_verify_step_tree(sess, next_tree, toks_opt) {
+                Ok(prep) => Some(prep),
+                Err(e) => {
+                    sess.pos = old_pos;
+                    for &(rlp, rsp) in &allocated_sums {
+                        sess.sum_pages[rlp] = u32::MAX;
+                        self.free_sum_page(rsp);
+                    }
+                    if let Some(vb) = self.verify_buf.as_mut() {
+                        vb.pending_pinned = pinned_old;
+                    }
+                    return Err(e);
+                }
+            }
         } else {
             None
         };
@@ -5606,7 +5608,7 @@ impl<'a> Kv256kPool<'a> {
 
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_ok(&cb, "kv256k_commit_and_run_fused");
             (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3
         };
 
@@ -5670,7 +5672,13 @@ impl<'a> Kv256kPool<'a> {
         let mut grad_jobs: Vec<(u32, u32)> = Vec::new();
 
         for s in sessions.iter_mut() {
-            let wp = self.ensure_session_decode_pages(s)?;
+            let wp = match self.ensure_session_decode_pages(s) {
+                Ok(p) => p,
+                Err(e) => {
+                    for p in pinned_pids { self.lru.unpin(p); }
+                    return Err(e);
+                }
+            };
             pinned_pids.push(wp);
             write_pids.push(wp);
             // If Tiered SWA crosses a 32-token block boundary past inner capacity (pos >= 288 && pos % 32 == 0),
@@ -5686,7 +5694,13 @@ impl<'a> Kv256kPool<'a> {
             let cur_p = s.pos / pt;
             for lp in nfar..=cur_p {
                 if lp < s.logical_pages.len() {
-                    let pid = self.lru.fetch_or_alloc_for_logical(s.logical_pages[lp], true, false, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+                    let pid = match self.lru.fetch_or_alloc_for_logical(s.logical_pages[lp], true, false, &mut self.cold, &self.kv_comp, &self.kv_scales) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            for p in pinned_pids { self.lru.unpin(p); }
+                            return Err(e);
+                        }
+                    };
                     pinned_pids.push(pid);
                 }
             }
@@ -8317,7 +8331,7 @@ mod tests {
             assert_eq!(lru.inflight_pids.len(), 2);
             // _handle drops here -> Drop barrier joins worker before Metal buffers could ever be freed!
         }
-        assert!(lru.inflight_pids.iter().all(|(_, f)| f.load(Ordering::Acquire)));
+        assert!(lru.inflight_pids.iter().all(|(_, _, st)| st.load(Ordering::Acquire) == COLD_STATE_READY));
         // Next alloc cleanly reaps completed inflight_pids
         let _ = lru.alloc_for_logical(12, false, false, &mut cold, &kv_comp, &kv_scales).unwrap();
         assert!(lru.inflight_pids.is_empty());
@@ -8328,7 +8342,11 @@ mod tests {
         let mut rt = RadixPageTable::new();
         let h = RadixPageTable::rolling_page_hash(0, &[1, 2, 3, 4]);
         let lid = rt.alloc_logical_id();
-        rt.insert_new(h, lid, 7, 64);
+        assert!(rt.insert_new(h, lid, 7, 64));
+        // Duplicate private insert for same hash MUST return false and NOT bump ref_count (Rank-5 fix)!
+        let lid_priv = rt.alloc_logical_id();
+        assert!(!rt.insert_new(h, lid_priv, 9, 64));
+        assert_eq!(rt.total_refs(), 1);
         // Second session acquires same prefix page -> ref_count == 2
         assert_eq!(rt.acquire_existing(h), Some((lid, 7)));
         // First session resets -> MUST NOT free shared lid/spid yet!
@@ -8353,17 +8371,69 @@ mod tests {
             cs_bytes: 0,
             sum_bytes: 0,
             n_swa_pages: 0,
+            n_outer_pages: 0,
             n_sum_pages: 0,
+            is_tiered: false,
         });
         // Simulate an in-flight completion from stale generation 1 arriving via channel
         let (tx, rx) = mpsc::channel::<PrefetchDone>();
-        tx.send(PrefetchDone { seq_id: 0, gen: 1, data: vec![0xAA; 16], elapsed: Duration::ZERO }).unwrap();
-        tx.send(PrefetchDone { seq_id: 0, gen: 2, data: vec![0xBB; 16], elapsed: Duration::ZERO }).unwrap();
+        tx.send(PrefetchDone { seq_id: 0, gen: 1, data: Some(vec![0xAA; 16]), elapsed: Duration::ZERO }).unwrap();
+        tx.send(PrefetchDone { seq_id: 0, gen: 2, data: Some(vec![0xBB; 16]), elapsed: Duration::ZERO }).unwrap();
         wm.done_rx = rx;
         wm.drain_done();
         assert_eq!(wm.staged_bytes, 16);
         let &(g, ref buf) = wm.prefetched.get(&0).expect("gen 2 prefetched");
         assert_eq!(g, 2);
         assert_eq!(buf.as_slice(), &[0xBB; 16]);
+    }
+
+    #[test]
+    fn test_wave_swap_restore_validation_and_prefetch_reservation() {
+        let rec = WaveSwapRecord {
+            gen: 1,
+            offset: 0,
+            total_bytes: 4096,
+            swa_bytes: 1024,
+            cs_bytes: 2048,
+            sum_bytes: 512,
+            n_swa_pages: 2,
+            n_outer_pages: 0,
+            n_sum_pages: 1,
+            is_tiered: false,
+        };
+        assert!(rec.validate_restore_layout(false, 2, 0, 1, 1024, 2048, 512, 4096).is_ok());
+        assert!(rec.validate_restore_layout(true, 2, 0, 1, 1024, 2048, 512, 4096).is_err());
+        assert!(rec.validate_restore_layout(false, 3, 0, 1, 1024, 2048, 512, 4096).is_err());
+        assert!(rec.validate_restore_layout(false, 2, 0, 1, 2048, 2048, 512, 4096).is_err());
+        assert!(rec.validate_restore_layout(false, 2, 0, 1, 1024, 2048, 512, 2048).is_err());
+
+        // Prefetch reservation MUST reject a second concurrent enqueue that would exceed max_staging_bytes!
+        let mut wm = WaveSwapManager::new(4096).expect("wave swap manager");
+        let (req_tx, _req_rx_hold) = mpsc::channel::<PrefetchReq>();
+        wm.req_tx = Some(req_tx);
+        wm.records.insert(0, WaveSwapRecord {
+            gen: 1, offset: 0, total_bytes: 4096, swa_bytes: 0, cs_bytes: 0, sum_bytes: 0,
+            n_swa_pages: 0, n_outer_pages: 0, n_sum_pages: 0, is_tiered: false,
+        });
+        wm.records.insert(1, WaveSwapRecord {
+            gen: 1, offset: 4096, total_bytes: 4096, swa_bytes: 0, cs_bytes: 0, sum_bytes: 0,
+            n_swa_pages: 0, n_outer_pages: 0, n_sum_pages: 0, is_tiered: false,
+        });
+        assert!(wm.request_prefetch(0));
+        assert_eq!(wm.reserved_prefetch_bytes, 4096);
+        assert!(!wm.request_prefetch(1), "concurrent prefetch must respect max_staging_bytes before completion");
+        // Duplicate request for already in-flight seq 0 is idempotent and does not double-charge.
+        assert!(wm.request_prefetch(0));
+        assert_eq!(wm.reserved_prefetch_bytes, 4096);
+
+        // Checked arithmetic must reject release-mode overflow and out-of-range caps/pages on BOTH swap_out & swap_in!
+        assert!(WaveSwapManager::validate_indexed_buf("test", &[0], usize::MAX, N_SWA, 64, 4096).is_err());
+        assert!(WaveSwapManager::validate_indexed_buf("test", &[5], 4, N_SWA, 64, 1 << 20).is_err());
+        assert!(WaveSwapManager::validate_indexed_buf("test", &[0], 1, N_SWA, 64, N_SWA * 64 - 1).is_err());
+        assert!(WaveSwapManager::validate_indexed_buf("test", &[0], 1, N_SWA, 64, N_SWA * 64).is_ok());
+        assert!(WaveSwapManager::validate_cs_buf("test", 0, usize::MAX, 1 << 20).is_err());
+        assert!(WaveSwapManager::validate_cs_buf("test", 1, 1, CS_SEQ_ELEMS * 2).is_err());
+        assert!(WaveSwapManager::validate_cs_buf("test", 0, 1, CS_SEQ_ELEMS * 2 - 1).is_err());
+        assert!(WaveSwapManager::validate_cs_buf("test", 0, 1, CS_SEQ_ELEMS * 2).is_ok());
     }
 }
