@@ -1,27 +1,35 @@
 # `exp-lab` Experiment Catalog & Constraints
 
-Review doc covering experiments for **`TML-d24-varloop-research` (`Q8_HYBRID`, M5 Max 48 GB)** + **`rig` (RTX 4080 16 GB, `/data` 1.4T)** on worktree branch **`exp-lab`**.
+Review doc covering engine/training experiments for **`TML-d24-varloop-research` (`Q8_HYBRID`, M5 Max 48 GB)** + **`rig` (RTX 4080 16 GB, `/data` 1.4T)** on worktree branch **`exp-lab`**.
 
-> **Companion Oracle & RSI Ledger:** For all `onto-oracle` (v0.2→v0.9.2), SWE/Suite12 A/B runs, 5K worker-packet benchmarks, Keep-vs-Drop prompt pruning, and the **RSI Fault Registry** (`RSI-001..RSI-010`), see [`oracle_bench/EXPERIMENT_AND_RSI_LEDGER.md`](file:///Users/tima/erisinky-wt/exp-lab/lab/oracle_bench/EXPERIMENT_AND_RSI_LEDGER.md) and [`oracle_bench/DEBRIEF_LEDGER.jsonl`](file:///Users/tima/erisinky-wt/exp-lab/lab/oracle_bench/DEBRIEF_LEDGER.jsonl).
+> **Canonical Companions:**
+> * **Permanent Blog-Worthy Self-Reference (All 32 Wins + Failures):** [`/Users/tima/erisinky/docs/EXPERIMENTS_ARCHIVE.md`](file:///Users/tima/erisinky/docs/EXPERIMENTS_ARCHIVE.md)
+> * **Oracle & Harness Ledger + RSI Fault Registry:** [`oracle_bench/EXPERIMENT_AND_RSI_LEDGER.md`](file:///Users/tima/erisinky-wt/exp-lab/lab/oracle_bench/EXPERIMENT_AND_RSI_LEDGER.md)
+> * **Machine-Readable Debrief Log:** [`oracle_bench/DEBRIEF_LEDGER.jsonl`](file:///Users/tima/erisinky-wt/exp-lab/lab/oracle_bench/DEBRIEF_LEDGER.jsonl)
+> * **Mandatory Science Template (Active Since 2026-12-11):** Every new experiment MUST record (1) **Hypothesis**, (2) **Eval**, (3) **Result**, (4) **Root Cause for Not Hitting It**, and (5) **Status Marker** (`MERGED (<commit>)` | `DISCARDED (<date>, <reason>)` | `IN_PROGRESS`).
 
 > **Branch & Eval Rules**
-> * **Branch status:** `exp-lab` sits on the unmerged `dspark-harvest` branch (`348d383`), pending the `queue23` branch-vs-base check before merging into `inkarus`.
+> * **Current Trunk Status (2026-12-11):** `erisinky` `fork/main @ 34762f4` (merged `dspark-harvest`, `ride-costs`, `scale300`, `V-Skip+Renorm NaN-safe + INT8 Far-K`, `AdaptiveK`); `exp-lab @ c38f51c` (`onto-oracle-core v0.12.x`); `inkarus` `p0-skeleton @ cc0e68e`; `theseus-2l @ 53a9c11` (active 2L–4L training).
 > * **What the 6/6 POC set can and cannot measure:** `6 Train / 6 Holdout` (`~2,300` holdout tokens, `1,140` anchors) is valid for **per-token DSpark acceptance (`tok/step`)** and pipeline verification, **NOT for binary accuracy** (Exp 2, 4, 5). Any accuracy claim requires **≥ 20 problems × 2 seeds** before trusting a delta.
 > * **Thermal hygiene:** All wall-clock `tok/s` A/Bs must run **interleaved (`A/B/A/B`)** on an otherwise idle Mac GPU, since thermal swings shift `tok/s` by 10–15%.
 
 ---
 
-## 0. Triage Summary — DO NOW / PARKED / DO NOT DO
+## 0. Triage Summary — `MERGED` / `ACTIVE_UNWIRED` / `PARKED` / `DISCARDED`
 
-### ✅ SHIP / DO NOW
-* **Exp 1c — Lossless DSpark (`varloop-mtp-scale300-best-acc.safetensors`):** Proven **`+3.50%` `tok/step`** (`+2.27%` clean 3-take median `tok/s`) on `4L` and **`+2.12%` `tok/step`** on `5L`, all 4 unseen categories positive, `12/12` bit-exact lossless. Ready for tonight's benchmarks (and scalable to 1,000+ prompts on `rig`).
-* **Exp 7 — Archivist 2-Hop Recall Protocol (`EVIDENCE → JOIN → ANSWER`, zero-think):** **PROVEN & SHIP NOW** on 24 real `memory.db` 2-hop questions × 2 seeds (`48` evals/arm, `~4.1K` mounted tokens with `Gold_A` outside the 1,024-tok SWA window): **`91.7%` (`44/48`)** vs Direct no-think **`66.7%` (`32/48`, `+25.0 pp`)** and Direct + low thinking **`77.1%` (`37/48`, `+14.6 pp`)**, at **`3.22s`** (`1.7×` faster than thinking) and **`97.8 tok/s`** (`+10%` vs Direct). `100%` on `join_math` (`16/16`), `join_synthesis` (`16/16`), and `supersede` (`4/4`); `FactA = FactB = 95.8%` (completely eliminates SWA distance drop). Next: verify on official multi-hop recall benchmark (LongMemEval / LoCoMo) and test whether a lightweight Archivist LoRA / specialist is even needed.
-* **Exp 2 — Span-Level `4L ↔ 5L` Escalation (`5L+...+l17_ctrl`):** **EARLY-STOPPED & PARKED** after **26 completed pairs (`52` interleaved runs)** on AIME25 + MATH L4/L5:
-  * Corrected accuracy: `plain_4L` **`20/26` (`76.9%`)** vs `span_4L5L` **`21/26` (`80.8%`)** — **identical `20/21` (`95.2%`) non-truncated accuracy**!
-  * Discordant flips: `1` (`4L` only) vs `2` (`5L` only), **100% of them 8,192-tok cap truncation boundary jitter** (`McNemar p = 1.00`, zero finite wrong→right rescues across 26 pairs).
-  * Speed & compatibility: `plain_4L` **`86.47 tok/s`** vs `span_4L5L` **`80.65 tok/s` (`-6.7%`, `avgL = 4.228`)**, and `+l17_ctrl` is incompatible with `step_ride`.
-  * **Root cause exposed:** `5/6` (`4L`) and `4/5` (`5L`) failures were **8K thinking-cap truncations**, not missing 5th-loop depth — confirming that **graceful thinking-close / context-reserve** (also identified in `harness-port.md` LCB12) is the real fix, while **plain `4L` + Exp 1c tuned DSpark** stays our clean default.
-* **Exp 3 — Multi-Stream Ride-Along (`step_ride` at fixed `4L` + fixed `spec_k`):** Already built; measured Main at `0.89–0.91×` with 1 rider (`K + 1 + riders <= 8`). Note trade-off: higher Main DSpark acceptance speeds up Main and gives riders fewer tokens per Main token.
+### ✅ `MERGED` (Live on Trunk)
+* **Exp 1c — Lossless DSpark (`varloop-mtp-scale300-best-acc.safetensors`) — STATUS: `MERGED (erisinky @ 15db9b9)`:** Promoted to default [`models/varloop-mtp.safetensors`](file:///Users/tima/erisinky/models/varloop-mtp.safetensors) (`sha256:48520360`). Proven **`+3.50%` `tok/step`** (`+2.27%` clean 3-take median `tok/s`) on `4L` and **`+2.12%` `tok/step`** on `5L`, all 4 unseen categories positive, `12/12` bit-exact lossless.
+* **Exp 3 — Multi-Stream Ride-Along (`step_ride` / `step_many_with`) — STATUS: `MERGED (engine bfe7581 / inkarus engine-inkling) · ACTIVE_UNWIRED (SWE slices)`:** Built and verified (`0.89–0.91×` Main speed with 1 rider, `K + 1 + riders <= 8`); queued for SWE slice A/B in `keep_or_drop_schedule.md` (`I3`).
+
+### ⚠️ `ACTIVE_UNWIRED` (Proven Win — Queued for Integration & Re-Measurement)
+* **Exp 7 & 7b — Archivist 2-Hop (`91.7%` vs `66.7%`) + KV-Rewrite Iterative Whiteboard (`wb_archivist`: `37.5% → 93.8%` 125K Multi-Session Gold Mounted, `6/15` vs `4/15` `agy15`) — STATUS: `ACTIVE_UNWIRED (exp-lab @ 977e81b)`:** Proven on `exp-lab`, never ported into `inkarus/plugins/memory-attn`. Scheduled as Priority `M1` in `keep_or_drop_schedule.md` alongside the `onto-oracle` memory bridge (`17/17` LongMemEval-S).
+
+### ❌ `DISCARDED` (Falsified / Refuted — Do Not Revisit)
+* **Exp 2 — Span-Level `4L ↔ 5L` Escalation (`5L+...+l17_ctrl`) — STATUS: `DISCARDED (2026-12-07, McNemar p=1.00, -6.7% tok/s)`:** Early-stopped after **26 completed pairs (`52` interleaved runs)** on AIME25 + MATH L4/L5:
+  * **Hypothesis:** Escalating uncertain spans to `5L` rescues hard math/reasoning problems.
+  * **Eval:** 26 interleaved pairs (`plain_4L` vs `span_4L5L`) on AIME25 + MATH L4/L5.
+  * **Result:** `plain_4L` **`20/26` (`76.9%`)** vs `span_4L5L` **`21/26` (`80.8%`)** — **identical `20/21` (`95.2%`) non-truncated accuracy**; `-6.7%` `tok/s` (`86.47 → 80.65`, `avgL = 4.228`), incompatible with `step_ride`.
+  * **Root Cause:** 100% of discordant flips (`1` vs `2`) were artificial `8,192`-tok cap truncation jitter (`McNemar p = 1.00`, `0` finite rescues). Proved graceful thinking-close / Zero Invented Caps is the real fix, while plain `4L` stays default.
 
 ### ⏸️ PARKED / FUTURE WORK (Real Upside, Later Phase or Blocked)
 * **`rig` 16 GB RTX 4080 Fast 3L Worker (`Famelos-Hive-Q4-RWHT128`):** External reference [famelos.com/inkling-hive/inkling-consumer-q4.html](https://famelos.com/inkling-hive/inkling-consumer-q4.html) (Zack Frank, Dec 7 2026; HF `godspede/Inkling-2-Mini-Hive-GGUF`, GH `inkling-llama-hive`) demonstrates a **`13.78 GiB` pure-4-bit rotated quant (`RWHT128`: `IQ4_NL` Core, `IQ4_XS` outer gate/up, `IQ4_NL` down, `Q6_K` attn)** cutting BF16 KL `-58.5%` vs stock `IQ4_NL` (`0.00465`, `80/80` top-1, `94.5%` GSM8K, `85.4%` HumanEval+ @ `effort=0`) running **`~103 tok/s @ 8K` / `63 tok/s @ 128K` / `52 tok/s @ 256K`** on 16 GB VRAM (simulated on 3090 Ti; expect `~78–85 tok/s` on 4080 717 GB/s) with `2.3–2.6 GiB` VRAM free via:

@@ -618,6 +618,13 @@ fn detect_speaker_role(line: &str) -> Option<&'static str> {
 }
 
 fn cmd_ingest_bank(g: &mut OntologyGraph, dir: &Path) -> Result<(), String> {
+    let summary = ingest_bank_to_string(g, dir)?;
+    println!("{summary}");
+    Ok(())
+}
+
+/// Ingest a `v1/slabs/` (or flat episode directory) memory bank into `g.anchors` without writing to stdout.
+pub fn ingest_bank_to_string(g: &mut OntologyGraph, dir: &Path) -> Result<String, String> {
     let scan_dir = if dir.join("v1/slabs").is_dir() {
         dir.join("v1/slabs")
     } else if dir.join("slabs").is_dir() {
@@ -678,8 +685,7 @@ fn cmd_ingest_bank(g: &mut OntologyGraph, dir: &Path) -> Result<(), String> {
             cnt += 1;
         }
     }
-    println!("INGESTED {cnt} episodes (date_range: {}..={})", min_d, max_d);
-    Ok(())
+    Ok(format!("INGESTED {cnt} episodes (date_range: {min_d}..={max_d})"))
 }
 
 fn is_code_ext(ext: &str) -> bool {
@@ -2358,6 +2364,18 @@ fn cmd_find_with_source(
 }
 
 fn cmd_show(g: &OntologyGraph, anchor_id: &str, user_only: bool, lines_spec: Option<&str>) -> Result<(), String> {
+    let out = show_anchor_to_string(g, anchor_id, user_only, lines_spec)?;
+    print!("{out}");
+    Ok(())
+}
+
+/// Render an episode or file anchor to a string (zero stdout side effects) for native library callers.
+pub fn show_anchor_to_string(
+    g: &OntologyGraph,
+    anchor_id: &str,
+    user_only: bool,
+    lines_spec: Option<&str>,
+) -> Result<String, String> {
     let a = resolve_anchor(g, anchor_id).ok_or_else(|| format!("unknown or ambiguous anchor: {anchor_id}"))?;
     let (txt, base_lno) = read_anchor_slice(&a.path).map_err(|e| format!("read {}: {e}", a.path))?;
     let (lo, hi) = if let Some(sp) = lines_spec {
@@ -2368,10 +2386,11 @@ fn cmd_show(g: &OntologyGraph, anchor_id: &str, user_only: bool, lines_spec: Opt
     } else {
         (base_lno, base_lno + 119)
     };
+    let mut out = String::new();
     if !a.iso_date.is_empty() {
-        println!("SHOW [{} | {} ({})]:", a.id, a.iso_date, a.raw_date);
+        out.push_str(&format!("SHOW [{} | {} ({})]:\n", a.id, a.iso_date, a.raw_date));
     } else {
-        println!("SHOW [{} | lines {}..={}]:", a.id, lo, hi);
+        out.push_str(&format!("SHOW [{} | lines {}..={}]:\n", a.id, lo, hi));
     }
     let mut cur_role = "user";
     let mut shown = 0usize;
@@ -2380,11 +2399,197 @@ fn cmd_show(g: &OntologyGraph, anchor_id: &str, user_only: bool, lines_spec: Opt
         if let Some(r) = detect_speaker_role(line) { cur_role = r; }
         if lno < lo || lno > hi { continue; }
         if li > 0 && user_only && cur_role != "user" { continue; }
-        println!("  L{lno}: {line}");
+        out.push_str(&format!("  L{lno}: {line}\n"));
         shown += 1;
         if shown >= 120 { break; }
     }
-    Ok(())
+    Ok(out)
+}
+
+/// Search memory/code anchors using literal OR-pipe keywords, returning match-centered excerpts (or `NOT_FOUND` / `ZERO_HITS`).
+pub fn find_memory_to_string(
+    g: &mut OntologyGraph,
+    query: &str,
+    user_only: bool,
+    word_only: bool,
+    case_sensitive: bool,
+) -> String {
+    let run_once = |g: &mut OntologyGraph, uo: bool| -> (usize, String) {
+        let norm = |s: &str| if case_sensitive { s.to_string() } else { s.to_lowercase() };
+        let alts: Vec<String> = query
+            .split('|')
+            .map(|s| norm(s.trim()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let terms: Vec<String> = norm(query)
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        let mut hits = Vec::new();
+        for a in g.anchors.values() {
+            let Ok((txt, base_lno)) = read_anchor_slice(&a.path) else { continue; };
+            let mut cur_role = "user";
+            for (li, line) in txt.lines().enumerate() {
+                if li == 0 && line.starts_with("=== ") { continue; }
+                let hay = norm(line);
+                if let Some(r) = detect_speaker_role(line) { cur_role = r; }
+                if uo && cur_role != "user" { continue; }
+                let matched_term = if alts.len() > 1 {
+                    alts.iter().find(|alt| contains_term(&hay, alt.as_str(), word_only)).cloned()
+                } else if !alts.is_empty() && contains_term(&hay, &alts[0], word_only) {
+                    Some(alts[0].clone())
+                } else if terms.len() > 1 && terms.iter().all(|t| contains_term(&hay, t.as_str(), word_only)) {
+                    terms.first().cloned()
+                } else {
+                    None
+                };
+                if let Some(mterm) = matched_term {
+                    let snip = centered_excerpt(line, &mterm, 220);
+                    let role_tag = if !a.iso_date.is_empty() {
+                        if cur_role == "user" { "USER" } else { "ASST" }
+                    } else {
+                        "CODE"
+                    };
+                    hits.push((a.iso_date.clone(), a.id.clone(), a.raw_date.clone(), base_lno + li, role_tag, snip));
+                }
+            }
+        }
+        hits.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.cmp(&y.1)).then(x.3.cmp(&y.3)));
+        let tag = if uo { format!("{query} [user-only]") } else { query.to_string() };
+        g.searches.push(SearchLog { query: tag, hits: hits.len() });
+        let mut out = String::new();
+        if hits.is_empty() {
+            out.push_str(&format!(
+                "NOT_FOUND (0 hits for {:?}{} across {} anchors)\n",
+                query,
+                if uo { " [user-only]" } else { "" },
+                g.anchors.len()
+            ));
+        } else {
+            out.push_str(&format!(
+                "FOUND {} hits for {:?}{}:\n",
+                hits.len(),
+                query,
+                if uo { " [user-only]" } else { "" }
+            ));
+            for (iso, eid, raw, lno, role, snip) in hits.iter().take(40) {
+                if !iso.is_empty() {
+                    out.push_str(&format!("  [{eid}:L{lno} | {iso} ({raw}) | {role}] {snip}\n"));
+                } else {
+                    out.push_str(&format!("  [{eid}:L{lno}] {snip}\n"));
+                }
+            }
+            if hits.len() > 40 {
+                out.push_str(&format!("  ... ({} more hits omitted)\n", hits.len() - 40));
+            }
+        }
+        (hits.len(), out)
+    };
+
+    let (n, first) = run_once(g, user_only);
+    if user_only && n == 0 {
+        let (n2, second) = run_once(g, false);
+        if n2 == 0 {
+            format!("{first}ZERO_HITS (0 hits across all speakers & {} anchors)\n", g.anchors.len())
+        } else {
+            format!("{first}[fallback all-speakers]:\n{second}")
+        }
+    } else if !user_only && n == 0 {
+        format!("{first}ZERO_HITS (0 hits across {} anchors)\n", g.anchors.len())
+    } else {
+        first
+    }
+}
+
+/// Deterministic Gregorian calendar math (`date delta <d1> <d2>` / `date resolve <anchor> <expr>`),
+/// backed by the Lean-4-verified `calendar` module.
+pub fn date_cmd_to_string(sub: &str, args: &[String]) -> Result<String, String> {
+    match sub {
+        "delta" => {
+            if args.len() < 2 {
+                return Err("date delta requires <YYYY-MM-DD> <YYYY-MM-DD>".into());
+            }
+            let d1 = crate::calendar::Date::parse(&args[0]).ok_or_else(|| format!("invalid date: {}", args[0]))?;
+            let d2 = crate::calendar::Date::parse(&args[1]).ok_or_else(|| format!("invalid date: {}", args[1]))?;
+            let diff = d2.to_days() - d1.to_days();
+            let abs = diff.abs();
+            let weeks = abs / 7;
+            let rem = abs % 7;
+            let incl = abs + 1;
+            Ok(format!(
+                "DATE_DELTA {} ({}) -> {} ({}): {:+} days ({} weeks {} days, inclusive={})\n",
+                d1.fmt_iso(),
+                d1.weekday_name(),
+                d2.fmt_iso(),
+                d2.weekday_name(),
+                diff,
+                weeks,
+                rem,
+                incl
+            ))
+        }
+        "resolve" => {
+            if args.len() < 2 {
+                return Err("date resolve requires <YYYY-MM-DD> <expr>".into());
+            }
+            let anchor = crate::calendar::Date::parse(&args[0]).ok_or_else(|| format!("invalid anchor date: {}", args[0]))?;
+            let expr = args[1..].join(" ");
+            match crate::calendar::resolve_relative(anchor, &expr) {
+                Some((d, why)) => Ok(format!(
+                    "DATE_RESOLVE {} + {:?} => {} ({}) [{}]\n",
+                    anchor.fmt_iso(),
+                    expr,
+                    d.fmt_iso(),
+                    d.weekday_name(),
+                    why
+                )),
+                None => Err(format!("could not resolve relative date expression: {expr:?}")),
+            }
+        }
+        other => Err(format!("unknown date subcommand `{other}` (expected `delta` or `resolve`)")),
+    }
+}
+
+/// Format chronological timeline of recorded nodes (events/facts) with day deltas between consecutive dated items.
+pub fn format_memory_timeline(g: &OntologyGraph) -> String {
+    let mut dated: Vec<(&str, &Node)> = g
+        .nodes
+        .values()
+        .filter(|n| !n.date.is_empty())
+        .map(|n| (n.date.as_str(), n))
+        .collect();
+    dated.sort_by(|a, b| a.0.cmp(b.0).then(a.1.id.cmp(&b.1.id)));
+    if dated.is_empty() {
+        return "TIMELINE (0 dated nodes)\n".into();
+    }
+    let mut out = format!("TIMELINE ({} dated nodes):\n", dated.len());
+    let mut prev: Option<crate::calendar::Date> = None;
+    for (ds, n) in dated {
+        let cur = crate::calendar::Date::parse(ds);
+        let gap = match (prev, cur) {
+            (Some(p), Some(c)) => format!(" ({:+}d)", c.to_days() - p.to_days()),
+            _ => String::new(),
+        };
+        out.push_str(&format!("  [{ds}{gap}] @{} ({} | {}): {} [{}]\n", n.id, n.kind, n.status, n.value, n.anchor));
+        if cur.is_some() {
+            prev = cur;
+        }
+    }
+    out
+}
+
+/// Format recorded `ZERO_HITS` abstention certificates from `g.searches`.
+pub fn format_memory_absent(g: &OntologyGraph) -> String {
+    let zeros: Vec<&SearchLog> = g.searches.iter().filter(|s| s.hits == 0).collect();
+    if zeros.is_empty() {
+        return "ABSENT_CERTS (0 zero-hit searches recorded)\n".into();
+    }
+    let mut out = format!("ABSENT_CERTS ({} zero-hit searches across {} anchors):\n", zeros.len(), g.anchors.len());
+    for s in zeros {
+        out.push_str(&format!("  ZERO_HITS: {:?}\n", s.query));
+    }
+    out
 }
 
 fn split_shell_words(line: &str) -> Vec<String> {

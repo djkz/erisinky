@@ -18,11 +18,13 @@ pub use native_graph::BoundaryCutReport;
 pub use engine::{
     cmd_dsl, cmd_dsl_with_source, cmd_prove_in_dir, cmd_prove_quiet,
     compute_boundary_cut_for_targets, compute_plan_slices, compute_plan_slices_with_source,
-    compute_receipt, compute_receipt_with_source, dispatch, dispatch_with_source,
-    format_boundary_cut, format_boundary_cut_bounded, format_plan_json, format_receipt_json, format_worker_packet,
+    compute_receipt, compute_receipt_with_source, date_cmd_to_string, dispatch, dispatch_with_source,
+    find_memory_to_string, format_boundary_cut, format_boundary_cut_bounded, format_memory_absent,
+    format_memory_timeline, format_plan_json, format_receipt_json, format_worker_packet,
     format_worker_packet_with_counter, format_worker_packet_with_counter_and_source,
-    format_worker_packet_with_source, ingest_code_from_source, is_invalid_red_failure, is_raw_code_edge,
-    refresh_working_anchors, refresh_working_anchors_with_source, run_cli, IngestStats, PlanSlice,
+    format_worker_packet_with_source, ingest_bank_to_string, ingest_code_from_source,
+    is_invalid_red_failure, is_raw_code_edge, refresh_working_anchors,
+    refresh_working_anchors_with_source, run_cli, show_anchor_to_string, IngestStats, PlanSlice,
     ReceiptReport,
 };
 pub use store::{Anchor, Edge, Node, OntologyGraph, SearchLog, VaultLock};
@@ -266,6 +268,52 @@ impl Oracle {
         self.graph
             .meta
             .insert("workspace_revision".into(), revision.to_string());
+    }
+
+    /// Ingest a `v1/slabs/` (or flat episode) memory bank directory into verified episode anchors.
+    pub fn init_bank(&mut self, bank_dir: &Path) -> Result<String, String> {
+        ingest_bank_to_string(&mut self.graph, bank_dir)
+    }
+
+    /// True when this vault holds dated memory-bank episodes (`!iso_date.is_empty()`).
+    pub fn is_memory_bank(&self) -> bool {
+        self.graph.anchors.values().any(|a| !a.iso_date.is_empty())
+    }
+
+    /// Search memory/code anchors with literal OR-pipe keywords (user-only first with all-speaker fallback).
+    pub fn ask_memory_find(
+        &mut self,
+        query: &str,
+        user_only: bool,
+        word_only: bool,
+        case_sensitive: bool,
+    ) -> String {
+        find_memory_to_string(&mut self.graph, query, user_only, word_only, case_sensitive)
+    }
+
+    /// Render a dated episode or file anchor by ID (`--user-only` optional, optional `a:b` line range).
+    pub fn ask_show(
+        &self,
+        anchor_id: &str,
+        user_only: bool,
+        lines_spec: Option<&str>,
+    ) -> Result<String, String> {
+        show_anchor_to_string(&self.graph, anchor_id, user_only, lines_spec)
+    }
+
+    /// Deterministic Gregorian calendar math (`delta` or `resolve`) backed by the Lean-4-verified `calendar` module.
+    pub fn ask_date(&self, sub: &str, args: &[String]) -> Result<String, String> {
+        date_cmd_to_string(sub, args)
+    }
+
+    /// Chronological timeline of recorded dated nodes with exact inter-event day deltas.
+    pub fn ask_memory_timeline(&self) -> String {
+        format_memory_timeline(&self.graph)
+    }
+
+    /// Recorded `ZERO_HITS` abstention certificates.
+    pub fn ask_memory_absent(&self) -> String {
+        format_memory_absent(&self.graph)
     }
 
     pub fn init(&mut self, root: &Path) -> Result<IngestStats, String> {
@@ -553,6 +601,54 @@ impl Oracle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_bank_in_process_find_show_date_note_timeline_absent() {
+        let tmp = std::env::temp_dir().join(format!("onto_mem_test_{}", std::process::id()));
+        let slabs = tmp.join("v1/slabs");
+        fs::create_dir_all(&slabs).unwrap();
+        fs::write(
+            slabs.join("haystack_p1.txt"),
+            "=== ep_jan10 (2023-01-10T09:00) ===\n\
+             [2023/01/10 (Tue) 09:00] user: I attended the pottery workshop today.\n\
+             assistant: Sounds fun!\n\
+             === ep_jan17 (2023-01-17T14:30) ===\n\
+             [2023/01/17 (Tue) 14:30] user: My team meeting was this afternoon.\n\
+             assistant: Great.\n",
+        )
+        .unwrap();
+
+        let mut oracle = Oracle::new();
+        let summary = oracle.init_bank(&tmp).unwrap();
+        assert!(summary.contains("INGESTED 2 episodes"), "{summary}");
+        assert!(oracle.is_memory_bank());
+
+        let found = oracle.ask_memory_find("pottery|meeting", true, false, false);
+        assert!(found.contains("ep_jan10") && found.contains("ep_jan17"), "{found}");
+
+        let miss = oracle.ask_memory_find("football|rugby", true, false, false);
+        assert!(miss.contains("ZERO_HITS"), "{miss}");
+        assert!(oracle.ask_memory_absent().contains("ZERO_HITS"));
+
+        let shown = oracle.ask_show("ep_jan10", true, None).unwrap();
+        assert!(shown.contains("pottery workshop") && !shown.contains("Sounds fun!"), "{shown}");
+
+        let delta = oracle
+            .ask_date("delta", &["2023-01-10".into(), "2023-01-17".into()])
+            .unwrap();
+        assert!(delta.contains("+7 days"), "{delta}");
+
+        oracle
+            .note(
+                "@e1 = event(\"pottery workshop\", ep_jan10:L2)\n\
+                 @e2 = event(\"team meeting\", ep_jan17:L5)",
+            )
+            .unwrap();
+        let tl = oracle.ask_memory_timeline();
+        assert!(tl.contains("2023-01-10") && tl.contains("2023-01-17") && tl.contains("+7d"), "{tl}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn b1_atomic_note_rollback_on_parse_error_and_bare_line() {

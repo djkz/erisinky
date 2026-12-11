@@ -1,8 +1,8 @@
 # `onto-oracle` & Harness Experiment Ledger + RSI Fault Registry
 
-**Last Updated:** 2026-12-09 (16:45 MST)  
+**Last Updated:** 2026-12-11 (07:15 MST)  
 **Branch / Worktree:** `exp-lab` (`/Users/tima/erisinky-wt/exp-lab`)  
-**Engine Trunk:** `/Users/tima/erisinky` (`fork/inkarus @ 315d487` — `Q8_HYBRID`, `AdaptiveK`, `scale300`, `V-Skip+INT8 Far-K`, `ride-costs`, `dspark-harvest`, `inkling_session`, `1L .zrk`, `FORK_SESSION`, `PersonaHook`)  
+**Engine Trunk:** `/Users/tima/erisinky` (`fork/main @ 34762f4` — `Q8_HYBRID`, `AdaptiveK`, `scale300`, `V-Skip+Renorm NaN-safe + INT8 Far-K`, `ride-costs`, `dspark-harvest`, `inkling_session`, `1L .zrk`, `FORK_SESSION`, `PersonaHook`) | **Harness:** `/Users/tima/inkarus` (`p0-skeleton @ cc0e68e`)  
 **Standing Project Laws (Always-On):** [`/Users/tima/erisinky/AGENTS.md`](file:///Users/tima/erisinky/AGENTS.md) & [`/Users/tima/erisinky-wt/exp-lab/AGENTS.md`](file:///Users/tima/erisinky-wt/exp-lab/AGENTS.md)  
 **7-Day Wiring Audit:** [`seven_day_wiring_audit.md`](file:///Users/tima/.gemini/antigravity-cli/brain/cc849183-363a-4616-bd94-d2e18aaca0d4/seven_day_wiring_audit.md)  
 **Machine-Readable Debrief Log:** [`DEBRIEF_LEDGER.jsonl`](file:///Users/tima/erisinky-wt/exp-lab/lab/oracle_bench/DEBRIEF_LEDGER.jsonl) (`41+` structured runs across `swe/{cpp,py,go,ts}`, `memory`, `math`, `science`, `coding`)  
@@ -64,6 +64,45 @@
 | **Uncapped `mutate` without waiver / treating mutation as spec proof** | Caused Goodharting (`11/15` `mvcc`) and missed shared code/test assumptions (`34/35` `termenv`). Pair `mutate waive` with `assumption` gates + small-N differential reference checks. |
 | **Hand-rolled per-language AST parsers / Rust-only proof lock-in** | Replaced by language-agnostic `onto-oracle` + LSP `ingest-graph` + Review-Surface Receipt. |
 | **NoPE 4-bit DC-WHT K-pack (`k_pack_k_i4_dc_wht`), PCA prefix scan, Cauchy-Schwarz tile skipping** | All 3 empirically refuted on M5 Max (`EXP-14`); shipped `k_pack_k_i8` remains undefeated (`45.55 tok/s` at 157K, `KL=3.81e-5`, `32/32` exact). |
+| **Phase 0 Superseded Backlog (`O1`/`O2`/`O3`/`M3`/`E3`/`H3`, 2026-12-11)** | **DISCARDED** by user sign-off: deleted `experiments/{floodgates,inkling-ikv-varloop}`, retired `memory_lab/dream_daemon.py` + `tools/dream-daemon` + `tools/zrk-prune`; dropped `M3` (`>500K` 2-stage `Msa2Pool4I8` / L5-keys-only `.zrk`), `E3` (verify MoE LoRA — attention-only `.ilora`s + auto-direct fallback), and `H3` (in-process `<think>` `src/onto.rs` — superseded by native `onto-oracle-core` inside `inkarus`). |
+
+---
+
+## 0B. Mandatory Science Template & Status Marker (Every New Experiment)
+
+Every new experiment (engine, harness, oracle, memory, or training) MUST use this exact 5-field block before and after execution:
+
+```markdown
+### EXP-NN — <Short Title> (`YYYY-MM-DD`) — **STATUS: `MERGED (<commit>)` | `DISCARDED` | `IN_PROGRESS`**
+- **Hypothesis:** <Exact falsifiable claim and expected directional delta.>
+- **Eval:** <Exact suite/command/config, baseline control arm, and promotion gate (zero invented caps, zero confounded knobs).>
+- **Result:** <Raw measured metrics vs baseline (pass/total, partial, wall_s, tok/s, KL/parity).>
+- **Root Cause for Not Hitting It:** <Concrete mechanical or intelligence diagnosis if target missed/regressed; `N/A (target hit)` if passed.>
+- **Lifecycle Action:** <Merged commit + worktree/branch deleted | Discarded + branch/worktree/artifacts deleted + added to DROP table.>
+```
+
+### EXP-16 — `oracle_architect_v2.ilora` First Live A/B (`aiomonitor` + `mvcc`, `2026-12-10/11`) — **STATUS: `IN_PROGRESS` (HOLD — DO NOT PROMOTE; SUPERSEDED BY `v3` PLAN)**
+- **Hypothesis:** Hot-swapping unified unmasked-`<think>` `oracle_architect_v2.ilora` (`86` SWE rows: `54 spec_plan`, `32 sheriff_spot2`, `0` memory rows, `max_len=8,092`, `max_turns=3`) onto Turn-0 Spec-Planner + Cold Sheriff improves plan grounding and bug detection over Base `4L` without degrading builder edits (`attach_session = false`).
+- **Eval:** `inkarus` `oracle_architect_v2.toml` vs `oracle_base_weights.toml` (`effort=0.50`) on `aiomonitor-task-snapshots-diff` and `mvcc-lsm-compaction`.
+- **Result:**
+  - `aiomonitor` (`/tmp/ink_arch_v2_ab1`): Turn-0 `onto:spec_plan` **PASS in `27.8s`** (`7` calls, `537` tok, `10` grounded notes, `5` typed edges); builder later hit pre-fix Metal `vskip_renorm` `NaN` spin at `pos=65,550` (cancelled to fix Metal).
+  - `mvcc` (`/tmp/ink_arch_v2_ab2`, post-Metal-fix): `16` clean read calls, `0` `NaN`, then entered a non-terminating `<think>` spiral (`>13 min`) before emitting DSL; cancelled cleanly.
+- **Root Cause for Not Hitting It:** Training distribution ceiling: `unified_oracle_v2` had `max_tokens = 8,092` (`p50 = 5,436`), `max_assistant_turns = 3`, and `0` long-horizon / memory-recall rows. On 16-file `mvcc` (`>10K` prompt ctx), `v2` went OOD in `<think>` and failed to close thinking. Fix for `v3`: mix `10K–24K` multi-file SWE rows (`4–8` turns) + oracle-wielding LongMemEval-S / `agy` multi-hop recall rows + multi-wave resume rows.
+- **Lifecycle Action:** Kept `/Users/tima/erisinky/models/oracle_architect_v2.ilora` as diagnostic baseline only; default remains Base `4L` (`oracle_base_weights.toml`) until `v3` beats Base on both SWE and LongMemEval-S/agy gates.
+
+### EXP-17 — Metal `vskip_renorm` NaN Fix & `inkarus` Overnight Hardening (`2026-12-11`) — **STATUS: `MERGED (erisinky 34762f4 / inkarus cc0e68e)`**
+- **Hypothesis:** Eliminating FP32 subtraction cancellation + `inv_l` denormal/FP16 overflow in `INK_VSKIP_RENORM=1` (`verify.metal`/`kernels.metal`/`spec.rs`) removes the `0xFFFFFFFFu` infinite empty-byte spin at `pos > 65K`; bounding Turn-0 1L mounts (`24K`/`12K`), accepting benign code-import slice cycles, adding new-file parent anchor repair, separating `moved_during_review()` from `is_stale_evidence()`, and honoring `task.toml` verifier timeouts unblock `scc`, `mvcc`, `aiomonitor`, and `drizzle-orm`.
+- **Eval:** `cargo test --lib spec::tests` (`5/5`), `inkarus` `cargo test --workspace` (`32` crates, `16/16` `onto-oracle`, `9/9` `review`), plus live overnight runs (`scc`, `mvcc`, `aiomonitor`).
+- **Result:** Zero `NaN` / empty-byte spins across 6+ hours of `pos > 83,800` decode; `scc` unblocked from `0` edits (4 waves) to **`300/317` (`94.64%`: `281/286` p2p, `19/31` f2p)**; `mvcc` hit **`14/15` (`93.33%`)** with live `untested_public_struct_field_added` catch + Round-3/4 Sheriff fix (`Version::published = true`); `drizzle-orm` passed Turn-0 `onto:spec_plan` on try 1 (`99.8s`, `11.5K/24K` mounted) before eval was halted at user request (`tainted` / pause for cleanup).
+- **Root Cause for Not Hitting It (Binary PASS misses on `scc`/`mvcc`):** `scc` hit official 3h cap mid-edit of `csv-stream` k-way merge; `mvcc` 1/15 remaining failure came from builder modifying `VersionStore::Get()`/`Format()` beyond the spec; `aiomonitor` (`42/61` pre-`cc0e68e`) lost Sheriff retry to `is_stale_evidence()` (fixed in `cc0e68e`).
+- **Lifecycle Action:** **MERGED** (`erisinky` `fork/main @ 34762f4`; `inkarus` `p0-skeleton @ cc0e68e`); consolidated `inkarus` from `56 -> 1` worktree (`73` merged branches deleted) and `erisinky` from `6 -> 3` active worktrees (`main`, `exp-lab`, `theseus-2l`; Dec 5 Bisect-Unwind preserved at git tag `archive-dec5-bisect-unwind`).
+
+### EXP-18 — Phase 0 Hygiene + Phase 1 (`E1` All 9 Open Astra Cold Engine Bugs + `E2` Default-ON V-Skip/Renorm/INT8 Far-K in `engine-inkling`) (`2026-12-11`) — **STATUS: `MERGED` (CPU-Verified; GPU Parity Queued Post-2L–4L)**
+- **Hypothesis:** Closing all 9 remaining High-severity Astra engine audit bugs (`ep_489` Ranks 2, 4–11) eliminates silent UAF/deadlock/data-corruption hazards across `kv256k`, `engine`, `offload`, `api`, and `dspark`; making `INK_VSKIP_RENORM` default `true` whenever `tau > 0` and defaulting `tau=1e-4, kpack_int8=true, far_splits=96` inside `inkarus/crates/engine-inkling` eliminates silent `2×` slowdowns or `2.6×` KL drift across all `inkarus` binaries.
+- **Eval:** Zero-GPU compilation & pure-CPU regression tests (`cargo check --all-targets` on `erisinky`, `9/9` CPU unit tests incl. new `restore_invalidates_abandoned_branch_snapshots`, `test_radix_release_is_last_shared_prefix`, `test_wave_swap_manager_drops_stale_generation`, and full `inkarus` `cargo test --workspace`). Full Metal GPU `cargo test --lib` + `kv-probe --subtest kpack` queued after user's 2L–4L GPU measurement finishes.
+- **Result:** All 9 bugs closed (`kv256k.rs` `fetch_or_alloc_for_logical`, `release_is_last`, `prefill_streaming` `EXT` window guard, `WaveSwapManager` `gen` tag; `engine.rs` `Ref<'_, [f32]>` `logits()` + `n_pass_override` disk-tier planner; `offload.rs` `Result` in `done_slots`; `api.rs` abandoned-branch snapshot invalidation; `metal::wait_ok` CB fault checks), `9/9` pure-CPU `erisinky` tests PASS (`0.45s`), `inkarus` `32`-crate workspace compiles & tests cleanly; Phase 0 deleted `525 MiB` stale `experiments/floodgates` + `inkling-ikv-varloop/target` + stray root `graph.onto*` and archived all 32 historical experiments in [`/Users/tima/erisinky/docs/EXPERIMENTS_ARCHIVE.md`](file:///Users/tima/erisinky/docs/EXPERIMENTS_ARCHIVE.md).
+- **Root Cause for Not Hitting It:** `N/A` (CPU/compile gate 100% passed; GPU parity pending idle M5 Max).
+- **Lifecycle Action:** **MERGED** to `erisinky` (`fork/main`) and `inkarus` (`p0-skeleton`, local only); synced `AGENTS.md`, `EXPERIMENTS.md`, `docs/EXPERIMENTS_ARCHIVE.md`, and `memory.db` + Postgres `:5499`.
 
 ---
 
