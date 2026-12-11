@@ -215,8 +215,10 @@ def main():
             # Exact window size for the current accumulation group (prevents underweighting the final partial window!)
             win_start = (k // a.grad_accum) * a.grad_accum
             win_size = min(a.grad_accum, n_train - win_start)
+            # Never pin host RAM with save_on_cpu(pin_memory=True); long >6K rows use bf16 GPU checkpointing inside forward_hidden.
             h = model.forward_hidden(ids, use_checkpoint=True, lora_start=lstart)
             loss_val = model.chunked_ce_loss_backward(h, lbs, scale=1.0 / win_size, chunk_size=a.ce_chunk)
+            del h
             acc_loss += loss_val
             acc_cnt += 1
 

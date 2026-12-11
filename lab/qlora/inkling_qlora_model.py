@@ -622,18 +622,27 @@ class InklingVarloopQLoRA(nn.Module):
 
         blocks: List[torch.Tensor] = []
 
+        bf16_ckpt = use_checkpoint and self.training and int(ids_cpu.numel()) > 6144
+
         def run_step(ip, cur_t, blocks_t, m0, m1):
             if use_checkpoint and self.training:
-                # Pack variable-length blocks into tuple for checkpoint
+                # Pack variable-length blocks into tuple for checkpoint.
+                # For long >6K sequences, store checkpoint boundary tensors in bf16 on GPU (saves ~3.8 GiB VRAM
+                # with ZERO host-RAM pinning or swap risk) while keeping all layer math in fp32.
                 n_b = len(blocks_t)
                 has_m = m0 is not None
                 def fn(*args):
-                    c_in = args[0]
-                    b_in = args[1 : 1 + n_b]
-                    mm0 = args[1 + n_b] if has_m else None
-                    mm1 = args[2 + n_b] if has_m else None
+                    c_in = args[0].float() if bf16_ckpt else args[0]
+                    b_in = tuple(b.float() for b in args[1 : 1 + n_b]) if bf16_ckpt else args[1 : 1 + n_b]
+                    mm0 = (args[1 + n_b].float() if bf16_ckpt else args[1 + n_b]) if has_m else None
+                    mm1 = (args[2 + n_b].float() if bf16_ckpt else args[2 + n_b]) if has_m else None
                     return self._run_layer(ip, c_in, b_in, mm0, mm1, lora_start)
-                c_args = (cur_t, *blocks_t) + ((m0, m1) if has_m else ())
+                if bf16_ckpt:
+                    c_args = (cur_t.to(torch.bfloat16), *(b.to(torch.bfloat16) for b in blocks_t)) + (
+                        (m0.to(torch.bfloat16), m1.to(torch.bfloat16)) if has_m else ()
+                    )
+                else:
+                    c_args = (cur_t, *blocks_t) + ((m0, m1) if has_m else ())
                 return checkpoint(fn, *c_args, use_reentrant=False)
             return self._run_layer(ip, cur_t, tuple(blocks_t), m0, m1, lora_start)
 
