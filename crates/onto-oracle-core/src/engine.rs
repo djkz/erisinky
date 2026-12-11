@@ -1717,14 +1717,7 @@ fn ingest_code_entries(
         }
     }
 
-    // Pass 3: Explicit async/concurrency/channel/lock boundary edges across connected/sibling files
-    let mut sym_file_map: HashMap<&str, String> = HashMap::new();
-    for n in g.nodes.values() {
-        if n.kind == "symbol" {
-            let f = n.anchor.split(":L").next().unwrap_or(&n.anchor).to_string();
-            sym_file_map.insert(n.id.as_str(), f);
-        }
-    }
+    // Pass 3: Explicit async/concurrency/channel/lock boundary edges across imported or same-dir sibling files
     let mut connected_files: HashSet<(String, String)> = HashSet::new();
     for e in &g.edges {
         if e.rel == "imports" {
@@ -1733,13 +1726,6 @@ fn ingest_code_entries(
             if sf != df {
                 connected_files.insert((sf.clone(), df.clone()));
                 connected_files.insert((df, sf));
-            }
-        } else if e.rel == "calls" {
-            if let (Some(sf), Some(df)) = (sym_file_map.get(e.src.as_str()), sym_file_map.get(e.dst.as_str())) {
-                if sf != df {
-                    connected_files.insert((sf.clone(), df.clone()));
-                    connected_files.insert((df.clone(), sf.clone()));
-                }
             }
         }
     }
@@ -2158,9 +2144,13 @@ fn is_test_path(rel: &str) -> bool {
     let fname = low.rsplit('/').next().unwrap_or(&low);
     low.starts_with("tests/")
         || low.starts_with("test/")
+        || low.starts_with("examples/")
         || low.contains("/tests/")
         || low.contains("/test/")
+        || low.contains("/testing/")
+        || low.contains("/examples/")
         || low.contains("/__tests__/")
+        || fname == "testing.rs"
         || fname.starts_with("test_")
         || fname.ends_with("_test.py")
         || fname.ends_with("_test.go")

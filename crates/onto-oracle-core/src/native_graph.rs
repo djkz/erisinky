@@ -238,12 +238,12 @@ pub fn extract_async_interactions(ext: &str, txt: &str) -> Vec<(String, String, 
                 _ => &[],
             };
             if let Some(res) = extract_receiver_ident(t, send_pats) {
-                if ext != "py" || txt.contains("Queue") || txt.contains("queue") {
+                if ext != "py" || ((txt.contains("Queue") || txt.contains("queue")) && !is_generic_py_dict_ident(&res)) {
                     out.push(("CHAN_SEND".into(), res, lno, snip.clone()));
                 }
             }
             if let Some(res) = extract_receiver_ident(t, recv_pats) {
-                if ext != "py" || txt.contains("Queue") || txt.contains("queue") {
+                if ext != "py" || ((txt.contains("Queue") || txt.contains("queue")) && !is_generic_py_dict_ident(&res)) {
                     out.push(("CHAN_RECV".into(), res, lno, snip.clone()));
                 }
             }
@@ -319,21 +319,42 @@ fn extract_trailing_ident(s: &str) -> Option<String> {
     }
 }
 
+fn is_generic_py_dict_ident(ident: &str) -> bool {
+    matches!(
+        ident.to_ascii_lowercase().as_str(),
+        "cfg" | "config" | "opts" | "options" | "env" | "environ" | "meta" | "headers"
+            | "params" | "kwargs" | "args" | "data" | "row" | "obj" | "item" | "node"
+            | "map" | "dict" | "cache" | "store" | "json" | "payload" | "result"
+            | "response" | "req" | "request" | "attrs" | "fields" | "props" | "record"
+    )
+}
+
+fn is_type_not_resource(ident: &str) -> bool {
+    matches!(
+        ident,
+        "Mutex" | "RwLock" | "Arc" | "Rc" | "Box" | "Cell" | "RefCell" | "Condvar"
+            | "OnceLock" | "LazyLock" | "Self" | "Option" | "Result" | "Vec" | "String"
+    )
+}
+
 fn extract_binding_ident(line: &str) -> Option<String> {
     let t = line.trim();
     if let Some(rest) = t.strip_prefix("let mut ").or_else(|| t.strip_prefix("let ")) {
-        return extract_leading_ident(rest);
+        return extract_leading_ident(rest).filter(|id| !is_type_not_resource(id));
     }
-    if let Some((lhs, _)) = t.split_once(':') {
-        let lhs = lhs.trim().strip_prefix("pub ").unwrap_or(lhs.trim());
-        if let Some(id) = extract_leading_ident(lhs) {
-            if lhs == id {
-                return Some(id);
+    if let Some((lhs, rhs)) = t.split_once(':') {
+        // Never split `Mutex::new(...)` on the first `:` of `::`!
+        if !rhs.starts_with(':') {
+            let lhs = lhs.trim().strip_prefix("pub ").unwrap_or(lhs.trim());
+            if let Some(id) = extract_leading_ident(lhs) {
+                if lhs == id && !is_type_not_resource(&id) {
+                    return Some(id);
+                }
             }
         }
     }
     if let Some((lhs, _)) = t.split_once('=') {
-        return extract_trailing_ident(lhs);
+        return extract_trailing_ident(lhs).filter(|id| !is_type_not_resource(id));
     }
     None
 }
@@ -351,6 +372,7 @@ fn extract_receiver_ident(line: &str, patterns: &[&str]) -> Option<String> {
                 .rev()
                 .collect();
             if ident.len() >= 2
+                && !is_type_not_resource(&ident)
                 && !matches!(
                     ident.as_str(),
                     "self" | "this" | "let" | "mut" | "return" | "file" | "stream" | "reader" | "writer" | "buf" | "fp" | "fh"
