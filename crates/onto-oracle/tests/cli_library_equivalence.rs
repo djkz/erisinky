@@ -1,4 +1,4 @@
-use onto_oracle_core::Oracle;
+use onto_oracle_core::{BankSourceView, Oracle};
 use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -144,4 +144,92 @@ fn cycle_with_downstream_dependent_stays_blocked_in_plan_dag() {
     );
 
     let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn cli_memory_bank_ask_receipt_json_and_code_vault_timeline_absent_gates() {
+    let base = std::env::temp_dir().join(format!("onto_oracle_cli_p011_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let bank = base.join("bank");
+    let slabs = bank.join("v1/slabs");
+    let code = base.join("code");
+    fs::create_dir_all(&slabs).unwrap();
+    fs::create_dir_all(&code).unwrap();
+
+    fs::write(
+        slabs.join("slab1.txt"),
+        "=== ep_rec (2023-04-12) ===\nuser: Here is my expense receipt for $42.\nassistant: Saved your receipt.\n",
+    )
+    .unwrap();
+    fs::write(code.join("main.rs"), "pub fn main() {}\n").unwrap();
+
+    // 1. Memory bank: `onto-oracle ask receipt --json` returns real JSON receipt matching Oracle::ask_receipt_json,
+    //    NOT memory search results for literal word "receipt"!
+    let bank_vault = base.join("bank.onto");
+    let st = Command::new(bin())
+        .args(["--state", bank_vault.to_str().unwrap(), "init", bank.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "bank init failed: {}", String::from_utf8_lossy(&st.stderr));
+
+    let note_out = Command::new(bin())
+        .args([
+            "--state",
+            bank_vault.to_str().unwrap(),
+            "note",
+            "@e1 = event(\"expense receipt $42\", ep_rec:L2)",
+        ])
+        .output()
+        .unwrap();
+    assert!(note_out.status.success(), "bank note failed: {}", String::from_utf8_lossy(&note_out.stderr));
+
+    let cli_rec = Command::new(bin())
+        .args(["--state", bank_vault.to_str().unwrap(), "ask", "receipt", "--json"])
+        .output()
+        .unwrap();
+    assert!(cli_rec.status.success(), "ask receipt --json failed: {}", String::from_utf8_lossy(&cli_rec.stderr));
+    let cli_rec_stdout = String::from_utf8(cli_rec.stdout).unwrap().trim().to_string();
+    assert!(
+        cli_rec_stdout.starts_with("{\"schema_version\":1,") && cli_rec_stdout.ends_with('}'),
+        "CLI `ask receipt --json` on memory bank must return JSON receipt, got: {cli_rec_stdout}"
+    );
+    assert!(
+        !cli_rec_stdout.contains("FOUND"),
+        "CLI `ask receipt --json` must NOT fall through to memory search: {cli_rec_stdout}"
+    );
+
+    let lib = Oracle::load(&bank_vault).unwrap();
+    let bview = BankSourceView::new(&bank, lib.graph()).unwrap();
+    let lib_rec_json = lib.ask_receipt_json(None, Some(&bview));
+    assert_eq!(
+        cli_rec_stdout, lib_rec_json,
+        "CLI `ask receipt --json` on memory bank must match Oracle::ask_receipt_json 1:1"
+    );
+
+    // 2. Code vault: `onto-oracle ask timeline` and `onto-oracle ask absent` MUST exit non-zero!
+    let code_vault = base.join("code.onto");
+    let st_c = Command::new(bin())
+        .args(["--state", code_vault.to_str().unwrap(), "init", code.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(st_c.status.success(), "code init failed: {}", String::from_utf8_lossy(&st_c.stderr));
+
+    for sub in ["timeline", "absent"] {
+        let out = Command::new(bin())
+            .args(["--state", code_vault.to_str().unwrap(), "ask", sub])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "CLI `ask {sub}` on code vault MUST fail, stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("only available on memory-bank vaults"),
+            "CLI `ask {sub}` error must state memory-bank restriction, got: {stderr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
 }

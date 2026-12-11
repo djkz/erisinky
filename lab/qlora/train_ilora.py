@@ -48,15 +48,34 @@ def maybe_pause_for_desktop(pause_mib: int):
         print("[watchdog] GPU clear; resuming training.", flush=True)
 
 
-def load_jsonl_dataset(path: str, max_len: int):
+EOS_TOKEN_ID = 200006
+
+
+def load_jsonl_dataset(path: str, max_len: int, allow_truncate: bool = False):
     rows = []
     with open(path) as f:
-        for line in f:
+        for lno, line in enumerate(f, 1):
             if not line.strip():
                 continue
             r = json.loads(line)
-            ids = r["input_ids"][:max_len]
-            lbs = r["labels"][:max_len]
+            ids = r["input_ids"]
+            lbs = r["labels"]
+            if len(ids) != len(lbs):
+                raise ValueError(f"{path}:{lno}: input_ids ({len(ids)}) != labels ({len(lbs)})")
+            if len(ids) > max_len:
+                if not allow_truncate:
+                    raise ValueError(
+                        f"{path}:{lno}: row length {len(ids)} exceeds --max-len {max_len}; "
+                        f"refusing to silently truncate away final answers/EOS! "
+                        f"(Raise --max-len or rebuild dataset within budget; pass --allow-truncate only for debugging.)"
+                    )
+                ids = ids[:max_len]
+                lbs = lbs[:max_len]
+            if not allow_truncate and (not ids or ids[-1] != EOS_TOKEN_ID or lbs[-1] != EOS_TOKEN_ID):
+                raise ValueError(
+                    f"{path}:{lno}: row does not end with supervised EOS {EOS_TOKEN_ID} "
+                    f"(got ids[-1]={ids[-1] if ids else None}, lbs[-1]={lbs[-1] if lbs else None})"
+                )
             lora_start = min(int(r.get("lora_start", 0)), len(ids))
             if len(ids) >= 8 and any(x != -100 for x in lbs[1:]):
                 rows.append((
@@ -95,7 +114,9 @@ def main():
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--weight-decay", type=float, default=0.01)
-    ap.add_argument("--max-len", type=int, default=4096)
+    ap.add_argument("--max-len", type=int, default=11264)
+    ap.add_argument("--allow-truncate", action="store_true", help="Debug only: allow slicing rows past --max-len")
+    ap.add_argument("--ce-chunk", type=int, default=128, help="Chunk size for O(1)-VRAM chunked CE backward")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--eval-every", type=int, default=0, help="Evaluate & promote best .ilora every N opt steps (0=end of epoch only)")
     ap.add_argument("--pause-vram-mib", type=int, default=2000)
@@ -144,25 +165,25 @@ def main():
             ts = time.time()
             opt.zero_grad(set_to_none=True)
             h = model.forward_hidden(ids, use_checkpoint=True, lora_start=a.smoke_len - 256)
-            loss = model.chunked_ce_loss(h, lbs)
-            loss.backward()
+            loss_val = model.chunked_ce_loss_backward(h, lbs, scale=1.0, chunk_size=a.ce_chunk)
             gnorm = torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
             dt = time.time() - ts
             pk = torch.cuda.max_memory_allocated() / (1024 ** 3)
-            losses.append(float(loss.item()))
-            print(f"[smoke step {step}/5] T={a.smoke_len} loss={loss.item():.4f} gnorm={float(gnorm):.3f} dt={dt:.2f}s peak_alloc={pk:.2f} GiB", flush=True)
+            losses.append(loss_val)
+            print(f"[smoke step {step}/5] T={a.smoke_len} loss={loss_val:.4f} gnorm={float(gnorm):.3f} dt={dt:.2f}s peak_alloc={pk:.2f} GiB", flush=True)
         model.export_ilora(a.out, name=a.name)
         mb = os.path.getsize(a.out) / (1024 * 1024)
         print(f"[smoke] exported {a.out} ({mb:.2f} MiB) | loss {losses[0]:.4f} -> {losses[-1]:.4f}", flush=True)
         return
 
     assert a.train, "Pass --train <jsonl> (or --smoke)"
-    train_rows = load_jsonl_dataset(a.train, a.max_len)
-    val_rows = load_jsonl_dataset(a.val, a.max_len) if a.val else []
+    train_rows = load_jsonl_dataset(a.train, a.max_len, allow_truncate=a.allow_truncate)
+    val_rows = load_jsonl_dataset(a.val, a.max_len, allow_truncate=a.allow_truncate) if a.val else []
     print(f"[train_ilora] loaded train={len(train_rows)} val={len(val_rows)} (max_len={a.max_len})", flush=True)
 
-    total_opt_steps = max(1, (len(train_rows) * a.epochs + a.grad_accum - 1) // a.grad_accum)
+    steps_per_epoch = max(1, (len(train_rows) + a.grad_accum - 1) // a.grad_accum)
+    total_opt_steps = max(1, steps_per_epoch * a.epochs)
     warmup_steps = max(1, int(0.08 * total_opt_steps))
 
     def get_lr(step_i: int) -> float:
@@ -186,16 +207,19 @@ def main():
         acc_cnt = 0
         t_ep = time.time()
 
+        n_train = len(idxs)
         for k, idx in enumerate(idxs):
             maybe_pause_for_desktop(a.pause_vram_mib)
             ids, lbs, lstart = train_rows[idx]
+            # Exact window size for the current accumulation group (prevents underweighting the final partial window!)
+            win_start = (k // a.grad_accum) * a.grad_accum
+            win_size = min(a.grad_accum, n_train - win_start)
             h = model.forward_hidden(ids, use_checkpoint=True, lora_start=lstart)
-            loss = model.chunked_ce_loss(h, lbs)
-            (loss / a.grad_accum).backward()
-            acc_loss += float(loss.item())
+            loss_val = model.chunked_ce_loss_backward(h, lbs, scale=1.0 / win_size, chunk_size=a.ce_chunk)
+            acc_loss += loss_val
             acc_cnt += 1
 
-            if acc_cnt == a.grad_accum or (k + 1) == len(idxs):
+            if acc_cnt == win_size or (k + 1) == n_train:
                 lr_now = get_lr(opt_step)
                 for pg in opt.param_groups:
                     pg["lr"] = lr_now

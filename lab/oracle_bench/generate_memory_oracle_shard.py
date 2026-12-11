@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import json
 import os
 import random
@@ -88,15 +89,19 @@ def extract_keywords(question: str, max_terms: int = 5) -> list[str]:
     return out or ["history"]
 
 
-def write_ink_bank(q: dict[str, Any], bank_dir: Path) -> dict[str, str]:
-    """Write a LongMemEval haystack in exact `ink` `v1/slabs/` layout; return sid -> iso_date."""
+def write_ink_bank(q: dict[str, Any], bank_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """Write a LongMemEval haystack in exact `ink` `v1/slabs/` layout with neutral chronological episode IDs
+    (`s_001`, `s_002`, ...) so neither `answer_*` nor `*_abs*` raw LongMemEval session IDs can EVER leak
+    gold-session identity or answerability into tool outputs! Returns `(raw_to_anon, anon_to_iso)`.
+    """
     slabs = bank_dir / "v1" / "slabs"
     slabs.mkdir(parents=True, exist_ok=True)
     sessions = list(zip(q["haystack_session_ids"], q["haystack_dates"], q["haystack_sessions"]))
     # Sort chronologically like `inkarus` longmemeval::convert
     sessions.sort(key=lambda x: (parse_iso_date(x[1]), x[1]))
 
-    sid_to_iso: dict[str, str] = {}
+    raw_to_anon: dict[str, str] = {}
+    anon_to_iso: dict[str, str] = {}
     slab_idx = 1
     buf: list[str] = []
     buf_chars = 0
@@ -109,10 +114,12 @@ def write_ink_bank(q: dict[str, Any], bank_dir: Path) -> dict[str, str]:
             buf = []
             buf_chars = 0
 
-    for sid, raw_date, turns in sessions:
+    for ep_idx, (raw_sid, raw_date, turns) in enumerate(sessions, 1):
+        anon_sid = f"s_{ep_idx:03d}"
         iso = parse_iso_date(raw_date)
-        sid_to_iso[sid] = iso
-        hdr = f"=== {sid} ({iso or raw_date}) ==="
+        raw_to_anon[raw_sid] = anon_sid
+        anon_to_iso[anon_sid] = iso
+        hdr = f"=== {anon_sid} ({iso or raw_date}) ==="
         lines = [hdr]
         for ti, t in enumerate(turns):
             role = (t.get("role") or "user").strip().lower()
@@ -129,7 +136,7 @@ def write_ink_bank(q: dict[str, Any], bank_dir: Path) -> dict[str, str]:
         buf.append(block)
         buf_chars += len(block) + 1
     flush()
-    return sid_to_iso
+    return raw_to_anon, anon_to_iso
 
 
 def run_oracle(state: Path, args: list[str], stdin_text: str | None = None) -> tuple[int, str]:
@@ -141,8 +148,8 @@ def run_oracle(state: Path, args: list[str], stdin_text: str | None = None) -> t
         timeout=30,
     )
     out = (p.stdout + ("\n" + p.stderr if p.stderr.strip() else "")).strip()
-    if len(out) > 6000:
-        out = out[:6000] + "\n... (truncated)"
+    if len(out) > 3500:
+        out = out[:3500] + "\n... (truncated)"
     return p.returncode, out
 
 
@@ -161,7 +168,12 @@ def clip_show(out: str, max_chars: int = 9500) -> str:
     return "\n".join(kept)
 
 
-def find_evidence_line(show_out: str, answer_str: str, fallback_keywords: list[str]) -> tuple[int, str]:
+def find_evidence_line(
+    show_out: str,
+    answer_str: str,
+    fallback_keywords: list[str],
+    prefer_assistant: bool = False,
+) -> tuple[int, str]:
     """Find best verified L# line number inside `show` output for grounding `@e_* = event(..., ep:L#)`."""
     lines: list[tuple[int, str]] = []
     for ln in show_out.splitlines():
@@ -175,12 +187,20 @@ def find_evidence_line(show_out: str, answer_str: str, fallback_keywords: list[s
     if not lines:
         return 1, "episode mention"
     ans_toks = [t for t in re.findall(r"[A-Za-z0-9]{3,}", answer_str.lower()) if t not in STOPWORDS]
-    best = (0, lines[0][0], lines[0][1])
+    best = (-1, lines[0][0], lines[0][1])
     for lno, body in lines:
         bl = body.lower()
-        score = sum(3 for t in ans_toks if t in bl) + sum(1 for k in fallback_keywords if k in bl)
-        if "user:" in bl[:40]:
-            score += 1
+        is_asst = "assistant:" in bl[:40]
+        is_user = "user:" in bl[:40]
+        score = sum(4 for t in ans_toks if t in bl) + sum(1 for k in fallback_keywords if k in bl)
+        if prefer_assistant:
+            if is_asst:
+                score += 3
+            elif is_user:
+                score -= 2
+        else:
+            if is_user:
+                score += 2
         if score > best[0]:
             best = (score, lno, body)
     snip = best[2].replace('"', "'")
@@ -189,22 +209,53 @@ def find_evidence_line(show_out: str, answer_str: str, fallback_keywords: list[s
     return best[1], snip
 
 
+def parse_hit_sids(tool_out: str) -> list[str]:
+    """Extract episode IDs that ACTUALLY appeared in an `onto-oracle ask` search output."""
+    return list(dict.fromkeys(re.findall(r"\[([A-Za-z0-9_-]+):L\d+", tool_out or "")))
+
+
+def extract_broad_question_terms(question: str, exclude: set[str], max_terms: int = 5) -> list[str]:
+    """Derive secondary literal search terms strictly from the user question (NEVER peeking at hidden gold)."""
+    words = re.findall(r"[A-Za-z][A-Za-z0-9'-]{2,}", question)
+    out: list[str] = []
+    seen = set(exclude)
+    for w in words:
+        wl = w.lower().strip("'-")
+        if len(wl) < 3 or wl in STOPWORDS:
+            continue
+        cands = [wl]
+        for suf in ("ing", "ed", "es", "s", "er", "ly"):
+            if wl.endswith(suf) and len(wl) - len(suf) >= 4:
+                cands.append(wl[: -len(suf)])
+        for c in cands:
+            if c not in seen and c not in STOPWORDS:
+                seen.add(c)
+                out.append(c)
+                if len(out) >= max_terms:
+                    return out
+    return out
+
+
 def build_trajectory(q: dict[str, Any], rng: random.Random) -> dict[str, Any] | None:
     qid = q["question_id"]
     qtype = q["question_type"]
     is_abs = qid.endswith("_abs")
+    # Anonymize bank label so `_abs` or question_id NEVER leaks answerability into the model prompt!
+    bank_label = f"bank_{hashlib.sha256(qid.encode('utf-8')).hexdigest()[:8]}"
     qdate = q.get("question_date", "")
     qtext = q["question"].strip()
     answer_val = str(q["answer"]).strip()
     gold_sids = list(dict.fromkeys(q.get("answer_session_ids") or []))
-    kws = extract_keywords(qtext, max_terms=5)
+    haystack_sids = list(dict.fromkeys(q.get("haystack_session_ids") or []))
+    kws = extract_keywords(qtext, max_terms=6)
     search_pat = "|".join(kws[:4])
 
-    with tempfile.TemporaryDirectory(prefix=f"lme_v3_{qid}_") as td:
+    with tempfile.TemporaryDirectory(prefix=f"lme_v3_{bank_label}_") as td:
         tdir = Path(td)
         bank_dir = tdir / "bank"
         state = tdir / "mem.onto"
-        sid_to_iso = write_ink_bank(q, bank_dir)
+        raw_to_anon, sid_to_iso = write_ink_bank(q, bank_dir)
+        anon_gold_sids = [raw_to_anon[s] for s in gold_sids if s in raw_to_anon]
         rc_init, _ = run_oracle(state, ["init", str(bank_dir)])
         if rc_init != 0:
             return None
@@ -212,115 +263,103 @@ def build_trajectory(q: dict[str, Any], rng: random.Random) -> dict[str, Any] | 
         messages: list[dict[str, Any]] = []
         user_only_show = qtype != "single-session-assistant"
 
-        # Turn 1: initial oracle OR-pipe search
+        # Turn 1 (UNIFORM across answerable & abstention — ZERO pre-tool answerability leak!):
         rc_find, find_out = run_oracle(state, ["ask", search_pat])
         if rc_find != 0:
             return None
+        seen_sids: list[str] = parse_hit_sids(find_out)
+        t1_think = (
+            f"Current date is {qdate}. Search the memory bank first using literal OR-pipe keywords "
+            f"`{search_pat}` via `onto_oracle` to locate candidate dated sessions."
+        )
+        messages.append({
+            "role": "assistant",
+            "thinking": t1_think,
+            "tool_calls": [{"name": "onto_oracle", "arguments": {"verb": "ask", "args": search_pat}}],
+        })
+        messages.append({"role": "tool", "name": "onto_oracle", "content": find_out})
 
-        # Ensure gold sessions are surfaced via targeted follow-up or direct show
+        # Optional Turn 1b: driven STRICTLY by observable search hits (NEVER peeking at hidden gold!).
+        if len(seen_sids) < 3 or "ZERO_HITS" in find_out:
+            broad_terms = extract_broad_question_terms(qtext, set(kws[:4]), max_terms=4)
+            if broad_terms:
+                pat2 = "|".join(broad_terms)
+                rc_f2, f2_out = run_oracle(state, ["ask", pat2])
+                if rc_f2 == 0:
+                    messages.append({
+                        "role": "assistant",
+                        "thinking": f"Only {len(seen_sids)} candidate session(s) surfaced so far. Broaden search with secondary question stems `{pat2}` before inspecting full transcripts.",
+                        "tool_calls": [{"name": "onto_oracle", "arguments": {"verb": "ask", "args": pat2}}],
+                    })
+                    messages.append({"role": "tool", "name": "onto_oracle", "content": f2_out})
+                    for s in parse_hit_sids(f2_out):
+                        if s not in seen_sids:
+                            seen_sids.append(s)
+
         shown_eps: list[tuple[str, str, int, str]] = []  # (sid, iso, lno, snip)
 
         if is_abs:
-            # Abstention trajectory: run primary search + broader synonym search + inspect any near-miss episode + check `absent`
-            t1_think = (
-                f"Question asks about {qtext!r} as of {qdate}. I should search the memory bank first using "
-                f"literal OR-pipe keywords `{search_pat}` via `onto_oracle` instead of guessing."
-            )
-            messages.append({
-                "role": "assistant",
-                "thinking": t1_think,
-                "tool_calls": [{"name": "onto_oracle", "arguments": {"verb": "ask", "args": search_pat}}],
-            })
-            messages.append({"role": "tool", "name": "onto_oracle", "content": find_out})
-
-            # Turn 2: inspect related/near-miss session(s) if hits appeared, AND run an exact phrase search that yields ZERO_HITS
+            # Abstention trajectory: inspect top surfaced episodes strictly in observed `seen_sids` order + exact phrase check + `absent`
             exact_phrase = " ".join(kws[:3]) if len(kws) >= 2 else (kws[0] + " exact")
             rc_f2, f2_out = run_oracle(state, ["ask", exact_phrase])
             t2_calls = [{"name": "onto_oracle", "arguments": {"verb": "ask", "args": exact_phrase}}]
             t2_outs = [f2_out]
+            for s in parse_hit_sids(f2_out):
+                if s not in seen_sids:
+                    seen_sids.append(s)
 
-            # Show 1-2 related sessions from gold_sids (LongMemEval marks related distractor sessions in answer_session_ids for _abs!)
-            for rel_sid in gold_sids[:2]:
+            for rel_sid in seen_sids[:2]:
                 s_args = f"show {rel_sid}" + (" --user-only" if user_only_show else "")
                 cmd = ["show", rel_sid] + (["--user-only"] if user_only_show else [])
                 rc_s, s_out = run_oracle(state, cmd)
                 if rc_s == 0:
+                    clipped = clip_show(s_out, 2400)
                     t2_calls.append({"name": "onto_oracle", "arguments": {"verb": "ask", "args": s_args}})
-                    t2_outs.append(clip_show(s_out, 3200))
-                    lno, snip = find_evidence_line(s_out, qtext, kws)
+                    t2_outs.append(clipped)
+                    lno, snip = find_evidence_line(clipped, qtext, kws, prefer_assistant=(not user_only_show))
                     shown_eps.append((rel_sid, sid_to_iso.get(rel_sid, ""), lno, snip))
 
             t2_think = (
-                f"Let me verify with a tighter query `{exact_phrase}` and inspect the closest candidate episode(s) "
-                f"({', '.join(s for s, _, _, _ in shown_eps) or 'none'}) to be certain whether the specific fact asked for is actually present or absent."
+                f"Verify with a tighter phrase `{exact_phrase}`"
+                + (
+                    f" and inspect the top surfaced episode(s) ({', '.join(s for s, _, _, _ in shown_eps)})"
+                    if shown_eps
+                    else ""
+                )
+                + " to confirm whether the requested fact actually appears in the chat history."
             )
             messages.append({"role": "assistant", "thinking": t2_think, "tool_calls": t2_calls})
             for out_txt in t2_outs:
                 messages.append({"role": "tool", "name": "onto_oracle", "content": out_txt})
 
-            # Turn 3: query absent certificates
             rc_abs, abs_out = run_oracle(state, ["ask", "absent"])
             messages.append({
                 "role": "assistant",
-                "thinking": "Checked both the keyword hits and the full related episode text — the specific item/fact requested is not stated anywhere in the user's history. Let me inspect `absent` certificates before concluding.",
+                "thinking": "The keyword searches and inspected episodes do not state the specific fact requested. Check `absent` certificates before concluding.",
                 "tool_calls": [{"name": "onto_oracle", "arguments": {"verb": "ask", "args": "absent"}}],
             })
             messages.append({"role": "tool", "name": "onto_oracle", "content": abs_out if rc_abs == 0 else "ABSENT_CERTS (0)"})
 
-            # Final answer: clean abstention
             final_think = (
-                "Confirmed via live search and full episode inspection: the related sessions discuss adjacent topics, "
-                "not the specific detail asked in the question. I must abstain cleanly rather than fabricate an answer."
+                "Confirmed via live search and episode inspection: the requested detail is not present in the memory bank. "
+                "Abstain cleanly instead of guessing."
             )
             final_ans = (
-                f"The chat history does not contain enough information to answer this question ({answer_val})."
-                if len(answer_val) < 180 and any(w in answer_val.lower() for w in ("not", "no ", "doesn't", "does not", "never", "mention"))
-                else f"The chat history does not contain that information. (Closest verified context checked across {', '.join(s for s, _, _, _ in shown_eps) or 'all episodes'}; no matching fact exists.)"
+                "The chat history does not contain that information. "
+                "(Checked via search"
+                + (f" and inspected {', '.join(s for s, _, _, _ in shown_eps)}" if shown_eps else "")
+                + "; no matching fact exists.)"
             )
             messages.append({"role": "assistant", "thinking": final_think, "content": final_ans})
         else:
-            # Answerable trajectory (multi-session, temporal-reasoning, knowledge-update, single-session-*)
-            # Turn 1: broad OR-pipe search
-            t1_think = (
-                f"Current date is {qdate}. Question ({qtype}): {qtext} "
-                f"Start with a literal OR-pipe `onto_oracle` search (`{search_pat}`) to locate candidate dated sessions."
-            )
-            messages.append({
-                "role": "assistant",
-                "thinking": t1_think,
-                "tool_calls": [{"name": "onto_oracle", "arguments": {"verb": "ask", "args": search_pat}}],
-            })
-            messages.append({"role": "tool", "name": "onto_oracle", "content": find_out})
+            # HARD HONESTY GATE: inspect STRICTLY top-4 observed `seen_sids` in rank order (NEVER gold-first sorting!).
+            # Only keep trajectories where top-4 observable search hits naturally contain all gold episodes!
+            to_inspect = seen_sids[:4]
+            top_set = set(to_inspect)
+            if not anon_gold_sids or not all(sid in top_set for sid in anon_gold_sids):
+                return None
+            gold_set = set(anon_gold_sids)
 
-            # Check if we need a second synonym search (if not all gold_sids appeared in find_out)
-            missing_gold = [sid for sid in gold_sids if sid not in find_out]
-            if missing_gold:
-                # Extract 2-3 content words from the missing gold session's user/assistant turns to simulate realistic 2nd-hop synonym expansion
-                extra_terms: list[str] = []
-                for sid, _, turns in zip(q["haystack_session_ids"], q["haystack_dates"], q["haystack_sessions"]):
-                    if sid in missing_gold:
-                        for t in turns:
-                            if t.get("has_answer"):
-                                extra_terms.extend(extract_keywords(t.get("content", ""), max_terms=3))
-                extra_terms = list(dict.fromkeys(extra_terms))[:4]
-                if extra_terms:
-                    pat2 = "|".join(extra_terms)
-                    rc_f2, f2_out = run_oracle(state, ["ask", pat2])
-                    if rc_f2 == 0:
-                        messages.append({
-                            "role": "assistant",
-                            "thinking": f"Initial search may have missed synonym phrasing across earlier sessions. Expand with `{pat2}` before reading full episodes.",
-                            "tool_calls": [{"name": "onto_oracle", "arguments": {"verb": "ask", "args": pat2}}],
-                        })
-                        messages.append({"role": "tool", "name": "onto_oracle", "content": f2_out})
-
-            # Turn 2 (and Turn 3 if >2 sessions): batch-show gold sessions (up to 4) + up to 2 near-miss distractor hit sessions
-            # on multi-session / temporal-reasoning rows so trajectories realistically span 8K–16K tokens & teach noise filtering!
-            ordered_gold = sorted(gold_sids, key=lambda sid: (sid_to_iso.get(sid, ""), sid))[:4]
-            hit_sids = list(dict.fromkeys(re.findall(r"\[([A-Za-z0-9_-]+):L\d+", find_out)))
-            distractors = [s for s in hit_sids if s not in set(ordered_gold)][: (2 if qtype in ("multi-session", "temporal-reasoning") else 1)]
-            to_inspect = list(dict.fromkeys(ordered_gold + distractors))
-            gold_set = set(ordered_gold)
             for b_start in range(0, len(to_inspect), 2):
                 batch_sids = to_inspect[b_start : b_start + 2]
                 calls = []
@@ -331,26 +370,33 @@ def build_trajectory(q: dict[str, Any], rng: random.Random) -> dict[str, Any] | 
                     rc_s, s_out = run_oracle(state, cmd)
                     if rc_s != 0:
                         continue
-                    clipped = clip_show(s_out, 9500)
+                    clipped = clip_show(s_out, 2400)
                     if sid in gold_set:
-                        lno, snip = find_evidence_line(clipped, answer_val, kws)
+                        lno, snip = find_evidence_line(clipped, answer_val, kws, prefer_assistant=(not user_only_show))
+                        # Ensure the chosen line actually contains a keyword/answer token inside `clipped`
                         shown_eps.append((sid, sid_to_iso.get(sid, ""), lno, snip))
                     calls.append({"name": "onto_oracle", "arguments": {"verb": "ask", "args": arg_s}})
                     outs.append(clipped)
                 if calls:
-                    speaker_note = "full user+assistant transcript (answer may be in assistant reply)" if not user_only_show else "`--user-only` turns first"
+                    speaker_note = (
+                        "full user+assistant transcript (answer may be in assistant reply)"
+                        if not user_only_show
+                        else "`--user-only` turns first"
+                    )
                     messages.append({
                         "role": "assistant",
-                        "thinking": f"Inspecting candidate episode(s) {', '.join(batch_sids)} ({speaker_note}) to verify exact quotes, dates, and filter out non-matching distractor mentions.",
+                        "thinking": f"Inspecting top surfaced candidate episode(s) {', '.join(batch_sids)} ({speaker_note}) to verify exact quotes, dates, and separate true matches from near-miss hits.",
                         "tool_calls": calls,
                     })
                     for otxt in outs:
                         messages.append({"role": "tool", "name": "onto_oracle", "content": otxt})
 
-            if not shown_eps:
+            # Chronologically order verified evidence episodes AFTER reading them
+            shown_eps.sort(key=lambda item: (item[1], item[0]))
+            if len(shown_eps) != len(gold_set):
                 return None
 
-            # Turn N-1: record grounded `@e_*` event/fact nodes (+ `-supersedes->` for knowledge-update + `date delta` for temporal/multi-date!)
+            # Record grounded `@e_*` nodes and emit exact live `inkarus` plugin `RECORDED OK\n<receipt_json>`!
             dsl_lines: list[str] = []
             for idx, (sid, iso, lno, snip) in enumerate(shown_eps, 1):
                 kind = "fact" if qtype in ("knowledge-update", "single-session-preference") else "event"
@@ -360,10 +406,23 @@ def build_trajectory(q: dict[str, Any], rng: random.Random) -> dict[str, Any] | 
                 for idx in range(2, len(shown_eps) + 1):
                     dsl_lines.append(f"@e_{idx} -supersedes-> @e_{idx - 1}")
             dsl_text = "\n".join(dsl_lines)
-            rc_note, note_out = run_oracle(state, ["note", "-"], stdin_text=dsl_text)
+            rc_note, _note_cli = run_oracle(state, ["note", "-"], stdin_text=dsl_text)
+            if rc_note != 0:
+                return None
+            rc_rcpt, rcpt_json = run_oracle(state, ["ask", "receipt", "--json"])
+            if rc_rcpt != 0:
+                return None
+            # Verify real JSON receipt (never memory search output!)
+            try:
+                parsed_rcpt = json.loads(rcpt_json)
+            except json.JSONDecodeError:
+                return None
+            if not isinstance(parsed_rcpt, dict) or "verdict" not in parsed_rcpt:
+                return None
+            plugin_note_out = f"RECORDED OK\n{rcpt_json}"
 
             note_calls = [{"name": "onto_oracle", "arguments": {"verb": "note", "dsl": dsl_text}}]
-            note_outs = [note_out if rc_note == 0 else "RECORDED OK"]
+            note_outs = [plugin_note_out]
 
             # Run real `date delta` whenever >=2 distinct ISO dates exist (especially temporal-reasoning!)
             distinct_dates = sorted({iso for _, iso, _, _ in shown_eps if iso})
@@ -393,33 +452,32 @@ def build_trajectory(q: dict[str, Any], rng: random.Random) -> dict[str, Any] | 
                 "role": "assistant",
                 "thinking": (
                     f"Ground all {len(shown_eps)} verified session anchor(s) into the ontology graph"
-                    + (f" and compute exact calendar delta via `onto_oracle` (never mental math)." if len(note_calls) > 1 else ".")
+                    + (" and compute exact calendar delta via `onto_oracle` (never mental math)." if len(note_calls) > 1 else ".")
                 ),
                 "tool_calls": note_calls,
             })
             for otxt in note_outs:
                 messages.append({"role": "tool", "name": "onto_oracle", "content": otxt})
 
-            # Final synthesis turn (cleanly terminating `<think>`)
             cite_str = ", ".join(f"{sid}:L{lno} ({iso})" for sid, iso, lno, _ in shown_eps)
             if qtype == "knowledge-update" and len(shown_eps) >= 2:
                 f_think = (
                     f"Timeline confirms {shown_eps[-1][0]} ({shown_eps[-1][1]}) supersedes earlier entry {shown_eps[0][0]} ({shown_eps[0][1]}). "
-                    f"Latest verified value matches `{answer_val}`. Ready to answer concisely."
+                    f"Latest grounded value from the inspected transcript answers the question concisely."
                 )
             elif qtype == "temporal-reasoning":
                 f_think = (
                     f"Verified dates from {cite_str}"
                     + (f" with `{date_summary}`" if date_summary else "")
-                    + f". Exact answer: `{answer_val}`. Close thinking and answer concisely."
+                    + ". Ready to close thinking and give the concise grounded answer."
                 )
             elif qtype == "multi-session":
                 f_think = (
                     f"Cross-checked all {len(shown_eps)} relevant sessions ({cite_str}), deduplicating repeated references "
-                    f"and separating completed events from hypothetical ones. Verified answer: `{answer_val}`."
+                    f"and separating completed events from hypothetical ones. Ready to answer concisely."
                 )
             else:
-                f_think = f"Verified exact evidence in {cite_str}. Grounded answer: `{answer_val}`. Ready to reply concisely."
+                f_think = f"Verified exact evidence in {cite_str}. Ready to close thinking and reply concisely."
 
             messages.append({
                 "role": "assistant",
@@ -428,7 +486,7 @@ def build_trajectory(q: dict[str, Any], rng: random.Random) -> dict[str, Any] | 
             })
 
         return {
-            "id": f"lme_v3_{qid}",
+            "id": f"lme_v3_{bank_label}",
             "mode": "memory_oracle",
             "lang": "memory",
             "archetype": f"lme_{qtype}" + ("_abs" if is_abs else ""),
@@ -436,10 +494,11 @@ def build_trajectory(q: dict[str, Any], rng: random.Random) -> dict[str, Any] | 
             "oracle_verified": True,
             "question_id": qid,
             "gold_session_ids": gold_sids,
+            "haystack_session_ids": haystack_sids,
             "user_prompt": (
                 f"{MEMORY_ORACLE_PROMPT}\n\n"
                 f"## MEMORY BANK QUERY\n"
-                f"Bank: `{qid}` ({len(q['haystack_session_ids'])} dated sessions indexed)\n"
+                f"Bank: `{bank_label}` ({len(q['haystack_session_ids'])} dated sessions indexed)\n"
                 f"Current date: {qdate}\n"
                 f"Question: {qtext}"
             ),
@@ -502,28 +561,30 @@ def main() -> int:
         "single-session-user_abs": 2,
     }
     scale = args.total / 100.0
-    selected: list[dict[str, Any]] = []
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    emitted_rows: list[dict[str, Any]] = []
+    skipped = 0
     for cat, n in quotas.items():
         want = max(1, round(n * scale))
-        selected.extend(by_cat.get(cat, [])[:want])
-    rng.shuffle(selected)
-
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    emitted = 0
-    failed = 0
-    with args.out.open("w", encoding="utf-8") as fh:
-        for i, q in enumerate(selected, 1):
+        got = 0
+        for q in by_cat.get(cat, []):
+            if got >= want:
+                break
             row = build_trajectory(q, rng)
             if row is None:
-                failed += 1
+                skipped += 1
                 continue
+            emitted_rows.append(row)
+            got += 1
+            if len(emitted_rows) % 20 == 0:
+                print(f"[mem-shard] emitted={len(emitted_rows)} skipped={skipped} (cat={cat} {got}/{want})", flush=True)
+    rng.shuffle(emitted_rows)
+    with args.out.open("w", encoding="utf-8") as fh:
+        for row in emitted_rows:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-            emitted += 1
-            if i % 20 == 0 or i == len(selected):
-                print(f"[mem-shard] {i}/{len(selected)} processed (emitted={emitted}, failed={failed})", flush=True)
 
     print(
-        f"[mem-shard] DONE: emitted={emitted} failed={failed} "
+        f"[mem-shard] DONE: emitted={len(emitted_rows)} skipped={skipped} "
         f"(holdout_excluded={len(holdout_qids)}, eval_gold_sids_excluded={len(eval_gold_sids)}) -> {args.out}"
     )
     return 0

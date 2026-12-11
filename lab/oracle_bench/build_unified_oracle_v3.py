@@ -26,6 +26,7 @@ import json
 import math
 import random
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -63,24 +64,33 @@ VALID_ORACLE_VERBS = frozenset({"ask", "note", "check", "init"})
 
 
 def load_lme_holdout_sets() -> tuple[set[str], set[str]]:
-    holdout_qids: set[str] = set()
-    if HOLDOUT_RERANK.exists():
-        for line in HOLDOUT_RERANK.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                obj = json.loads(line)
-                qid = obj.get("question_id") or obj.get("id")
-                if qid:
-                    holdout_qids.add(str(qid))
-    if HOLDOUT_BANKS_DIR.is_dir():
-        for p in HOLDOUT_BANKS_DIR.iterdir():
-            if p.is_dir():
-                holdout_qids.add(p.name)
+    """Fail-closed holdout loader: refuses to compile if ANY holdout source is missing or empty."""
+    if not HOLDOUT_RERANK.is_file():
+        raise FileNotFoundError(f"missing mandatory holdout manifest: {HOLDOUT_RERANK}")
+    if not HOLDOUT_BANKS_DIR.is_dir():
+        raise FileNotFoundError(f"missing mandatory holdout banks dir: {HOLDOUT_BANKS_DIR}")
+    if not LME_JSON.is_file():
+        raise FileNotFoundError(f"missing mandatory LongMemEval dataset: {LME_JSON}")
+    rerank_qids: set[str] = set()
+    for line in HOLDOUT_RERANK.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            obj = json.loads(line)
+            qid = obj.get("question_id") or obj.get("id")
+            if qid:
+                rerank_qids.add(str(qid))
+    if not rerank_qids:
+        raise RuntimeError("rerank holdout_qids set is empty — refusing to compile")
+    bank_qids = {p.name for p in HOLDOUT_BANKS_DIR.iterdir() if p.is_dir()}
+    if not bank_qids:
+        raise RuntimeError("holdout banks dir contains 0 bank directories — refusing to compile")
+    holdout_qids = rerank_qids | bank_qids
 
     eval_gold_sids: set[str] = set()
-    if LME_JSON.exists() and holdout_qids:
-        for q in json.loads(LME_JSON.read_text(encoding="utf-8")):
-            if q["question_id"] in holdout_qids:
-                eval_gold_sids.update(q.get("answer_session_ids") or [])
+    for q in json.loads(LME_JSON.read_text(encoding="utf-8")):
+        if q["question_id"] in holdout_qids:
+            eval_gold_sids.update(q.get("answer_session_ids") or [])
+    if not eval_gold_sids:
+        raise RuntimeError("eval_gold_sids set is empty — refusing to compile without holdout guard")
     return holdout_qids, eval_gold_sids
 
 
@@ -191,11 +201,23 @@ def compile_record(
     # Hard Dual Contamination Gate (SWE Clean-8/DQ + LongMemEval 53 holdout Qs & 103 gold sessions)
     if mode == "memory_oracle":
         qid = str(raw.get("question_id", ""))
+        if not qid:
+            errs.append("memory_oracle_missing_question_id")
         if qid in holdout_qids:
             errs.append(f"lme_holdout_qid:{qid}")
         for sid in raw.get("gold_session_ids") or []:
             if sid in eval_gold_sids:
                 errs.append(f"lme_holdout_gold_sid:{sid}")
+        hsids = raw.get("haystack_session_ids")
+        if not isinstance(hsids, list) or not hsids:
+            errs.append("memory_oracle_missing_haystack_session_ids")
+        else:
+            for sid in hsids:
+                if sid in eval_gold_sids:
+                    errs.append(f"lme_holdout_haystack_sid:{sid}")
+        # Reject any `_abs` label leak in the visible prompt!
+        if "_abs" in user_prompt:
+            errs.append("memory_oracle_abs_label_leak_in_prompt")
     else:
         full_blob = json.dumps(raw, ensure_ascii=False)
         contam = v2.find_contamination(full_blob)
@@ -205,10 +227,8 @@ def compile_record(
     allowed_tools = frozenset({"onto_oracle"}) if mode == "memory_oracle" else v2.ALLOWED_TOOLS
     tools_json = mem_tools_json if mode == "memory_oracle" else swe_tools_json
 
-    system_text = (
-        f"Thinking effort: {effort}. Follow the task instructions strictly, use tools via native JSON calls, "
-        "and keep final answers concise and grounded."
-    )
+    # Byte-exact match to live `inkarus/crates/session/src/presets.rs:32` (`effort_system`)!
+    system_text = f"Thinking effort level: {effort}"
 
     segments: list[dict[str, Any]] = [
         {"role": "tools", "text": f"{v2.MESSAGE_SYSTEM}tool_declare{v2.CONTENT_XML}{tools_json}{v2.END_MESSAGE}", "train": False},
@@ -221,6 +241,13 @@ def compile_record(
     total_tool_calls = 0
     final_content = ""
     think_chars = 0
+    # Track visible context + pending verbs so memory trajectories NEVER call `show <ep>` on an unseen ID
+    # and NEVER teach raw CLI `NODE ...` output instead of live plugin `RECORDED OK` receipts!
+    visible_so_far: list[str] = [user_prompt]
+    pending_verbs: list[str] = []
+    shown_episode_texts: dict[str, str] = {}
+    tool_outputs_all: list[str] = []
+    recorded_mem_dsl: list[str] = []
 
     for mi, m in enumerate(msgs):
         role = m.get("role")
@@ -239,10 +266,22 @@ def compile_record(
             tcs = m.get("tool_calls") or []
             content = str(m.get("content", "")).strip()
             if tcs:
+                prior_ctx = "\n".join(visible_so_far)
                 for ti, tc in enumerate(tcs):
                     tc_errs = validate_tool_call_strict(tc, allowed_tools, mode)
                     errs.extend(tc_errs)
                     if not tc_errs:
+                        if mode == "memory_oracle" and tc["name"] == "onto_oracle":
+                            verb = tc["arguments"].get("verb", "")
+                            pending_verbs.append(verb)
+                            if verb == "ask":
+                                a_str = str(tc["arguments"].get("args") or "").strip()
+                                sm = re.match(r"^show\s+([A-Za-z0-9_.-]+)\b", a_str)
+                                if sm and sm.group(1) not in prior_ctx:
+                                    errs.append(f"memory_oracle_unseen_show_episode:{sm.group(1)}")
+                            elif verb == "note":
+                                dsl_arg = str(tc["arguments"].get("dsl") or tc["arguments"].get("args") or "")
+                                recorded_mem_dsl.append(dsl_arg)
                         tool_counts[tc["name"]] += 1
                         total_tool_calls += 1
                         payload = json.dumps(
@@ -276,6 +315,26 @@ def compile_record(
                 errs.append("forbidden_tool_bash")
             elif tname not in allowed_tools:
                 errs.append(f"disallowed_tool_response:{tname}")
+            if mode == "memory_oracle" and tname == "onto_oracle":
+                if "_abs" in tout or re.search(r"\banswer_[0-9a-f]+", tout):
+                    errs.append("memory_oracle_session_id_label_leak_in_tool")
+                sm_hdr = re.match(r"^SHOW\s+\[([A-Za-z0-9_.-]+)\b", tout)
+                if sm_hdr:
+                    shown_episode_texts[sm_hdr.group(1)] = tout
+                if pending_verbs:
+                    pverb = pending_verbs.pop(0)
+                    if pverb == "note":
+                        if not tout.startswith("RECORDED OK\n"):
+                            errs.append("memory_oracle_note_output_not_plugin_format")
+                        else:
+                            try:
+                                rcpt_obj = json.loads(tout.split("\n", 1)[1])
+                                if not isinstance(rcpt_obj, dict) or "verdict" not in rcpt_obj:
+                                    errs.append("memory_oracle_note_receipt_invalid_json_schema")
+                            except json.JSONDecodeError:
+                                errs.append("memory_oracle_note_receipt_not_json")
+            visible_so_far.append(tout)
+            tool_outputs_all.append(tout)
             segments.append({
                 "role": "tool",
                 "text": f"{v2.MESSAGE_TOOL}{tname}{v2.CONTENT_TEXT}{tout}{v2.END_MESSAGE}",
@@ -284,13 +343,29 @@ def compile_record(
         else:
             errs.append(f"unknown_role:{role!r}")
 
-    # Mode-specific discipline gates
+    # Mode-specific discipline & real grounding gates (NEVER trust `oracle_verified=True` blindly!)
+    all_tool_blob = "\n".join(tool_outputs_all)
     if mode in ("spec_plan", "spec_plan_repair"):
         if not raw.get("oracle_verified", False):
             errs.append("spec_plan_unverified")
         dsl_nodes = re.findall(r"(?m)^@[A-Za-z0-9_]+\s*=", final_content)
         if len(dsl_nodes) < 3:
             errs.append("spec_plan_insufficient_dsl")
+        if total_tool_calls == 0 or len(all_tool_blob.strip()) < 80:
+            errs.append("spec_plan_missing_real_tool_evidence")
+        # Every declared `@node = kind("...", <file:L#|file::sym>)` anchor path MUST have been observed in tool outputs!
+        anchor_matches = re.findall(
+            r'(?m)^@[A-Za-z0-9_]+\s*=\s*[a-z_]+\(\s*"(?:\\.|[^"\\])*"\s*,\s*([^\s,)]+)\s*\)',
+            final_content,
+        )
+        if len(anchor_matches) < len(dsl_nodes):
+            errs.append("spec_plan_unanchored_dsl_node")
+        for anc in anchor_matches:
+            file_part = anc.split("::", 1)[0].split(":L", 1)[0].strip()
+            if not file_part:
+                errs.append("spec_plan_blank_anchor")
+            elif file_part not in all_tool_blob and Path(file_part).name not in all_tool_blob:
+                errs.append(f"spec_plan_unobserved_anchor_file:{file_part}")
     elif mode == "sheriff_spot2":
         if re.search(r"\bVERDICT:\s*GREEN\b", final_content):
             errs.append("forbidden_verdict_green")
@@ -301,6 +376,14 @@ def compile_record(
             errs.append("memory_oracle_too_few_calls")
         if not final_content:
             errs.append("memory_oracle_empty_answer")
+        # Every `@e_* = kind(..., ep:L#)` recorded in `note` MUST match an actually shown episode & line number!
+        for dsl_blob in recorded_mem_dsl:
+            for ep_id, lno_s in re.findall(r",\s*([A-Za-z0-9_.-]+):L(\d+)\s*\)", dsl_blob):
+                ep_txt = shown_episode_texts.get(ep_id)
+                if ep_txt is None:
+                    errs.append(f"memory_oracle_note_unshown_episode:{ep_id}")
+                elif f"L{lno_s}:" not in ep_txt:
+                    errs.append(f"memory_oracle_note_unseen_line:{ep_id}:L{lno_s}")
 
     text = "".join(s["text"] for s in segments)
     for bad_tok in v2.FORBIDDEN_FRAMING_TOKENS:
@@ -358,6 +441,113 @@ def token_bucket(toks: int) -> str:
     return "16K+"
 
 
+def grouped_train_val_split(
+    records: list[dict[str, Any]],
+    val_frac: float = 0.10,
+    seed: int = 42,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Group-disjoint train/val split:
+    - Non-memory SWE rows are grouped by `archetype` so ZERO SWE archetypes leak across train and val!
+    - Memory rows are stratified by `(archetype, verdict)` and split by unique question/id.
+    """
+    rng = random.Random(seed)
+    swe_rows = [r for r in records if r["mode"] != "memory_oracle"]
+    mem_rows = [r for r in records if r["mode"] == "memory_oracle"]
+
+    train: list[dict[str, Any]] = []
+    val: list[dict[str, Any]] = []
+
+    # 1. Group SWE rows strictly by archetype (so clean/buggy twins & same-archetype variants stay on ONE side)
+    by_arch: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for r in swe_rows:
+        by_arch[r["archetype"]].append(r)
+    arches = sorted(by_arch.keys())
+    rng.shuffle(arches)
+    target_swe_val = max(1, round(len(swe_rows) * val_frac)) if swe_rows else 0
+    swe_val_cnt = 0
+    for arch in arches:
+        grp = by_arch[arch]
+        if swe_val_cnt < target_swe_val and (swe_val_cnt == 0 or swe_val_cnt + len(grp) <= target_swe_val + 2):
+            val.extend(grp)
+            swe_val_cnt += len(grp)
+        else:
+            train.extend(grp)
+
+    # 2. Stratify memory rows by archetype (each row is an independent question_id)
+    by_mem: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for r in mem_rows:
+        by_mem[r["archetype"]].append(r)
+    for arch in sorted(by_mem.keys()):
+        grp = list(by_mem[arch])
+        rng.shuffle(grp)
+        nv = max(1, round(len(grp) * val_frac)) if len(grp) >= 5 else (1 if len(grp) >= 3 and arch.endswith("_abs") else 0)
+        val.extend(grp[:nv])
+        train.extend(grp[nv:])
+
+    rng.shuffle(train)
+    rng.shuffle(val)
+    return train, val
+
+
+def tokenize_with_gguf(in_jsonl: Path, out_jsonl: Path, exp_lab_root: Path, max_bpe: int, expected_rows: int) -> dict[str, Any]:
+    """Run exact GGUF BPE tokenizer (`tokenize_segments`) and assert EOS + length budget on every row."""
+    cmd = [
+        "cargo", "run", "--release", "--quiet", "--example", "tokenize_segments", "--",
+        "--model", str(v2.DEFAULT_GGUF),
+        "--in", str(in_jsonl),
+        "--out", str(out_jsonl),
+        "--max-len", str(max_bpe),
+    ]
+    res = subprocess.run(cmd, cwd=str(exp_lab_root), capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"tokenize_segments failed ({res.returncode}): {res.stderr.strip()}")
+
+    lengths: list[int] = []
+    sup_lengths: list[int] = []
+    buckets: collections.Counter[str] = collections.Counter()
+    eos_ok = 0
+    final_text_ok = 0
+    exceeding = 0
+    for lno, line in enumerate(out_jsonl.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        obj = json.loads(line)
+        ids = obj["input_ids"]
+        lbs = obj["labels"]
+        n = len(ids)
+        nsup = sum(1 for x in lbs if x != -100)
+        lengths.append(n)
+        sup_lengths.append(nsup)
+        buckets[token_bucket(n)] += 1
+        if ids and ids[-1] == v2.EOS_TOKEN_ID and lbs[-1] == v2.EOS_TOKEN_ID:
+            eos_ok += 1
+        else:
+            raise RuntimeError(f"{out_jsonl.name}:{lno}: missing supervised EOS {v2.EOS_TOKEN_ID}")
+        # Token 200001 = <|content_text|> supervised in final assistant text
+        if any(tok == 200001 and lb == 200001 for tok, lb in zip(ids, lbs)):
+            final_text_ok += 1
+        if n > max_bpe:
+            exceeding += 1
+    if len(lengths) != expected_rows:
+        raise RuntimeError(
+            f"{out_jsonl.name}: tokenize_segments kept {len(lengths)}/{expected_rows} rows "
+            f"({expected_rows - len(lengths)} dropped for exceeding --max-len {max_bpe})!"
+        )
+    lengths.sort()
+    n_rows = len(lengths)
+    return {
+        "rows": n_rows,
+        "min_bpe_tokens": lengths[0] if lengths else 0,
+        "p50_bpe_tokens": lengths[n_rows // 2] if lengths else 0,
+        "max_bpe_tokens": lengths[-1] if lengths else 0,
+        "max_supervised_bpe_tokens": max(sup_lengths) if sup_lengths else 0,
+        "eos_verified_rows": eos_ok,
+        "final_text_supervised_rows": final_text_ok,
+        "rows_exceeding_max_bpe": exceeding,
+        "exact_bpe_buckets": {k: buckets[k] for k in ("<4K", "4K-8K", "8K-12K", "12K-16K", "16K+")},
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Compile Unified Oracle-Wielder v3 dataset.")
     ap.add_argument("--v2-dir", type=Path, default=DEFAULT_V2_DIR)
@@ -366,6 +556,8 @@ def main() -> int:
     ap.add_argument("--val-frac", type=float, default=0.10)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--effort", type=str, default="0.50")
+    ap.add_argument("--max-bpe", type=int, default=11264, help="Hard max exact BPE tokens per row (matching train_ilora.py)")
+    ap.add_argument("--skip-tokenize", action="store_true")
     args = ap.parse_args()
 
     gguf_check = v2.verify_gguf_special_table(v2.DEFAULT_GGUF)
@@ -402,7 +594,10 @@ def main() -> int:
                 seen_ids.add(rid)
                 valid.append(rec)
 
-    train, val = v2.stratified_split(valid, val_frac=args.val_frac, seed=args.seed)
+    train, val = grouped_train_val_split(valid, val_frac=args.val_frac, seed=args.seed)
+    swe_train_arches = {r["archetype"] for r in train if r["mode"] != "memory_oracle"}
+    swe_val_arches = {r["archetype"] for r in val if r["mode"] != "memory_oracle"}
+    assert not (swe_train_arches & swe_val_arches), f"SWE archetype split leak: {swe_train_arches & swe_val_arches}"
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     for fn, bucket in (("train.jsonl", train), ("val.jsonl", val)):
@@ -413,11 +608,22 @@ def main() -> int:
         for r in rejected:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
 
-    buckets = collections.Counter(token_bucket(r["est_tokens"]) for r in valid)
+    bpe_stats: dict[str, Any] = {}
+    if not args.skip_tokenize:
+        exp_lab_root = Path(__file__).resolve().parents[2]
+        bpe_stats["train"] = tokenize_with_gguf(args.out_dir / "train.jsonl", args.out_dir / "train_tok.jsonl", exp_lab_root, args.max_bpe, len(train))
+        bpe_stats["val"] = tokenize_with_gguf(args.out_dir / "val.jsonl", args.out_dir / "val_tok.jsonl", exp_lab_root, args.max_bpe, len(val))
+        if bpe_stats["train"]["rows_exceeding_max_bpe"] > 0 or bpe_stats["val"]["rows_exceeding_max_bpe"] > 0:
+            raise RuntimeError(
+                f"exact BPE rows exceed --max-bpe {args.max_bpe}: "
+                f"train={bpe_stats['train']['rows_exceeding_max_bpe']} val={bpe_stats['val']['rows_exceeding_max_bpe']}"
+            )
+
     turn_hist = collections.Counter(r["assistant_turns"] for r in valid)
     base_report = v2.build_coverage_report(shard_paths, total_rows, valid, rejected, train, val, gguf_check)
-    base_report["token_buckets"] = {k: buckets[k] for k in ("<4K", "4K-8K", "8K-12K", "12K-16K", "16K+")}
     base_report["assistant_turn_histogram"] = {str(k): turn_hist[k] for k in sorted(turn_hist)}
+    base_report["swe_archetype_split_overlap"] = sorted(swe_train_arches & swe_val_arches)
+    base_report["exact_bpe_stats"] = bpe_stats
     base_report["lme_holdout_guard"] = {
         "holdout_qids_excluded": len(holdout_qids),
         "eval_gold_sids_excluded": len(eval_gold_sids),
@@ -425,8 +631,9 @@ def main() -> int:
 
     (args.out_dir / "coverage_report.json").write_text(json.dumps(base_report, indent=2) + "\n", encoding="utf-8")
     v2.print_coverage_report(base_report)
-    print(f"Token buckets: {base_report['token_buckets']}")
+    print(f"Exact BPE:     {json.dumps(bpe_stats)}")
     print(f"Turn hist:     {base_report['assistant_turn_histogram']}")
+    print(f"SWE overlap:   {base_report['swe_archetype_split_overlap']}")
     print(f"LME guard:     {base_report['lme_holdout_guard']}")
     return 0
 

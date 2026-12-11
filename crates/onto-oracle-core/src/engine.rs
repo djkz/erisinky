@@ -14,12 +14,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn read_anchor_text(a: &Anchor, source: Option<&dyn SourceView>) -> Option<String> {
+fn read_anchor_slice_with_source(a: &Anchor, source: Option<&dyn SourceView>) -> Option<(String, usize)> {
     if let Some(view) = source {
         // Never fall back to host disk when an explicit SourceView is provided.
-        return view.read(&a.id).ok();
+        return view.read_anchor_slice(a).ok();
     }
-    fs::read_to_string(anchor_file_path(&a.path)).ok()
+    read_anchor_slice(&a.path).ok()
+}
+
+fn read_anchor_text(a: &Anchor, source: Option<&dyn SourceView>) -> Option<String> {
+    read_anchor_slice_with_source(a, source).map(|(txt, _)| txt)
 }
 
 fn usage() {
@@ -514,7 +518,7 @@ pub fn refresh_working_anchors_with_source(g: &mut OntologyGraph, source: Option
             }
             continue;
         };
-        let Some(txt) = read_anchor_text(&anc, source) else {
+        let Some((txt, base_lno)) = read_anchor_slice_with_source(&anc, source) else {
             if let Some(n) = g.nodes.get_mut(&nid) {
                 n.status = if matches!(cur_status.as_str(), "PROVED" | "TESTED_DYNAMIC" | "CERTIFIED") { "STALE_PROOF".into() } else { "STALE".into() };
                 staled += 1;
@@ -522,8 +526,17 @@ pub fn refresh_working_anchors_with_source(g: &mut OntologyGraph, source: Option
             continue;
         };
         let lines: Vec<&str> = txt.lines().collect();
-        let idx = start_lno.saturating_sub(1);
-        let end_idx = end_lno.saturating_sub(1).min(lines.len().saturating_sub(1));
+        if start_lno < base_lno || end_lno < base_lno || lines.is_empty() {
+            if let Some(n) = g.nodes.get_mut(&nid) {
+                if cur_status != "STALE" && cur_status != "STALE_PROOF" {
+                    n.status = if matches!(cur_status.as_str(), "PROVED" | "TESTED_DYNAMIC" | "CERTIFIED") { "STALE_PROOF".into() } else { "STALE".into() };
+                }
+                staled += 1;
+            }
+            continue;
+        }
+        let idx = start_lno - base_lno;
+        let end_idx = (end_lno - base_lno).min(lines.len().saturating_sub(1));
         if idx < lines.len() {
             let mut matched_in_range = false;
             for k in idx..=end_idx.max(idx) {
@@ -539,7 +552,7 @@ pub fn refresh_working_anchors_with_source(g: &mut OntologyGraph, source: Option
                 continue; // Line still intact at declared position/range!
             }
         }
-        // Search within ±120 lines: prefer unique 3-line context match, else unique 1-line match; >1 match => AMBIGUOUS_RELOC!
+        // Search within ±120 lines (strictly within this anchor's slice!): prefer unique 3-line context match, else unique 1-line match; >1 match => AMBIGUOUS_RELOC!
         let lo = idx.saturating_sub(120);
         let hi = (idx + 120).min(lines.len().saturating_sub(1));
         let mut exact3_hits = Vec::new();
@@ -552,13 +565,13 @@ pub fn refresh_working_anchors_with_source(g: &mut OntologyGraph, source: Option
             }
         }
         if exact3_hits.len() == 1 {
-            let new_lno = exact3_hits[0] + 1;
+            let new_lno = base_lno + exact3_hits[0];
             if let Some(n) = g.nodes.get_mut(&nid) {
                 n.anchor = format!("{base_aid}:L{new_lno}");
                 relocated += 1;
             }
         } else if exact3_hits.is_empty() && line1_hits.len() == 1 {
-            let new_lno = line1_hits[0] + 1;
+            let new_lno = base_lno + line1_hits[0];
             if let Some(n) = g.nodes.get_mut(&nid) {
                 n.anchor = format!("{base_aid}:L{new_lno}");
                 relocated += 1;
@@ -578,23 +591,33 @@ pub fn refresh_working_anchors_with_source(g: &mut OntologyGraph, source: Option
     (relocated, staled)
 }
 
-fn anchor_file_path(spec: &str) -> &str {
+pub(crate) fn anchor_file_path(spec: &str) -> &str {
     spec.rsplit_once("#L").map(|(p, _)| p).unwrap_or(spec)
 }
 
-fn read_anchor_slice(spec: &str) -> Result<(String, usize), std::io::Error> {
-    if let Some((file_path, range)) = spec.rsplit_once("#L") {
+pub(crate) fn read_anchor_slice_from_canon(canon_file: &Path, spec: &str) -> Result<(String, usize), std::io::Error> {
+    if let Some((_, range)) = spec.rsplit_once("#L") {
         if let Some((a_s, b_s)) = range.split_once('-') {
             if let (Ok(a), Ok(b)) = (a_s.parse::<usize>(), b_s.parse::<usize>()) {
-                let txt = fs::read_to_string(file_path)?;
+                let txt = fs::read_to_string(canon_file)?;
                 let lines: Vec<&str> = txt.lines().collect();
-                let lo = a.saturating_sub(1).min(lines.len());
-                let hi = b.min(lines.len());
-                return Ok((lines[lo..hi].join("\n"), a.max(1)));
+                if a == 0 || b < a || a > lines.len() || b > lines.len() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!("anchor slice out of bounds: {spec}"),
+                    ));
+                }
+                let lo = a - 1;
+                let hi = b;
+                return Ok((lines[lo..hi].join("\n"), a));
             }
         }
     }
-    Ok((fs::read_to_string(spec)?, 1))
+    Ok((fs::read_to_string(canon_file)?, 1))
+}
+
+pub(crate) fn read_anchor_slice(spec: &str) -> Result<(String, usize), std::io::Error> {
+    read_anchor_slice_from_canon(Path::new(anchor_file_path(spec)), spec)
 }
 
 fn detect_speaker_role(line: &str) -> Option<&'static str> {
@@ -623,36 +646,122 @@ fn cmd_ingest_bank(g: &mut OntologyGraph, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Ingest a `v1/slabs/` (or flat episode directory) memory bank into `g.anchors` without writing to stdout.
-pub fn ingest_bank_to_string(g: &mut OntologyGraph, dir: &Path) -> Result<String, String> {
-    let scan_dir = if dir.join("v1/slabs").is_dir() {
-        dir.join("v1/slabs")
-    } else if dir.join("slabs").is_dir() {
-        dir.join("slabs")
+fn is_excluded_bank_ext(p: &Path) -> bool {
+    matches!(
+        p.extension().and_then(|s| s.to_str()),
+        Some("json" | "zrk" | "zrk2" | "ikv" | "onto" | "lock")
+    )
+}
+
+/// Canonicalize `bank_dir`, resolve its slabs directory, and collect ONLY episode files whose
+/// canonical paths stay strictly inside `canonical_bank_dir` (rejecting/skipping escaping symlinks).
+fn collect_contained_bank_files(dir: &Path) -> Result<(PathBuf, PathBuf, Vec<(String, PathBuf)>), String> {
+    let canonical_bank_dir = fs::canonicalize(dir)
+        .map_err(|e| format!("canonicalize bank_dir {}: {e}", dir.display()))?;
+    if !canonical_bank_dir.is_dir() {
+        return Err(format!("bank_dir is not a directory: {}", dir.display()));
+    }
+    let scan_dir_raw = if canonical_bank_dir.join("v1/slabs").is_dir() {
+        canonical_bank_dir.join("v1/slabs")
+    } else if canonical_bank_dir.join("slabs").is_dir() {
+        canonical_bank_dir.join("slabs")
     } else {
-        dir.to_path_buf()
+        canonical_bank_dir.clone()
     };
-    let mut files: Vec<PathBuf> = fs::read_dir(&scan_dir)
-        .map_err(|e| format!("read_dir {}: {e}", scan_dir.display()))?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && !matches!(
-                    p.extension().and_then(|s| s.to_str()),
-                    Some("json" | "zrk" | "zrk2" | "ikv" | "onto" | "lock")
-                )
-        })
-        .collect();
-    files.sort();
+    let scan_dir = fs::canonicalize(&scan_dir_raw)
+        .map_err(|e| format!("canonicalize scan_dir {}: {e}", scan_dir_raw.display()))?;
+    if !scan_dir.starts_with(&canonical_bank_dir) {
+        return Err(format!(
+            "bank slabs directory escapes bank_dir: {} -> {}",
+            scan_dir_raw.display(),
+            scan_dir.display()
+        ));
+    }
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let rd = fs::read_dir(&scan_dir)
+        .map_err(|e| format!("read_dir {}: {e}", scan_dir.display()))?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if is_excluded_bank_ext(&p) {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(&p) else {
+            continue;
+        };
+        if !canon.starts_with(&canonical_bank_dir) || !canon.is_file() || is_excluded_bank_ext(&canon) {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ep")
+            .to_string();
+        files.push((name, canon));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok((canonical_bank_dir, scan_dir, files))
+}
+
+/// Deterministic content + path digest of a memory bank directory (canonical root, contained file names,
+/// sizes, and raw contents). Guaranteed to differ when switching banks or modifying bank files.
+pub fn bank_fingerprint(dir: &Path) -> Result<String, String> {
+    let (canonical_bank_dir, scan_dir, files) = collect_contained_bank_files(dir)?;
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 ^= (b as u64).wrapping_add(0x9e3779b97f4a7c15);
+            h2 = h2.rotate_left(7).wrapping_mul(0x9e3779b185ebca87);
+        }
+        h1 ^= 0xff;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= 0xff;
+        h2 = h2.wrapping_mul(0x9e3779b185ebca87);
+    };
+    feed(b"bank_v1");
+    feed(canonical_bank_dir.to_string_lossy().as_bytes());
+    feed(scan_dir.to_string_lossy().as_bytes());
+    for (name, canon) in &files {
+        feed(name.as_bytes());
+        feed(canon.to_string_lossy().as_bytes());
+        let data = fs::read(canon).map_err(|e| format!("read bank file {}: {e}", canon.display()))?;
+        feed(&(data.len() as u64).to_le_bytes());
+        feed(&data);
+    }
+    Ok(format!("{h1:016x}{h2:016x}"))
+}
+
+/// Ingest a `v1/slabs/` (or flat episode directory) memory bank into `g.anchors` without writing to stdout.
+/// Enforces canonical containment inside `dir` (rejecting symlinks escaping `dir`) and never mixes code anchors.
+pub fn ingest_bank_to_string(g: &mut OntologyGraph, dir: &Path) -> Result<String, String> {
+    let (canonical_bank_dir, _scan_dir, files) = collect_contained_bank_files(dir)?;
+    let fp = bank_fingerprint(dir)?;
+    let canon_root_s = canonical_bank_dir.to_string_lossy().to_string();
+    let switching_vault = g.meta.get("vault_kind").map(String::as_str) != Some("memory_bank")
+        || g.meta.get("bank_root").map(String::as_str) != Some(canon_root_s.as_str())
+        || g.meta.get("bank_fingerprint").map(String::as_str) != Some(fp.as_str());
+    if switching_vault {
+        g.nodes.clear();
+        g.edges.clear();
+        g.searches.clear();
+    } else {
+        g.nodes.retain(|_, n| !is_raw_code_node(n));
+        g.edges.retain(|e| !is_raw_code_edge(e));
+    }
+    g.anchors.clear();
+    g.meta.insert("vault_kind".into(), "memory_bank".into());
+    g.meta.insert("bank_root".into(), canon_root_s);
+    g.meta.insert("bank_fingerprint".into(), fp);
+
     let mut min_d = String::new();
     let mut max_d = String::new();
     let mut cnt = 0usize;
-    for p in files {
-        let Ok(txt) = fs::read_to_string(&p) else { continue; };
-        let abs = fs::canonicalize(&p).unwrap_or(p.clone());
-        let abs_s = abs.to_string_lossy().to_string();
-        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("ep");
+    for (name, canon) in files {
+        let Ok(txt) = fs::read_to_string(&canon) else { continue; };
+        let abs_s = canon.to_string_lossy().to_string();
+        let stem = Path::new(&name).file_stem().and_then(|s| s.to_str()).unwrap_or("ep");
         let lines: Vec<&str> = txt.lines().collect();
         let hdrs: Vec<usize> = lines
             .iter()
@@ -1204,10 +1313,13 @@ pub fn ingest_code_from_source(g: &mut OntologyGraph, view: &dyn SourceView, qui
             }
             g.meta.insert("pruned_deleted_anchors".into(), summary);
         }
-        // Prune deleted code anchors on full-dir refresh while keeping memory-bank episode anchors.
-        g.anchors.retain(|id, a| !a.iso_date.is_empty() || live_rels.contains(id.as_str()));
+        // Prune deleted/stale anchors on full-dir code refresh (never mix code anchors and bank anchors).
+        g.anchors.retain(|id, _| live_rels.contains(id.as_str()));
         g.nodes.retain(|_, n| !is_raw_code_node(n));
         g.edges.retain(|e| !is_raw_code_edge(e));
+        g.meta.remove("bank_root");
+        g.meta.remove("bank_fingerprint");
+        g.meta.insert("vault_kind".into(), "code".into());
     }
 
     ingest_code_entries(g, &entries, Some(view), quiet)
@@ -2299,6 +2411,8 @@ fn cmd_find_with_source(
         .collect();
     let ff = file_filter.map(|s| s.to_lowercase());
     let mut hits = Vec::new();
+    let mut read_errors: Vec<String> = Vec::new();
+    let mut scanned = 0usize;
     for a in g.anchors.values() {
         if let Some(ref fsub) = ff {
             if !a.id.to_lowercase().contains(fsub.as_str()) {
@@ -2306,12 +2420,23 @@ fn cmd_find_with_source(
             }
         }
         let (txt, base_lno) = if let Some(view) = source {
-            let Ok(s) = view.read(&a.id) else { continue; };
-            (s, 1usize)
+            match view.read_anchor_slice(a) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    read_errors.push(format!("{} ({e})", a.id));
+                    continue;
+                }
+            }
         } else {
-            let Ok(pair) = read_anchor_slice(&a.path) else { continue; };
-            pair
+            match read_anchor_slice(&a.path) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    read_errors.push(format!("{} ({e})", a.id));
+                    continue;
+                }
+            }
         };
+        scanned += 1;
         let mut cur_role = "user";
         for (li, line) in txt.lines().enumerate() {
             if li == 0 && line.starts_with("=== ") { continue; }
@@ -2342,12 +2467,28 @@ fn cmd_find_with_source(
     }
     hits.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.cmp(&y.1)).then(x.3.cmp(&y.3)));
     let tag = if user_only { format!("{query} [user-only]") } else { query.to_string() };
-    g.searches.push(SearchLog { query: tag, hits: hits.len() });
+    // Never record a zero-hit search certificate when ANY anchor failed to read!
+    if read_errors.is_empty() || !hits.is_empty() {
+        g.searches.push(SearchLog { query: tag, hits: hits.len() });
+    }
     if quiet {
         return;
     }
     if hits.is_empty() {
-        println!("NOT_FOUND (0 hits for {:?}{} across {} anchors)", query, if user_only { " [user-only]" } else { "" }, g.anchors.len());
+        if !read_errors.is_empty() {
+            let sample = read_errors.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+            println!(
+                "INCOMPLETE_SCAN (0 hits for {:?}{} in {}/{} readable anchors; {} unreadable: {}; ZERO_HITS suppressed)",
+                query,
+                if user_only { " [user-only]" } else { "" },
+                scanned,
+                scanned + read_errors.len(),
+                read_errors.len(),
+                sample
+            );
+        } else {
+            println!("NOT_FOUND (0 hits for {:?}{} across {} anchors)", query, if user_only { " [user-only]" } else { "" }, g.anchors.len());
+        }
     } else {
         println!("FOUND {} hits for {:?}{}:", hits.len(), query, if user_only { " [user-only]" } else { "" });
         for (iso, eid, raw, lno, role, snip) in hits.iter().take(40) {
@@ -2360,11 +2501,15 @@ fn cmd_find_with_source(
         if hits.len() > 40 {
             println!("  ... ({} more hits omitted)", hits.len() - 40);
         }
+        if !read_errors.is_empty() {
+            let sample = read_errors.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+            println!("WARNING: INCOMPLETE_SCAN ({} unreadable anchor(s): {})", read_errors.len(), sample);
+        }
     }
 }
 
-fn cmd_show(g: &OntologyGraph, anchor_id: &str, user_only: bool, lines_spec: Option<&str>) -> Result<(), String> {
-    let out = show_anchor_to_string(g, anchor_id, user_only, lines_spec)?;
+fn cmd_show(g: &OntologyGraph, anchor_id: &str, user_only: bool, lines_spec: Option<&str>, source: Option<&dyn SourceView>) -> Result<(), String> {
+    let out = show_anchor_to_string_with_source(g, anchor_id, user_only, lines_spec, source)?;
     print!("{out}");
     Ok(())
 }
@@ -2376,8 +2521,23 @@ pub fn show_anchor_to_string(
     user_only: bool,
     lines_spec: Option<&str>,
 ) -> Result<String, String> {
+    show_anchor_to_string_with_source(g, anchor_id, user_only, lines_spec, None)
+}
+
+/// Render an episode or file anchor using an explicit [`SourceView`] when provided (never bypassing it to host disk).
+pub fn show_anchor_to_string_with_source(
+    g: &OntologyGraph,
+    anchor_id: &str,
+    user_only: bool,
+    lines_spec: Option<&str>,
+    source: Option<&dyn SourceView>,
+) -> Result<String, String> {
     let a = resolve_anchor(g, anchor_id).ok_or_else(|| format!("unknown or ambiguous anchor: {anchor_id}"))?;
-    let (txt, base_lno) = read_anchor_slice(&a.path).map_err(|e| format!("read {}: {e}", a.path))?;
+    let (txt, base_lno) = if let Some(view) = source {
+        view.read_anchor_slice(a)?
+    } else {
+        read_anchor_slice(&a.path).map_err(|e| format!("read {}: {e}", a.path))?
+    };
     let (lo, hi) = if let Some(sp) = lines_spec {
         let mut p = sp.split(|c| c == ':' || c == '-');
         let a: usize = p.next().and_then(|s| s.parse().ok()).unwrap_or(base_lno);
@@ -2406,15 +2566,17 @@ pub fn show_anchor_to_string(
     Ok(out)
 }
 
-/// Search memory/code anchors using literal OR-pipe keywords, returning match-centered excerpts (or `NOT_FOUND` / `ZERO_HITS`).
-pub fn find_memory_to_string(
-    g: &mut OntologyGraph,
+/// Pure, read-only memory search returning `(rendered_output, search_logs)` WITHOUT mutating `g`.
+/// Tracks unreadable anchors and NEVER emits `ZERO_HITS` or a 0-hit `SearchLog` if any anchor failed to read.
+pub fn find_memory_readonly(
+    g: &OntologyGraph,
     query: &str,
     user_only: bool,
     word_only: bool,
     case_sensitive: bool,
-) -> String {
-    let run_once = |g: &mut OntologyGraph, uo: bool| -> (usize, String) {
+    source: Option<&dyn SourceView>,
+) -> (String, Vec<SearchLog>) {
+    let run_once = |uo: bool| -> (usize, usize, String, Option<SearchLog>) {
         let norm = |s: &str| if case_sensitive { s.to_string() } else { s.to_lowercase() };
         let alts: Vec<String> = query
             .split('|')
@@ -2427,8 +2589,27 @@ pub fn find_memory_to_string(
             .map(|s| s.to_string())
             .collect();
         let mut hits = Vec::new();
+        let mut read_errors: Vec<String> = Vec::new();
+        let mut scanned = 0usize;
         for a in g.anchors.values() {
-            let Ok((txt, base_lno)) = read_anchor_slice(&a.path) else { continue; };
+            let (txt, base_lno) = if let Some(view) = source {
+                match view.read_anchor_slice(a) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        read_errors.push(format!("{} ({e})", a.id));
+                        continue;
+                    }
+                }
+            } else {
+                match read_anchor_slice(&a.path) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        read_errors.push(format!("{} ({e})", a.id));
+                        continue;
+                    }
+                }
+            };
+            scanned += 1;
             let mut cur_role = "user";
             for (li, line) in txt.lines().enumerate() {
                 if li == 0 && line.starts_with("=== ") { continue; }
@@ -2457,15 +2638,32 @@ pub fn find_memory_to_string(
         }
         hits.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.cmp(&y.1)).then(x.3.cmp(&y.3)));
         let tag = if uo { format!("{query} [user-only]") } else { query.to_string() };
-        g.searches.push(SearchLog { query: tag, hits: hits.len() });
+        let log_entry = if read_errors.is_empty() || !hits.is_empty() {
+            Some(SearchLog { query: tag, hits: hits.len() })
+        } else {
+            None
+        };
         let mut out = String::new();
         if hits.is_empty() {
-            out.push_str(&format!(
-                "NOT_FOUND (0 hits for {:?}{} across {} anchors)\n",
-                query,
-                if uo { " [user-only]" } else { "" },
-                g.anchors.len()
-            ));
+            if !read_errors.is_empty() {
+                let sample = read_errors.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+                out.push_str(&format!(
+                    "INCOMPLETE_SCAN (0 hits for {:?}{} in {}/{} readable anchors; {} unreadable: {}; ZERO_HITS suppressed)\n",
+                    query,
+                    if uo { " [user-only]" } else { "" },
+                    scanned,
+                    g.anchors.len(),
+                    read_errors.len(),
+                    sample
+                ));
+            } else {
+                out.push_str(&format!(
+                    "NOT_FOUND (0 hits for {:?}{} across {} anchors)\n",
+                    query,
+                    if uo { " [user-only]" } else { "" },
+                    g.anchors.len()
+                ));
+            }
         } else {
             out.push_str(&format!(
                 "FOUND {} hits for {:?}{}:\n",
@@ -2483,23 +2681,60 @@ pub fn find_memory_to_string(
             if hits.len() > 40 {
                 out.push_str(&format!("  ... ({} more hits omitted)\n", hits.len() - 40));
             }
+            if !read_errors.is_empty() {
+                let sample = read_errors.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+                out.push_str(&format!(
+                    "WARNING: INCOMPLETE_SCAN ({} unreadable anchor(s): {})\n",
+                    read_errors.len(),
+                    sample
+                ));
+            }
         }
-        (hits.len(), out)
+        (hits.len(), read_errors.len(), out, log_entry)
     };
 
-    let (n, first) = run_once(g, user_only);
-    if user_only && n == 0 {
-        let (n2, second) = run_once(g, false);
+    let mut logs = Vec::new();
+    let (n, errs1, first, log1) = run_once(user_only);
+    if let Some(l) = log1 {
+        logs.push(l);
+    }
+    let text = if user_only && n == 0 {
+        let (n2, errs2, second, log2) = run_once(false);
+        if let Some(l) = log2 {
+            logs.push(l);
+        }
         if n2 == 0 {
-            format!("{first}ZERO_HITS (0 hits across all speakers & {} anchors)\n", g.anchors.len())
+            if errs1 > 0 || errs2 > 0 {
+                format!("{first}[fallback all-speakers]:\n{second}")
+            } else {
+                format!("{first}ZERO_HITS (0 hits across all speakers & {} anchors)\n", g.anchors.len())
+            }
         } else {
             format!("{first}[fallback all-speakers]:\n{second}")
         }
     } else if !user_only && n == 0 {
-        format!("{first}ZERO_HITS (0 hits across {} anchors)\n", g.anchors.len())
+        if errs1 > 0 {
+            first
+        } else {
+            format!("{first}ZERO_HITS (0 hits across {} anchors)\n", g.anchors.len())
+        }
     } else {
         first
-    }
+    };
+    (text, logs)
+}
+
+/// Search memory/code anchors using literal OR-pipe keywords, returning match-centered excerpts (or `NOT_FOUND` / `ZERO_HITS`).
+pub fn find_memory_to_string(
+    g: &mut OntologyGraph,
+    query: &str,
+    user_only: bool,
+    word_only: bool,
+    case_sensitive: bool,
+) -> String {
+    let (text, logs) = find_memory_readonly(g, query, user_only, word_only, case_sensitive, None);
+    g.searches.extend(logs);
+    text
 }
 
 /// Deterministic Gregorian calendar math (`date delta <d1> <d2>` / `date resolve <anchor> <expr>`),
@@ -2579,9 +2814,9 @@ pub fn format_memory_timeline(g: &OntologyGraph) -> String {
     out
 }
 
-/// Format recorded `ZERO_HITS` abstention certificates from `g.searches`.
-pub fn format_memory_absent(g: &OntologyGraph) -> String {
-    let zeros: Vec<&SearchLog> = g.searches.iter().filter(|s| s.hits == 0).collect();
+/// Format recorded `ZERO_HITS` abstention certificates from an explicit search slice (without requiring `g.searches` mutation).
+pub fn format_memory_absent_from_searches(g: &OntologyGraph, searches: &[SearchLog]) -> String {
+    let zeros: Vec<&SearchLog> = searches.iter().filter(|s| s.hits == 0).collect();
     if zeros.is_empty() {
         return "ABSENT_CERTS (0 zero-hit searches recorded)\n".into();
     }
@@ -2592,6 +2827,20 @@ pub fn format_memory_absent(g: &OntologyGraph) -> String {
     out
 }
 
+/// Format recorded `ZERO_HITS` abstention certificates from `g.searches`.
+pub fn format_memory_absent(g: &OntologyGraph) -> String {
+    format_memory_absent_from_searches(g, &g.searches)
+}
+
+fn has_word_boundary_single_quote_close(mut it: std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    while let Some(ch) = it.next() {
+        if ch == '\'' && it.peek().is_none_or(|n| n.is_whitespace()) {
+            return true;
+        }
+    }
+    false
+}
+
 fn split_shell_words(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -2599,12 +2848,21 @@ fn split_shell_words(line: &str) -> Vec<String> {
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         if let Some(q) = quote {
-            if c == q { quote = None; }
-            else if c == '\\' && q == '"' {
+            if c == q {
+                if q == '\'' && chars.peek().is_some_and(|n| !n.is_whitespace()) {
+                    cur.push(c);
+                } else {
+                    quote = None;
+                }
+            } else if c == '\\' && q == '"' {
                 if let Some(n) = chars.next() { cur.push(n); }
-            } else { cur.push(c); }
-        } else if c == '\'' || c == '"' {
-            quote = Some(c);
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' {
+            quote = Some('"');
+        } else if c == '\'' && cur.is_empty() && has_word_boundary_single_quote_close(chars.clone()) {
+            quote = Some('\'');
         } else if c.is_whitespace() {
             if !cur.is_empty() { out.push(std::mem::take(&mut cur)); }
         } else {
@@ -2615,13 +2873,18 @@ fn split_shell_words(line: &str) -> Vec<String> {
     out
 }
 
-fn verify_quote_in_graph(g: &OntologyGraph, anchor_id: &str, quote: &str) -> (String, String, Option<String>) {
+fn verify_quote_in_graph(
+    g: &OntologyGraph,
+    anchor_id: &str,
+    quote: &str,
+    source: Option<&dyn SourceView>,
+) -> (String, String, Option<String>) {
     let needle = norm_ws_lower(quote);
     if needle.is_empty() {
         return ("UNVERIFIED".into(), String::new(), None);
     }
     if let Some(a) = resolve_anchor(g, anchor_id) {
-        if let Ok((txt, _)) = read_anchor_slice(&a.path) {
+        if let Some((txt, _)) = read_anchor_slice_with_source(a, source) {
             if norm_ws_lower(&txt).contains(&needle) {
                 return ("VERIFIED".into(), a.iso_date.clone(), None);
             }
@@ -2629,7 +2892,7 @@ fn verify_quote_in_graph(g: &OntologyGraph, anchor_id: &str, quote: &str) -> (St
     }
     for a in g.anchors.values() {
         if a.id == anchor_id { continue; }
-        if let Ok((txt, _)) = read_anchor_slice(&a.path) {
+        if let Some((txt, _)) = read_anchor_slice_with_source(a, source) {
             if norm_ws_lower(&txt).contains(&needle) {
                 return ("CONFLICT".into(), a.iso_date.clone(), Some(format!("{} ({})", a.id, a.iso_date)));
             }
@@ -3943,14 +4206,10 @@ fn compute_target_hash_with_source(
         (b, l)
     };
     let a = resolve_anchor(g, &base_aid)?;
-    let txt = if let Some(view) = source {
-        view.read(&a.id).ok()?
-    } else {
-        read_anchor_slice(&a.path).map(|(s, _)| s).ok()?
-    };
+    let (txt, base_lno) = read_anchor_slice_with_source(a, source)?;
     let h = if let Some(lno) = line_range_opt {
         let lines: Vec<&str> = txt.lines().collect();
-        let lo = lno.saturating_sub(1);
+        let lo = lno.saturating_sub(base_lno);
         let hi = (lo + 40).min(lines.len());
         fnv1a_12(&lines[lo.min(hi)..hi].join("\n"))
     } else {
@@ -4137,8 +4396,10 @@ pub fn compute_receipt_with_source(
     }
     let mut unaccounted: Vec<String> = Vec::new();
     let mut unaccounted_set: BTreeSet<String> = BTreeSet::new();
+    let is_memory_bank = g.meta.get("vault_kind").map(String::as_str) == Some("memory_bank")
+        || g.meta.contains_key("bank_root");
     let allow_host_git = explicit_repo.is_some()
-        || source.map(|v| v.host_root().is_some()).unwrap_or(true);
+        || (!is_memory_bank && source.map(|v| v.host_root().is_some()).unwrap_or(true));
     if allow_host_git {
     if let Some(repo_dir) = infer_repo_dir(g, explicit_repo) {
         let scope_prefix: Option<String> = g.meta.get("baseline_root").and_then(|br| {
@@ -6556,7 +6817,9 @@ pub fn dispatch_with_source(
                 .unwrap_or(600);
             let word_only = args[i..].iter().any(|a| a == "--word");
             let case_sens = args[i..].iter().any(|a| a == "--case");
-            let is_memory = g.anchors.values().any(|a| !a.iso_date.is_empty());
+            let is_memory = g.meta.get("vault_kind").map(String::as_str) == Some("memory_bank")
+                || g.meta.contains_key("bank_root")
+                || g.anchors.values().any(|a| !a.iso_date.is_empty());
             if q.is_empty() || q == "status" {
                 if args[i..].iter().any(|a| a == "--json") {
                     let mut r_args = vec!["query".into(), "receipt".into(), "--json".into()];
@@ -6564,12 +6827,32 @@ pub fn dispatch_with_source(
                         r_args.push("--repo".into());
                         r_args.push(w[1].clone());
                     }
-                    let _ = dispatch(g, &r_args)?;
+                    let _ = dispatch_with_source(g, &r_args, source, quiet)?;
                 } else {
-                    let _ = dispatch(g, &["status".into()])?;
-                    if dispatch(g, &["query".into(), "check".into()])? { dirty = true; }
+                    let _ = dispatch_with_source(g, &["status".into()], source, quiet)?;
+                    if dispatch_with_source(g, &["query".into(), "check".into()], source, quiet)? { dirty = true; }
                 }
+            } else if q == "receipt" {
+                let mut r_args = vec!["query".into(), "receipt".into()];
+                let mut k = i + 1;
+                while k < args.len() {
+                    if args[k] == "--repo" {
+                        if k + 1 >= args.len() {
+                            return Err("ask: --repo requires a directory path".into());
+                        }
+                        r_args.push("--repo".into());
+                        r_args.push(args[k + 1].clone());
+                        k += 2;
+                        continue;
+                    }
+                    r_args.push(args[k].clone());
+                    k += 1;
+                }
+                if dispatch_with_source(g, &r_args, source, quiet)? { dirty = true; }
             } else if matches!(q, "locks" | "files" | "symbols" | "timeline" | "latest" | "absent" | "checklist" | "assumptions" | "render" | "plan" | "diff" | "unused" | "research" | "draft" | "boundaries") {
+                if matches!(q, "timeline" | "absent") && !is_memory {
+                    return Err(format!("onto-oracle `ask {q}` is only available on memory-bank vaults"));
+                }
                 // Consume `--repo <dir>` if supplied on `ask <subcommand>` instead of leaking it as a filter/target (N13).
                 let mut sub_args: Vec<String> = Vec::new();
                 let mut k = i;
@@ -6586,7 +6869,7 @@ pub fn dispatch_with_source(
                 }
                 let mut qv = vec!["query".into()];
                 qv.extend(sub_args);
-                if dispatch(g, &qv)? { dirty = true; }
+                if dispatch_with_source(g, &qv, source, quiet)? { dirty = true; }
             } else if is_memory {
                 // Memory bank auto-route: user-only search first; if 0 hits, check all speakers so nothing is missed silently
                 let prev_len = g.searches.len();
@@ -7041,12 +7324,12 @@ pub fn dispatch_with_source(
                     _ => { j += 1; }
                 }
             }
-            cmd_show(g, aid, user_only, lines_spec)
+            cmd_show(g, aid, user_only, lines_spec, source)
         }
         "verify" => {
             let aid = args.get(i).ok_or("verify requires <anchor_id> <quote>")?;
             let quote = args.get(i + 1).ok_or("verify requires <quote>")?;
-            let (st, dt, conflict) = verify_quote_in_graph(g, aid, quote);
+            let (st, dt, conflict) = verify_quote_in_graph(g, aid, quote, source);
             if let Some(other) = conflict {
                 println!("CONFLICT: quote not in {aid}; found in [{other}]");
             } else {
@@ -7094,11 +7377,17 @@ pub fn dispatch_with_source(
                 Ok((base_anchor, range_opt)) => {
                     let res = if let Some((start_lno, end_lno)) = range_opt {
                         if let Some(a) = resolve_anchor(g, &base_anchor) {
-                            if let Some(txt) = read_anchor_text(a, source) {
+                            if let Some((txt, base_lno)) = read_anchor_slice_with_source(a, source) {
                                 let lines_vec: Vec<&str> = txt.lines().collect();
-                                if start_lno <= lines_vec.len() && end_lno <= lines_vec.len() {
-                                    let start_idx = start_lno - 1;
-                                    let end_idx = end_lno - 1;
+                                let max_lno = if lines_vec.is_empty() { 0 } else { base_lno + lines_vec.len() - 1 };
+                                if !lines_vec.is_empty()
+                                    && start_lno >= base_lno
+                                    && end_lno >= base_lno
+                                    && start_lno <= max_lno
+                                    && end_lno <= max_lno
+                                {
+                                    let start_idx = start_lno - base_lno;
+                                    let end_idx = end_lno - base_lno;
                                     let low_m = must_match.to_lowercase();
                                     let chosen_idx = if !must_match.is_empty() {
                                         (start_idx..=end_idx)
@@ -7119,14 +7408,19 @@ pub fn dispatch_with_source(
                                         let hi = (end_idx + 8).min(lines_vec.len().saturating_sub(1));
                                         let hint = (lo..=hi)
                                             .find(|&k| lines_vec[k].to_lowercase().contains(&low_m))
-                                            .map(|k| format!(" (hint: matched at L{})", k + 1))
+                                            .map(|k| format!(" (hint: matched at L{})", base_lno + k))
                                             .unwrap_or_default();
                                         ("UNVERIFIED".into(), a.iso_date.clone(), Some(format!("--match {:?} not found on L{}{hint}", must_match, start_lno)))
                                     } else {
                                         ("UNVERIFIED".into(), a.iso_date.clone(), Some("blank line cannot be verified anchor".into()))
                                     }
                                 } else {
-                                    ("UNVERIFIED".into(), a.iso_date.clone(), None)
+                                    let msg = if lines_vec.is_empty() {
+                                        format!("anchor {} has no readable lines", a.id)
+                                    } else {
+                                        format!("line L{}..=L{} outside anchor {} slice L{}..=L{}", start_lno, end_lno, a.id, base_lno, max_lno)
+                                    };
+                                    ("UNVERIFIED".into(), String::new(), Some(msg))
                                 }
                             } else {
                                 ("UNVERIFIED".into(), String::new(), None)
@@ -7136,7 +7430,7 @@ pub fn dispatch_with_source(
                         }
                     } else if !quote.is_empty() && !base_anchor.is_empty() {
                         line_hash = fnv1a_12(&quote);
-                        verify_quote_in_graph(g, &base_anchor, &quote)
+                        verify_quote_in_graph(g, &base_anchor, &quote, source)
                     } else if !base_anchor.is_empty() {
                         if let Some(a) = resolve_anchor(g, &base_anchor) {
                             ("ANCHORED".into(), a.iso_date.clone(), None)

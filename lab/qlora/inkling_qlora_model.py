@@ -681,7 +681,7 @@ class InklingVarloopQLoRA(nn.Module):
         return raw
 
     def chunked_ce_loss(self, h: torch.Tensor, labels: torch.Tensor, chunk_size: int = 256) -> torch.Tensor:
-        """Memory-lean chunked cross-entropy over [T, 200058] with ignore_index=-100."""
+        """Memory-lean chunked cross-entropy over [T, 200058] with ignore_index=-100 (for eval/no_grad)."""
         # Predict position t+1 from hidden state at t
         h_shift = h[:-1]
         y_shift = labels[1:].to(h.device)
@@ -698,6 +698,42 @@ class InklingVarloopQLoRA(nn.Module):
             lg = self.logits_from_hidden(h_v[s:e])
             total_loss = total_loss + F.cross_entropy(lg, y_v[s:e], reduction="sum")
         return total_loss / n_valid
+
+    def chunked_ce_loss_backward(
+        self,
+        h: torch.Tensor,
+        labels: torch.Tensor,
+        scale: float = 1.0,
+        chunk_size: int = 128,
+    ) -> float:
+        """Exact chunked-backward cross-entropy (O(1) peak LM-head VRAM regardless of supervised length M).
+
+        Backpropagates each `[<=chunk_size, 200058]` logit chunk immediately into a detached `h_shift`
+        gradient buffer so PyTorch never holds multiple `[chunk, V]` graphs simultaneously, then runs
+        one single `h[:-1].backward(d_h)` through the LoRA backbone. Bit-equivalent to `loss.backward()`.
+        """
+        h_shift = h[:-1]
+        y_shift = labels[1:].to(h.device)
+        valid_idx = torch.nonzero(y_shift != -100, as_tuple=False).squeeze(-1)
+        n_valid = int(valid_idx.numel())
+        if n_valid == 0:
+            return 0.0
+
+        h_det = h_shift.detach().requires_grad_(True)
+        total_loss = 0.0
+        inv_denom = float(scale) / float(n_valid)
+        for s in range(0, n_valid, chunk_size):
+            e = min(n_valid, s + chunk_size)
+            idx_c = valid_idx[s:e]
+            lg = self.logits_from_hidden(h_det[idx_c])
+            loss_sum = F.cross_entropy(lg, y_shift[idx_c], reduction="sum")
+            total_loss += float(loss_sum.detach().item())
+            (loss_sum * inv_denom).backward()
+            del lg, loss_sum
+
+        if h_det.grad is not None:
+            h_shift.backward(h_det.grad)
+        return total_loss / float(n_valid)
 
     def lora_parameters(self) -> List[nn.Parameter]:
         return [p for p in self.parameters() if p.requires_grad]

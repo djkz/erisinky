@@ -16,20 +16,20 @@ use std::path::{Path, PathBuf};
 pub use native_graph::BoundaryCutReport;
 
 pub use engine::{
-    cmd_dsl, cmd_dsl_with_source, cmd_prove_in_dir, cmd_prove_quiet,
+    bank_fingerprint, cmd_dsl, cmd_dsl_with_source, cmd_prove_in_dir, cmd_prove_quiet,
     compute_boundary_cut_for_targets, compute_plan_slices, compute_plan_slices_with_source,
     compute_receipt, compute_receipt_with_source, date_cmd_to_string, dispatch, dispatch_with_source,
-    find_memory_to_string, format_boundary_cut, format_boundary_cut_bounded, format_memory_absent,
-    format_memory_timeline, format_plan_json, format_receipt_json, format_worker_packet,
-    format_worker_packet_with_counter, format_worker_packet_with_counter_and_source,
-    format_worker_packet_with_source, ingest_bank_to_string, ingest_code_from_source,
-    is_invalid_red_failure, is_raw_code_edge, refresh_working_anchors,
-    refresh_working_anchors_with_source, run_cli, show_anchor_to_string, IngestStats, PlanSlice,
-    ReceiptReport,
+    find_memory_readonly, find_memory_to_string, format_boundary_cut, format_boundary_cut_bounded,
+    format_memory_absent, format_memory_absent_from_searches, format_memory_timeline, format_plan_json,
+    format_receipt_json, format_worker_packet, format_worker_packet_with_counter,
+    format_worker_packet_with_counter_and_source, format_worker_packet_with_source, ingest_bank_to_string,
+    ingest_code_from_source, is_invalid_red_failure, is_raw_code_edge, refresh_working_anchors,
+    refresh_working_anchors_with_source, run_cli, show_anchor_to_string, show_anchor_to_string_with_source,
+    IngestStats, PlanSlice, ReceiptReport,
 };
 pub use store::{Anchor, Edge, Node, OntologyGraph, SearchLog, VaultLock};
 
-/// Read-only view over a workspace (host filesystem, Docker container, or in-memory fixture).
+/// Read-only view over a workspace (host filesystem, Docker container, memory bank, or in-memory fixture).
 pub trait SourceView {
     /// Deterministic list of relative file paths in the workspace.
     fn manifest(&self) -> Result<Vec<String>, String>;
@@ -39,9 +39,85 @@ pub trait SourceView {
     fn root_label(&self) -> String {
         String::new()
     }
-    /// Local host filesystem root when backed by local disk (`None` for remote/in-memory views).
+    /// Local host filesystem root when backed by local disk (`None` for remote/in-memory/mounted views).
     fn host_root(&self) -> Option<&Path> {
         None
+    }
+    /// Read an anchor's text along with its 1-based starting line number (`base_lno`).
+    /// For normal code files, `base_lno` is `1`. For sliced memory-bank episode anchors (`slab.txt#L<a>-<b>`),
+    /// returns ONLY the slice lines and `base_lno = a`.
+    fn read_anchor_slice(&self, anchor: &Anchor) -> Result<(String, usize), String> {
+        self.read(&anchor.id).map(|s| (s, 1))
+    }
+}
+
+/// Read-only mounted [`SourceView`] over a canonicalized memory-bank directory (`bank_dir`).
+///
+/// Enforces canonical containment inside `bank_dir` on every read, restricts sliced episode anchors
+/// (`#L<a>-<b>`) strictly to their slice, and returns `host_root() == None` so mounted-mode guards
+/// (disabling host `reprove`/`prove`/`mutate`/`git`) stay 100% active on memory-bank vaults.
+#[derive(Clone, Debug)]
+pub struct BankSourceView {
+    canonical_root: PathBuf,
+    anchors: BTreeMap<String, Anchor>,
+}
+
+impl BankSourceView {
+    pub fn new(bank_dir: &Path, graph: &OntologyGraph) -> Result<Self, String> {
+        let canonical_root = fs::canonicalize(bank_dir)
+            .map_err(|e| format!("canonicalize bank_dir {}: {e}", bank_dir.display()))?;
+        if !canonical_root.is_dir() {
+            return Err(format!("bank_dir is not a directory: {}", bank_dir.display()));
+        }
+        Ok(Self {
+            canonical_root,
+            anchors: graph.anchors.clone(),
+        })
+    }
+
+    pub fn canonical_root(&self) -> &Path {
+        &self.canonical_root
+    }
+
+    fn read_contained_anchor(&self, anchor: &Anchor) -> Result<(String, usize), String> {
+        let raw_file = Path::new(engine::anchor_file_path(&anchor.path));
+        let canon = fs::canonicalize(raw_file)
+            .map_err(|e| format!("read anchor {}: {e}", anchor.id))?;
+        if !canon.starts_with(&self.canonical_root) || !canon.is_file() {
+            return Err(format!(
+                "anchor {} path escapes bank_dir {}",
+                anchor.id,
+                self.canonical_root.display()
+            ));
+        }
+        engine::read_anchor_slice_from_canon(&canon, &anchor.path)
+            .map_err(|e| format!("read anchor {}: {e}", anchor.id))
+    }
+}
+
+impl SourceView for BankSourceView {
+    fn manifest(&self) -> Result<Vec<String>, String> {
+        Ok(self.anchors.keys().cloned().collect())
+    }
+
+    fn read(&self, rel_path: &str) -> Result<String, String> {
+        let anchor = self
+            .anchors
+            .get(rel_path)
+            .ok_or_else(|| format!("episode anchor not found in bank: {rel_path}"))?;
+        self.read_contained_anchor(anchor).map(|(txt, _)| txt)
+    }
+
+    fn root_label(&self) -> String {
+        self.canonical_root.to_string_lossy().to_string()
+    }
+
+    fn host_root(&self) -> Option<&Path> {
+        None
+    }
+
+    fn read_anchor_slice(&self, anchor: &Anchor) -> Result<(String, usize), String> {
+        self.read_contained_anchor(anchor)
     }
 }
 
@@ -275,9 +351,22 @@ impl Oracle {
         ingest_bank_to_string(&mut self.graph, bank_dir)
     }
 
-    /// True when this vault holds dated memory-bank episodes (`!iso_date.is_empty()`).
+    /// True when this vault is a memory-bank vault (explicit `vault_kind`/`bank_root` metadata,
+    /// including undated banks, or legacy dated episode anchors).
     pub fn is_memory_bank(&self) -> bool {
-        self.graph.anchors.values().any(|a| !a.iso_date.is_empty())
+        self.graph.meta.get("vault_kind").map(String::as_str) == Some("memory_bank")
+            || self.graph.meta.contains_key("bank_root")
+            || self.graph.anchors.values().any(|a| !a.iso_date.is_empty())
+    }
+
+    /// Canonical memory-bank root recorded when this vault was ingested from a bank.
+    pub fn bank_root(&self) -> Option<&str> {
+        self.graph.meta.get("bank_root").map(String::as_str)
+    }
+
+    /// Content+path fingerprint recorded when this vault was ingested from a bank.
+    pub fn bank_fingerprint(&self) -> Option<&str> {
+        self.graph.meta.get("bank_fingerprint").map(String::as_str)
     }
 
     /// Search memory/code anchors with literal OR-pipe keywords (user-only first with all-speaker fallback).
@@ -291,6 +380,18 @@ impl Oracle {
         find_memory_to_string(&mut self.graph, query, user_only, word_only, case_sensitive)
     }
 
+    /// Pure, read-only memory search returning `(rendered_output, search_logs)` without mutating `self.graph`.
+    pub fn ask_memory_find_readonly(
+        &self,
+        query: &str,
+        user_only: bool,
+        word_only: bool,
+        case_sensitive: bool,
+        source: Option<&dyn SourceView>,
+    ) -> (String, Vec<SearchLog>) {
+        find_memory_readonly(&self.graph, query, user_only, word_only, case_sensitive, source)
+    }
+
     /// Render a dated episode or file anchor by ID (`--user-only` optional, optional `a:b` line range).
     pub fn ask_show(
         &self,
@@ -299,6 +400,17 @@ impl Oracle {
         lines_spec: Option<&str>,
     ) -> Result<String, String> {
         show_anchor_to_string(&self.graph, anchor_id, user_only, lines_spec)
+    }
+
+    /// Render an anchor strictly through an explicit [`SourceView`] (never bypassing to host disk).
+    pub fn ask_show_with_source(
+        &self,
+        anchor_id: &str,
+        user_only: bool,
+        lines_spec: Option<&str>,
+        source: &dyn SourceView,
+    ) -> Result<String, String> {
+        show_anchor_to_string_with_source(&self.graph, anchor_id, user_only, lines_spec, Some(source))
     }
 
     /// Deterministic Gregorian calendar math (`delta` or `resolve`) backed by the Lean-4-verified `calendar` module.
@@ -311,9 +423,14 @@ impl Oracle {
         format_memory_timeline(&self.graph)
     }
 
-    /// Recorded `ZERO_HITS` abstention certificates.
+    /// Recorded `ZERO_HITS` abstention certificates from `self.graph.searches`.
     pub fn ask_memory_absent(&self) -> String {
         format_memory_absent(&self.graph)
+    }
+
+    /// Format `ZERO_HITS` abstention certificates from an explicit volatile session search slice.
+    pub fn ask_memory_absent_with_searches(&self, searches: &[SearchLog]) -> String {
+        format_memory_absent_from_searches(&self.graph, searches)
     }
 
     pub fn init(&mut self, root: &Path) -> Result<IngestStats, String> {
@@ -701,7 +818,17 @@ mod tests {
         assert_eq!(r.verdict, "TAINTED", "deleted in-memory file must go STALE, never fall back to host disk");
         assert!(r.taints.iter().any(|t| t == "stale:inv1"));
 
-        // `?find("ghost")` through MemorySourceView must also see 0 hits (never read host_file).
+        // `?find("ghost")` through MemorySourceView must never read `host_file`, and because `ghost.py`
+        // is unreadable it must suppress recording a false `ZERO_HITS` certificate (P0-12).
+        oracle.note_with_source("?find(\"ghost\")", &mem).unwrap();
+        assert!(
+            oracle.graph().searches.is_empty(),
+            "unreadable anchor must suppress false ZERO_HITS certificate (and never read host_file): {:?}",
+            oracle.graph().searches
+        );
+        // Once refreshed with a readable file (pruning deleted ghost.py), `?find("ghost")` cleanly records 0 hits.
+        mem.insert("other.py", "def other():\n    return 1\n");
+        oracle.refresh(&mem, 1).unwrap();
         oracle.note_with_source("?find(\"ghost\")", &mem).unwrap();
         assert_eq!(oracle.graph().searches.last().unwrap().hits, 0);
 
@@ -1877,5 +2004,304 @@ mod tests {
             "P1-14: Adapter().ping() MUST mark Adapter::ping as tested (upgrading ambiguous edge): {:?}",
             cut_py.untested_public_entries
         );
+    }
+
+    #[test]
+    fn track_b_p0_11_p0_12_p1_3_p1_4_memory_bank_security_and_isolation() {
+        let base = std::env::temp_dir().join(format!("onto_track_b_core_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bank_a = base.join("bank_a");
+        let slabs_a = bank_a.join("v1/slabs");
+        let outside = base.join("outside_secret.txt");
+        fs::create_dir_all(&slabs_a).unwrap();
+        fs::write(&outside, "=== leaked_ep (2023-02-02) ===\nuser: TOP_SECRET_OUTSIDE_BANK\n").unwrap();
+        fs::write(
+            slabs_a.join("slab1.txt"),
+            "=== ep_a (2023-01-10T09:00) ===\n\
+             [2023/01/10 (Tue) 09:00] user: I bought a red bicycle.\n\
+             assistant: Nice bike!\n\
+             === ep_b (2023-01-20T11:00) ===\n\
+             [2023/01/20 (Fri) 11:00] user: I adopted a golden retriever.\n\
+             assistant: Cute dog!\n",
+        )
+        .unwrap();
+
+        // 1. P0-11: Symlink escaping bank_dir MUST be rejected/skipped on bank ingest!
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, slabs_a.join("escape_link.txt")).unwrap();
+        }
+        let mut oracle = Oracle::new();
+        let summary = oracle.init_bank(&bank_a).unwrap();
+        assert!(summary.contains("INGESTED 2 episodes"), "{summary}");
+        assert!(
+            !oracle.graph().anchors.contains_key("leaked_ep"),
+            "P0-11: escaping symlink was ingested into bank anchors: {:?}",
+            oracle.graph().anchors.keys().collect::<Vec<_>>()
+        );
+
+        // 2. P0-12: Line-note verification on sliced episode anchors (`#L<a>-<b>`) MUST reject out-of-slice lines
+        //    and NEVER attribute ep_a's line to ep_b (or stamp ep_b's date on it)!
+        let bank_view = BankSourceView::new(&bank_a, oracle.graph()).unwrap();
+        oracle
+            .note_with_source(
+                "@ok_a = event(\"red bicycle\", ep_a:L2)\n\
+                 @ok_b = event(\"golden retriever\", ep_b:L5)\n\
+                 @cross_b = event(\"wrong episode line\", ep_b:L2)\n\
+                 @cross_a = event(\"wrong episode line\", ep_a:L5)",
+                &bank_view,
+            )
+            .unwrap();
+        assert_eq!(oracle.graph().nodes["ok_a"].status, "ANCHORED_LINE");
+        assert_eq!(oracle.graph().nodes["ok_a"].date, "2023-01-10");
+        assert_eq!(oracle.graph().nodes["ok_b"].status, "ANCHORED_LINE");
+        assert_eq!(oracle.graph().nodes["ok_b"].date, "2023-01-20");
+        assert_eq!(
+            oracle.graph().nodes["cross_b"].status, "UNVERIFIED",
+            "ep_b:L2 lies in ep_a's slice (L1..=3) and MUST be rejected as UNVERIFIED"
+        );
+        assert_eq!(
+            oracle.graph().nodes["cross_b"].date, "",
+            "rejected out-of-slice line must NOT inherit ep_b's date"
+        );
+        assert_eq!(
+            oracle.graph().nodes["cross_a"].status, "UNVERIFIED",
+            "ep_a:L5 lies in ep_b's slice (L4..=6) and MUST be rejected as UNVERIFIED"
+        );
+        // Valid slice anchors stay fresh under refresh_working_anchors_with_source(&bank_view);
+        // rejected out-of-slice notes remain UNVERIFIED (zero hashes -> never falsely validated).
+        let (_, staled) = oracle.refresh_anchors(Some(&bank_view));
+        assert_eq!(staled, 0, "valid episode slice anchors must not go stale");
+        assert_eq!(oracle.graph().nodes["ok_a"].status, "ANCHORED_LINE");
+        assert_eq!(oracle.graph().nodes["ok_b"].status, "ANCHORED_LINE");
+        assert_eq!(oracle.graph().nodes["cross_a"].status, "UNVERIFIED");
+        assert_eq!(oracle.graph().nodes["cross_b"].status, "UNVERIFIED");
+
+        // 3. P0-11: BankSourceView keeps mounted-mode replay guard active (host ?reprove MUST fail)!
+        oracle
+            .graph_mut()
+            .meta
+            .insert("proof_cmd:p1".into(), "echo SHOULD_NEVER_RUN".into());
+        oracle
+            .graph_mut()
+            .meta
+            .insert("proof_mode:p1".into(), "cmd".into());
+        let reprove_err = oracle
+            .note_with_source("?reprove(p1)", &bank_view)
+            .unwrap_err();
+        assert!(
+            reprove_err.contains("disabled on mounted SourceView"),
+            "P0-11: memory note must block host ?reprove under BankSourceView: {reprove_err}"
+        );
+
+        // 4. P1-3: ask_memory_find_readonly MUST NOT mutate g.searches, while ask_memory_absent_with_searches reads session logs!
+        assert!(oracle.graph().searches.is_empty());
+        let (miss_out, miss_logs) =
+            oracle.ask_memory_find_readonly("submarine|spaceship", true, false, false, Some(&bank_view));
+        assert!(miss_out.contains("ZERO_HITS"), "{miss_out}");
+        assert!(
+            oracle.graph().searches.is_empty(),
+            "P1-3: readonly find MUST NOT mutate graph.searches: {:?}",
+            oracle.graph().searches
+        );
+        let absent_out = oracle.ask_memory_absent_with_searches(&miss_logs);
+        assert!(absent_out.contains("ZERO_HITS"), "{absent_out}");
+
+        // 5. P0-12: Unreadable anchor in find MUST suppress ZERO_HITS and emit INCOMPLETE_SCAN!
+        let mut broken = oracle.clone();
+        broken.graph_mut().anchors.insert(
+            "ep_missing".into(),
+            Anchor {
+                id: "ep_missing".into(),
+                raw_date: "2023-01-25".into(),
+                iso_date: "2023-01-25".into(),
+                path: base.join("does_not_exist.txt").to_string_lossy().to_string(),
+            },
+        );
+        let (inc_out, inc_logs) =
+            broken.ask_memory_find_readonly("submarine", true, false, false, None);
+        assert!(inc_out.contains("INCOMPLETE_SCAN"), "{inc_out}");
+        assert!(
+            !inc_out.contains("ZERO_HITS (0 hits"),
+            "P0-12: unreadable anchor MUST suppress ZERO_HITS certificate: {inc_out}"
+        );
+        assert!(
+            inc_logs.iter().all(|s| s.hits > 0),
+            "P0-12: unreadable anchor MUST NOT produce a 0-hit SearchLog: {inc_logs:?}"
+        );
+
+        // 6. P1-4 & P0-12: Undated memory bank recognized via metadata; switching bank A -> B produces distinct
+        //    fingerprint and clears bank A's anchors/notes; code refresh never retains stale bank anchors!
+        let bank_undated = base.join("bank_undated");
+        fs::create_dir_all(&bank_undated).unwrap();
+        fs::write(
+            bank_undated.join("note1.txt"),
+            "=== undated_ep ===\nuser: Just an undated note.\n",
+        )
+        .unwrap();
+        let fp_a = bank_fingerprint(&bank_a).unwrap();
+        let fp_u = bank_fingerprint(&bank_undated).unwrap();
+        assert_ne!(fp_a, fp_u, "distinct banks must produce distinct bank fingerprints");
+
+        oracle.init_bank(&bank_undated).unwrap();
+        assert!(
+            oracle.is_memory_bank(),
+            "P1-4: undated memory bank must still report is_memory_bank() == true"
+        );
+        assert!(oracle.graph().anchors.contains_key("undated_ep"));
+        assert!(!oracle.graph().anchors.contains_key("ep_a"), "bank A anchor must be cleared on switch");
+        assert!(!oracle.graph().nodes.contains_key("ok_a"), "bank A notes must be cleared on switch");
+
+        let mut code_src = MemorySourceView::new("mem://code");
+        code_src.insert("lib.rs", "pub fn f() -> i32 { 1 }\n");
+        oracle.init_from_source(&code_src).unwrap();
+        assert!(!oracle.is_memory_bank(), "code refresh must clear memory_bank mode");
+        assert!(!oracle.graph().anchors.contains_key("undated_ep"), "code refresh must never retain bank anchors");
+        assert!(oracle.graph().anchors.contains_key("lib.rs"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn track_b_reaudit_closures_native_dispatch_fingerprint_and_truncated_slice() {
+        let base = std::env::temp_dir().join(format!("onto_track_b_reaudit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // (a) Native CLI `ask timeline` and `ask absent` MUST fail on code vaults, and succeed on memory-bank vaults.
+        let code_dir = base.join("code_repo");
+        fs::create_dir_all(&code_dir).unwrap();
+        fs::write(code_dir.join("lib.rs"), "pub fn compute() -> i32 { 42 }\n").unwrap();
+        let mut g_code = OntologyGraph::default();
+        dispatch(&mut g_code, &["init".into(), code_dir.to_string_lossy().to_string()]).unwrap();
+        let err_tl = dispatch(&mut g_code, &["ask".into(), "timeline".into()]).unwrap_err();
+        assert!(
+            err_tl.contains("only available on memory-bank vaults"),
+            "P0-11: native ask timeline on code vault must fail: {err_tl}"
+        );
+        let err_ab = dispatch(&mut g_code, &["ask".into(), "absent".into()]).unwrap_err();
+        assert!(
+            err_ab.contains("only available on memory-bank vaults"),
+            "P0-11: native ask absent on code vault must fail: {err_ab}"
+        );
+
+        // (b) Native CLI `ask receipt --json` on a memory bank MUST dispatch to receipt (NOT memory keyword search for "receipt"!).
+        let bank_dir = base.join("bank_same_root");
+        let slabs_dir = bank_dir.join("v1/slabs");
+        fs::create_dir_all(&slabs_dir).unwrap();
+        let slab_path = slabs_dir.join("slab1.txt");
+        fs::write(
+            &slab_path,
+            "=== ep_1 (2023-03-01) ===\n\
+             user: I saved the grocery receipt in a folder.\n\
+             assistant: Noted!\n\
+             === ep_2 (2023-03-05) ===\n\
+             user: I booked a flight to Kyoto.\n\
+             assistant: Have fun!\n",
+        )
+        .unwrap();
+        let mut g_bank = OntologyGraph::default();
+        dispatch(&mut g_bank, &["init".into(), bank_dir.to_string_lossy().to_string()]).unwrap();
+        dispatch(&mut g_bank, &["ask".into(), "timeline".into()]).unwrap();
+        dispatch(&mut g_bank, &["ask".into(), "absent".into()]).unwrap();
+        dispatch(
+            &mut g_bank,
+            &["note".into(), "@e1 = event(\"grocery receipt\", ep_1:L2)\n@e2 = event(\"Kyoto flight\", ep_2:L5)\n@e1 -before-> @e2".into()],
+        )
+        .unwrap();
+        assert!(g_bank.searches.is_empty());
+        // If `ask receipt --json` fell through to the memory-bank keyword fallback, `cmd_find` would append to `g_bank.searches`!
+        dispatch(&mut g_bank, &["ask".into(), "receipt".into(), "--json".into()]).unwrap();
+        assert!(
+            g_bank.searches.is_empty(),
+            "P0-11: native `ask receipt --json` must dispatch to receipt, NOT memory keyword search: {:?}",
+            g_bank.searches
+        );
+        let receipt_json = format_receipt_json(&g_bank, &compute_receipt(&g_bank, None), 0, 0);
+        assert!(receipt_json.starts_with("{\"schema_version\":1,\"oracle_version\":\"0.12.1\","));
+        assert!(receipt_json.contains("\"verdict\":\"UNKNOWN\""));
+
+        // (c) P0-12: Changing bank contents at the SAME `bank_root` MUST clear old nodes, edges, and searches on re-ingest
+        //     (while re-ingesting identical contents at the same `bank_root` preserves them).
+        g_bank.searches.push(SearchLog { query: "old_term".into(), hits: 0 });
+        let fp_before = g_bank.meta.get("bank_fingerprint").cloned().unwrap();
+        // Same root + identical content -> preserves memory nodes/edges/searches.
+        ingest_bank_to_string(&mut g_bank, &bank_dir).unwrap();
+        assert!(g_bank.nodes.contains_key("e1"));
+        assert_eq!(g_bank.edges.len(), 1);
+        assert_eq!(g_bank.searches.len(), 1);
+
+        // Now modify bank content at the SAME directory path!
+        fs::write(
+            &slab_path,
+            "=== ep_1 (2023-03-01) ===\n\
+             user: Replaced bank content completely.\n\
+             assistant: Understood.\n\
+             === ep_2 (2023-03-05) ===\n\
+             user: Second episode with fresh content.\n\
+             assistant: Great.\n",
+        )
+        .unwrap();
+        ingest_bank_to_string(&mut g_bank, &bank_dir).unwrap();
+        let fp_after = g_bank.meta.get("bank_fingerprint").cloned().unwrap();
+        assert_ne!(fp_before, fp_after, "modified content at same root must change bank_fingerprint");
+        assert!(
+            g_bank.nodes.is_empty(),
+            "P0-12: modified bank at same root must clear old nodes: {:?}",
+            g_bank.nodes
+        );
+        assert!(
+            g_bank.edges.is_empty(),
+            "P0-12: modified bank at same root must clear old edges: {:?}",
+            g_bank.edges
+        );
+        assert!(
+            g_bank.searches.is_empty(),
+            "P0-12: modified bank at same root must clear old searches: {:?}",
+            g_bank.searches
+        );
+
+        // (d) P0-12: Truncating a slab past an indexed episode's `#L<a>-<b>` range MUST cause
+        //     `find_memory_readonly` (both BankSourceView and host path) to report `INCOMPLETE_SCAN`
+        //     and suppress `ZERO_HITS` + 0-hit SearchLogs!
+        let bank_view = BankSourceView::new(&bank_dir, &g_bank).unwrap();
+        // Truncate slab1.txt to only ep_1's 3 lines so ep_2 (`#L4-6`) is completely out of bounds!
+        fs::write(
+            &slab_path,
+            "=== ep_1 (2023-03-01) ===\n\
+             user: Replaced bank content completely.\n\
+             assistant: Understood.\n",
+        )
+        .unwrap();
+        let (out_view, logs_view) =
+            find_memory_readonly(&g_bank, "nonexistent_term_xyz", true, false, false, Some(&bank_view));
+        assert!(
+            out_view.contains("INCOMPLETE_SCAN"),
+            "P0-12 (BankSourceView): truncated slab must report INCOMPLETE_SCAN: {out_view}"
+        );
+        assert!(
+            !out_view.contains("ZERO_HITS (0 hits"),
+            "P0-12 (BankSourceView): truncated slab must suppress ZERO_HITS: {out_view}"
+        );
+        assert!(
+            logs_view.iter().all(|s| s.hits > 0),
+            "P0-12 (BankSourceView): truncated slab must not record 0-hit SearchLog: {logs_view:?}"
+        );
+
+        let (out_host, logs_host) =
+            find_memory_readonly(&g_bank, "nonexistent_term_xyz", true, false, false, None);
+        assert!(
+            out_host.contains("INCOMPLETE_SCAN"),
+            "P0-12 (host): truncated slab must report INCOMPLETE_SCAN: {out_host}"
+        );
+        assert!(
+            !out_host.contains("ZERO_HITS (0 hits"),
+            "P0-12 (host): truncated slab must suppress ZERO_HITS: {out_host}"
+        );
+        assert!(
+            logs_host.iter().all(|s| s.hits > 0),
+            "P0-12 (host): truncated slab must not record 0-hit SearchLog: {logs_host:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
