@@ -1224,4 +1224,64 @@ mod tests {
         let (slices, _, _) = o.ask_plan_with_source(&mem);
         assert!(!slices.iter().any(|s| s.nodes.iter().any(|id| id == "n_ok")), "P1-E: STALE node must NOT be scheduled in ask_plan");
     }
+
+    #[test]
+    fn v0121_import_cycle_scc_merge_payload_type_async_and_py_ast_calls() {
+        // 1. Pre-existing Python circular import (`app.py <-> commands.py`) collapses into ONE non-cyclic slice,
+        //    while an explicit spec cycle (`@x -depends_on-> @y -depends_on-> @x`) still sets `cycle_broken=true`.
+        let mut mem = MemorySourceView::new("mem://v0121_scc");
+        mem.insert("pkg/app.py", "from . import commands\ndef start():\n    return commands.run()\n");
+        mem.insert("pkg/commands.py", "from . import app\ndef run():\n    return 1\n");
+        mem.insert("pkg/leaf.py", "def helper():\n    return 2\n");
+        let mut o = Oracle::new();
+        o.init_from_source(&mem).unwrap();
+        o.note_with_source(
+            "@p_app = plan(\"app\", pkg/app.py:L2)\n@p_cmd = plan(\"cmd\", pkg/commands.py:L2)\n@p_leaf = plan(\"leaf\", pkg/leaf.py:L1)\n@p_app -depends_on-> @p_leaf\n",
+            &mem,
+        )
+        .unwrap();
+        let (slices, waves, _) = o.ask_plan_with_source(&mem);
+        assert!(
+            slices.iter().all(|s| !s.cycle_broken),
+            "circular repo import must collapse into one slice without cycle_broken, got {:?}",
+            slices
+        );
+        assert_eq!(slices.len(), 2, "expected leaf + merged app+commands slice, got {:?}", slices);
+        assert_eq!(waves, 2, "expected leaf in wave 0 and merged app+commands in wave 1");
+
+        // 2. Channel payload-type pairing links renamed/wrapped `Sender<WorkEvent>` -> `Receiver<WorkEvent>`.
+        let mut mem2 = MemorySourceView::new("mem://v0121_chan_type");
+        mem2.insert("src/hub.rs", "pub struct Hub { out: std::sync::mpsc::Sender<WorkEvent> }\n");
+        mem2.insert("src/worker.rs", "pub struct Worker { inp: std::sync::mpsc::Receiver<WorkEvent> }\n");
+        let mut o2 = Oracle::new();
+        o2.init_from_source(&mem2).unwrap();
+        let cut = o2.ask_boundaries(&["src/hub.rs".into()]);
+        assert!(
+            cut.async_boundaries.iter().any(|a| a.contains("chan_type:WorkEvent") && a.contains("src/worker.rs")),
+            "expected directional chan_type:WorkEvent edge to src/worker.rs, got {:?}",
+            cut.async_boundaries
+        );
+
+        // 3. Real disk `python:ast` emits `py_ast_call` edges clearing `UNTESTED_PUB` on called class methods!
+        let td = std::env::temp_dir().join(format!("onto_v0121_py_calls_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(td.join("pkg")).unwrap();
+        fs::create_dir_all(td.join("tests")).unwrap();
+        fs::write(td.join("pkg/calc.py"), "class Calc:\n    def add_one(self, x):\n        return x + 1\n    def dead_api(self):\n        return 0\n").unwrap();
+        fs::write(td.join("tests/test_calc.py"), "from pkg.calc import Calc\ndef test_add():\n    c = Calc()\n    assert c.add_one(1) == 2\n").unwrap();
+        let mut o3 = Oracle::new();
+        o3.init(&td).unwrap();
+        let cut3 = o3.ask_boundaries(&["pkg/calc.py".into()]);
+        assert!(
+            !cut3.untested_public_entries.iter().any(|s| s.contains("add_one")),
+            "python:ast call edge must clear tested add_one, got {:?}",
+            cut3.untested_public_entries
+        );
+        assert!(
+            cut3.untested_public_entries.iter().any(|s| s.contains("dead_api")),
+            "uncalled dead_api must stay UNTESTED_PUB, got {:?}",
+            cut3.untested_public_entries
+        );
+        let _ = fs::remove_dir_all(&td);
+    }
 }

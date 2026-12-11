@@ -323,6 +323,10 @@ pub fn extract_async_interactions(ext: &str, txt: &str) -> Vec<(String, String, 
             }
         }
 
+        // 2b. Channel payload-type endpoints (`Sender<DomainType>` <-> `Receiver<DomainType>`, `chan<- T` <-> `<-chan T`, `Queue[T]`)
+        //     Links producer & consumer even across renamed `(tx, rx)` variables and wrapper structs!
+        extract_chan_payload_types(ext, t, lno, &snip, &mut out);
+
         // 3. Shared lock / Arc<Mutex> / Arc<RwLock> / atomic state access
         if ext == "rs" {
             if t.contains("Arc<Mutex<") || t.contains("Arc<RwLock<") || t.contains("Mutex::new(") || t.contains("RwLock::new(") {
@@ -364,6 +368,96 @@ pub fn extract_async_interactions(ext: &str, txt: &str) -> Vec<(String, String, 
         }
     }
     out
+}
+
+fn is_domain_payload_type(ty: &str) -> bool {
+    ty.len() >= 3
+        && ty.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && !matches!(
+            ty,
+            "String" | "Vec" | "Option" | "Result" | "Box" | "Arc" | "Rc" | "Value" | "Bytes"
+                | "PathBuf" | "Path" | "Any" | "Self" | "Error" | "Mutex" | "RwLock"
+                | "HashMap" | "BTreeMap" | "HashSet" | "BTreeSet" | "Duration" | "Instant"
+                | "None" | "True" | "False" | "Dict" | "List" | "Tuple" | "Set" | "Optional"
+        )
+}
+
+fn extract_angle_inner_type(s: &str) -> Option<String> {
+    let end = s.find(['>', ',', ' ', '\t', ')', ';'])?;
+    let inner = s[..end].trim().trim_start_matches('&').trim_start_matches("mut ").trim();
+    let last = inner.rsplit("::").next().unwrap_or(inner).trim();
+    if is_domain_payload_type(last) && last.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        Some(last.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_chan_payload_types(
+    ext: &str,
+    t: &str,
+    lno: usize,
+    snip: &str,
+    out: &mut Vec<(String, String, usize, String)>,
+) {
+    match ext {
+        "rs" => {
+            for pat in ["UnboundedSender<", "SyncSender<", "Sender<"] {
+                let mut rest = t;
+                while let Some(pos) = rest.find(pat) {
+                    let after = &rest[pos + pat.len()..];
+                    if let Some(ty) = extract_angle_inner_type(after) {
+                        out.push(("CHAN_TYPE_SEND".into(), format!("type:{ty}"), lno, snip.to_string()));
+                    }
+                    rest = after;
+                }
+            }
+            for pat in ["UnboundedReceiver<", "Receiver<"] {
+                let mut rest = t;
+                while let Some(pos) = rest.find(pat) {
+                    let after = &rest[pos + pat.len()..];
+                    if let Some(ty) = extract_angle_inner_type(after) {
+                        out.push(("CHAN_TYPE_RECV".into(), format!("type:{ty}"), lno, snip.to_string()));
+                    }
+                    rest = after;
+                }
+            }
+        }
+        "go" => {
+            for (pat, tag) in [("chan<- ", "CHAN_TYPE_SEND"), ("<-chan ", "CHAN_TYPE_RECV")] {
+                let mut rest = t;
+                while let Some(pos) = rest.find(pat) {
+                    let after = rest[pos + pat.len()..].trim_start().trim_start_matches('*');
+                    let last = after
+                        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+                        .next()
+                        .unwrap_or("")
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or("");
+                    if is_domain_payload_type(last) {
+                        out.push((tag.into(), format!("type:{last}"), lno, snip.to_string()));
+                    }
+                    rest = after;
+                }
+            }
+        }
+        "py" => {
+            for pat in ["Queue[", "SimpleQueue["] {
+                if let Some(pos) = t.find(pat) {
+                    let after = &t[pos + pat.len()..];
+                    if let Some(end) = after.find(']') {
+                        let ty = after[..end].trim().rsplit('.').next().unwrap_or("");
+                        if is_domain_payload_type(ty) && ty.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                            out.push(("CHAN_TYPE_SEND".into(), format!("type:{ty}"), lno, snip.to_string()));
+                            out.push(("CHAN_TYPE_RECV".into(), format!("type:{ty}"), lno, snip.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn extract_leading_ident(s: &str) -> Option<String> {
@@ -918,6 +1012,9 @@ for rel in rels:
     mod = rel[:-3].replace('/', '.')
     if mod.endswith('.__init__'): mod = mod[:-9]
     py_mod[mod] = rel
+parsed = []
+bare_syms = collections.defaultdict(list)
+file_imports = collections.defaultdict(set)
 for rel in rels:
     full = os.path.join(root, rel)
     try:
@@ -928,21 +1025,27 @@ for rel in rels:
     stem = os.path.splitext(os.path.basename(rel))[0]
     spref = rel[:-3] if stem_counts[stem] > 1 else stem
     rel_dir = os.path.dirname(rel)
+    parsed.append((rel, spref, tree))
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             pub = '1' if not node.name.startswith('_') else '0'
             kind = 'class' if isinstance(node, ast.ClassDef) else ('async_def' if isinstance(node, ast.AsyncFunctionDef) else 'def')
-            print(f"S\tsym:{spref}::{node.name}\t{rel}\t{node.lineno}\t{pub}\t{kind} {node.name}")
+            sid = f"sym:{spref}::{node.name}"
+            print(f"S\t{sid}\t{rel}\t{node.lineno}\t{pub}\t{kind} {node.name}")
+            bare_syms[node.name].append((rel, sid))
             if isinstance(node, ast.ClassDef):
                 for sub in node.body:
                     if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         spub = '1' if (pub == '1' and not sub.name.startswith('_')) else '0'
-                        print(f"S\tsym:{spref}::{node.name}::{sub.name}\t{rel}\t{sub.lineno}\t{spub}\tmethod {node.name}.{sub.name}")
+                        msid = f"sym:{spref}::{node.name}::{sub.name}"
+                        print(f"S\t{msid}\t{rel}\t{sub.lineno}\t{spub}\tmethod {node.name}.{sub.name}")
+                        bare_syms[sub.name].append((rel, msid))
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
                 dst = py_mod.get(a.name)
                 if dst and dst != rel:
+                    file_imports[rel].add(dst)
                     print(f"I\t{rel}\t{dst}\t{rel}:L{node.lineno}\tpy_ast")
         elif isinstance(node, ast.ImportFrom):
             dst = None
@@ -955,7 +1058,64 @@ for rel in rels:
             elif node.module:
                 dst = py_mod.get(node.module)
             if dst and dst != rel:
+                file_imports[rel].add(dst)
                 print(f"I\t{rel}\t{dst}\t{rel}:L{node.lineno}\tpy_ast")
+            elif node.level and node.level > 0 and not node.module:
+                base_parts = rel_dir.split('/') if rel_dir else []
+                up = max(0, len(base_parts) - (node.level - 1))
+                prefix = '.'.join(base_parts[:up])
+                for a in node.names:
+                    cand = (prefix + '.' + a.name) if prefix else a.name
+                    d2 = py_mod.get(cand)
+                    if d2 and d2 != rel:
+                        file_imports[rel].add(d2)
+                        print(f"I\t{rel}\t{d2}\t{rel}:L{node.lineno}\tpy_ast")
+
+# Pass 2: exact AST call edges (prefer same-class self.m(), same-file, imported-file, else unique bare target)
+seen_calls = set()
+def emit_calls(rel, src_sid, fn_node, cls_name, spref):
+    imps = file_imports.get(rel, set())
+    for sub in ast.walk(fn_node):
+        if not isinstance(sub, ast.Call): continue
+        callee = None
+        is_self = False
+        if isinstance(sub.func, ast.Name):
+            callee = sub.func.id
+        elif isinstance(sub.func, ast.Attribute):
+            callee = sub.func.attr
+            is_self = isinstance(sub.func.value, ast.Name) and sub.func.value.id == 'self'
+        if not callee or callee not in bare_syms: continue
+        cands = bare_syms[callee]
+        chosen = None
+        if is_self and cls_name:
+            want = f"sym:{spref}::{cls_name}::{callee}"
+            for r, sid in cands:
+                if sid == want:
+                    chosen = [sid]; break
+        if chosen is None:
+            same = [sid for r, sid in cands if r == rel]
+            if len(same) == 1:
+                chosen = same
+            else:
+                imp_hits = [sid for r, sid in cands if r in imps]
+                if len(imp_hits) == 1:
+                    chosen = imp_hits
+                elif len(cands) == 1:
+                    chosen = [cands[0][1]]
+        if chosen:
+            for dst_sid in chosen:
+                if dst_sid != src_sid and (src_sid, dst_sid) not in seen_calls:
+                    seen_calls.add((src_sid, dst_sid))
+                    print(f"C\t{src_sid}\t{rel}\t{dst_sid}\t{next((r for r, s in cands if s == dst_sid), rel)}\t{rel}:L{sub.lineno}")
+
+for rel, spref, tree in parsed:
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            emit_calls(rel, f"sym:{spref}::{node.name}", node, None, spref)
+        elif isinstance(node, ast.ClassDef):
+            for sub in node.body:
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    emit_calls(rel, f"sym:{spref}::{node.name}::{sub.name}", sub, node.name, spref)
 "#;
     let mut cmd = Command::new("python3");
     cmd.args(["-c", script, &root.to_string_lossy()]);
@@ -981,6 +1141,13 @@ for rel in rels:
         } else if p.first() == Some(&"I") && p.len() >= 5 {
             if existing_files.contains(p[1]) && existing_files.contains(p[2]) {
                 facts.import_edges.push((p[1].into(), p[2].into(), p[3].into(), p[4].into()));
+                added += 1;
+            }
+        } else if p.first() == Some(&"C") && p.len() >= 6 {
+            if existing_files.contains(p[2]) && existing_files.contains(p[4]) {
+                let src_id = canonicalize_adapter_sym_id(p[1], p[2], existing_files);
+                let dst_id = canonicalize_adapter_sym_id(p[3], p[4], existing_files);
+                facts.extra_edges.push((src_id, "calls".into(), dst_id, p[5].into(), "py_ast_call".into()));
                 added += 1;
             }
         }
@@ -1165,9 +1332,11 @@ for (const file of (parsed.fileNames || []).slice(0, 400)) {
 }
 
 /// Apply harvested native toolchain facts cleanly into `g` (deduplicating edges and promoting public symbols).
-pub fn merge_toolchain_facts(g: &mut OntologyGraph, facts: &ToolchainFacts) -> (usize, usize) {
+/// Returns `(merged_syms, merged_imports, merged_calls)`.
+pub fn merge_toolchain_facts(g: &mut OntologyGraph, facts: &ToolchainFacts) -> (usize, usize, usize) {
     let mut merged_syms = 0usize;
     let mut merged_imports = 0usize;
+    let mut merged_calls = 0usize;
     if facts.toolchains_used.is_empty() {
         g.meta.remove("native_toolchains");
     } else {
@@ -1225,6 +1394,9 @@ pub fn merge_toolchain_facts(g: &mut OntologyGraph, facts: &ToolchainFacts) -> (
     for (src, rel, dst, anchor, note) in &facts.extra_edges {
         let key = (src.clone(), rel.clone(), dst.clone());
         if existing_edges.insert(key.clone()) {
+            if key.1 == "calls" {
+                merged_calls += 1;
+            }
             g.edges.push(Edge {
                 src: key.0,
                 rel: key.1,
@@ -1234,7 +1406,7 @@ pub fn merge_toolchain_facts(g: &mut OntologyGraph, facts: &ToolchainFacts) -> (
             });
         }
     }
-    (merged_syms, merged_imports)
+    (merged_syms, merged_imports, merged_calls)
 }
 
 /// Compute scale-invariant graph cut around `core_files`:

@@ -1824,9 +1824,10 @@ fn ingest_code_entries(
     if let Some(root) = source.and_then(|v| v.host_root()).filter(|p| p.is_dir()) {
         let existing_files: BTreeSet<String> = entries.iter().map(|(_, rel, _, _)| rel.clone()).collect();
         let tc = crate::native_graph::harvest_native_toolchains(root, &existing_files);
-        let (merged_syms, merged_imports) = crate::native_graph::merge_toolchain_facts(g, &tc);
+        let (merged_syms, merged_imports, merged_calls) = crate::native_graph::merge_toolchain_facts(g, &tc);
         syms += merged_syms;
         import_edges += merged_imports;
+        call_edges += merged_calls;
     } else {
         g.meta.remove("native_toolchains");
         g.meta.remove("adapter_diagnostics");
@@ -1862,6 +1863,51 @@ fn ingest_code_entries(
     };
     let mut async_seen: HashSet<(String, String, String)> = HashSet::new();
     for (res, sites) in resource_sites {
+        // Directional channel payload-type pairing (`Sender<DomainType>` -> `Receiver<DomainType>` across renamed/wrapped endpoints).
+        if let Some(domain_ty) = res.strip_prefix("type:") {
+            let senders: BTreeSet<&str> = sites
+                .iter()
+                .filter(|(_, tag, _)| tag == "CHAN_TYPE_SEND")
+                .map(|(f, _, _)| f.as_str())
+                .collect();
+            let recvs: BTreeSet<&str> = sites
+                .iter()
+                .filter(|(_, tag, _)| tag == "CHAN_TYPE_RECV")
+                .map(|(f, _, _)| f.as_str())
+                .collect();
+            if senders.len() <= 8 && recvs.len() <= 8 {
+                for fa in &senders {
+                    for fb in &recvs {
+                        if fa == fb {
+                            continue;
+                        }
+                        let related = connected_files.contains(&(fa.to_string(), fb.to_string()))
+                            || Path::new(fa).parent() == Path::new(fb).parent();
+                        if !related {
+                            continue;
+                        }
+                        let lno = sites
+                            .iter()
+                            .find(|(f, tag, _)| f == fa && tag == "CHAN_TYPE_SEND")
+                            .map(|(_, _, l)| *l)
+                            .unwrap_or(1);
+                        let src_e = format!("file:{fa}");
+                        let dst_e = format!("file:{fb}");
+                        let note_e = format!("chan_type:{domain_ty}");
+                        if async_seen.insert((src_e.clone(), dst_e.clone(), note_e.clone())) {
+                            g.edges.push(Edge {
+                                src: src_e,
+                                rel: "async_boundary".into(),
+                                dst: dst_e,
+                                anchor: format!("{fa}:L{lno}"),
+                                note: note_e,
+                            });
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         let distinct_files: BTreeSet<&str> = sites.iter().map(|(f, _, _)| f.as_str()).collect();
         let mut emitted_cross = false;
         if !is_generic_local_res(&res) && distinct_files.len() >= 2 && distinct_files.len() <= 8 {
@@ -4166,6 +4212,116 @@ pub fn compute_plan_slices_with_source(
     let mut file_to_slice: HashMap<String, String> = HashMap::new();
     for (sk, flist) in &slice_files {
         for f in flist { file_to_slice.insert(f.clone(), sk.clone()); }
+    }
+    // Collapse pre-existing repo import-cycle SCCs (e.g., Python `app.py <-> commands.py`) into a single
+    // co-edited slice via Tarjan's SCC algorithm, so real repo circular imports NEVER spuriously set
+    // `cycle_broken = true` and abort Turn-0 plans (explicit spec `depends_on` cycles are still rejected!).
+    let mut imp_adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for sk in slice_files.keys() {
+        imp_adj.insert(sk.clone(), BTreeSet::new());
+    }
+    for e in &g.edges {
+        if e.rel == "imports" {
+            let src_f = e.src.strip_prefix("file:").unwrap_or(&e.src);
+            let dst_f = e.dst.strip_prefix("file:").unwrap_or(&e.dst);
+            if let (Some(src_sk), Some(dst_sk)) = (file_to_slice.get(src_f), file_to_slice.get(dst_f)) {
+                if src_sk != dst_sk {
+                    imp_adj.entry(src_sk.clone()).or_default().insert(dst_sk.clone());
+                }
+            }
+        }
+    }
+    let sccs = {
+        struct Tarjan<'a> {
+            adj: &'a BTreeMap<String, BTreeSet<String>>,
+            idx: usize,
+            index: HashMap<String, usize>,
+            lowlink: HashMap<String, usize>,
+            stack: Vec<String>,
+            on_stack: HashSet<String>,
+            out: Vec<Vec<String>>,
+        }
+        impl<'a> Tarjan<'a> {
+            fn visit(&mut self, v: &str) {
+                let v_idx = self.idx;
+                self.idx += 1;
+                self.index.insert(v.to_string(), v_idx);
+                self.lowlink.insert(v.to_string(), v_idx);
+                self.stack.push(v.to_string());
+                self.on_stack.insert(v.to_string());
+                if let Some(nbrs) = self.adj.get(v) {
+                    for w in nbrs {
+                        if !self.index.contains_key(w.as_str()) {
+                            self.visit(w);
+                            let wl = self.lowlink[w.as_str()];
+                            let vl = self.lowlink.get_mut(v).unwrap();
+                            if wl < *vl { *vl = wl; }
+                        } else if self.on_stack.contains(w.as_str()) {
+                            let wi = self.index[w.as_str()];
+                            let vl = self.lowlink.get_mut(v).unwrap();
+                            if wi < *vl { *vl = wi; }
+                        }
+                    }
+                }
+                if self.lowlink[v] == self.index[v] {
+                    let mut comp = Vec::new();
+                    while let Some(w) = self.stack.pop() {
+                        self.on_stack.remove(&w);
+                        let done = w == v;
+                        comp.push(w);
+                        if done { break; }
+                    }
+                    comp.sort();
+                    self.out.push(comp);
+                }
+            }
+        }
+        let mut t = Tarjan {
+            adj: &imp_adj,
+            idx: 0,
+            index: HashMap::new(),
+            lowlink: HashMap::new(),
+            stack: Vec::new(),
+            on_stack: HashSet::new(),
+            out: Vec::new(),
+        };
+        for k in imp_adj.keys() {
+            if !t.index.contains_key(k.as_str()) {
+                t.visit(k);
+            }
+        }
+        t.out
+    };
+    if sccs.iter().any(|c| c.len() >= 2) {
+        let mut merged_slices: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for comp in sccs {
+            if comp.len() == 1 {
+                let k = &comp[0];
+                if let Some(fl) = slice_files.get(k) {
+                    merged_slices.insert(k.clone(), fl.clone());
+                }
+            } else {
+                let all_test = comp.iter().all(|k| k.starts_with("zzz_test_"));
+                let clean_parts: Vec<&str> = comp.iter().map(|k| k.trim_start_matches("zzz_test_")).collect();
+                let merged_key = if all_test {
+                    format!("zzz_test_{}", clean_parts.join("+"))
+                } else {
+                    clean_parts.join("+")
+                };
+                let mut files = BTreeSet::new();
+                for k in &comp {
+                    if let Some(fl) = slice_files.get(k) {
+                        for f in fl { files.insert(f.clone()); }
+                    }
+                }
+                merged_slices.insert(merged_key, files.into_iter().collect());
+            }
+        }
+        slice_files = merged_slices;
+        file_to_slice.clear();
+        for (sk, flist) in &slice_files {
+            for f in flist { file_to_slice.insert(f.clone(), sk.clone()); }
+        }
     }
     let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut ro_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
