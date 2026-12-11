@@ -2348,8 +2348,11 @@ impl WaveSwapManager {
         elem_bytes: usize,
         buf_len: usize,
     ) -> Result<(), String> {
-        if elem_bytes == 0 || pages.is_empty() {
+        if pages.is_empty() {
             return Ok(());
+        }
+        if elem_bytes == 0 {
+            return Err(format!("{label} elem_bytes must be > 0"));
         }
         if n_slots == 0 {
             return Err(format!("{label} n_slots must be > 0"));
@@ -2386,7 +2389,10 @@ impl WaveSwapManager {
     ) -> Result<Duration, String> {
         let t0 = Instant::now();
         self.drain_done();
-        let swa_slot_pb = PagedKvPool::slot_page_bytes(kvb);
+        let swa_slot_pb = kvb
+            .checked_mul(2 * NKV * KV_BLK * HD)
+            .filter(|&v| v > 0)
+            .ok_or_else(|| "wave swap_out invalid kvb (0 or overflow)".to_string())?;
         let swa_bytes = swa_pages.len().checked_mul(N_SWA).and_then(|v| v.checked_mul(swa_slot_pb))
             .ok_or_else(|| "wave swap_out swa_bytes overflow".to_string())?;
         let cs_bytes = CS_SEQ_ELEMS * 2; // FP16 CS = 1.83 MiB
@@ -2498,7 +2504,10 @@ impl WaveSwapManager {
         let t0 = Instant::now();
         self.drain_done();
         let rec = self.records.get(&seq_id).ok_or_else(|| format!("seq {seq_id} not found in wave swap"))?;
-        let swa_slot_pb = PagedKvPool::slot_page_bytes(kvb);
+        let swa_slot_pb = kvb
+            .checked_mul(2 * NKV * KV_BLK * HD)
+            .filter(|&v| v > 0)
+            .ok_or_else(|| "wave swap_in invalid kvb (0 or overflow)".to_string())?;
         let swa_bytes = swa_pages.len().checked_mul(N_SWA).and_then(|v| v.checked_mul(swa_slot_pb))
             .ok_or_else(|| "wave swap_in swa_bytes overflow".to_string())?;
         let cs_bytes = CS_SEQ_ELEMS * 2;
@@ -4140,6 +4149,26 @@ impl<'a> Kv256kPool<'a> {
                 }
             }
 
+            // Pre-allocate summary pages BEFORE submitting GPU work or invoking taps callback so
+            // summary-pool exhaustion fails atomically without advancing GPU SWA/CS state.
+            let completed_end = new_pos / pt;
+            let mut pending_sum_jobs: Vec<(usize, u32)> = Vec::new();
+            for lp in first_page..completed_end {
+                if sess.sum_pages[lp] == u32::MAX {
+                    let spid = match self.alloc_sum_page() {
+                        Ok(s) => s,
+                        Err(e) => {
+                            for &(_, alloc_spid) in &pending_sum_jobs {
+                                self.free_sum_page(alloc_spid);
+                            }
+                            for pid in pinned_now { self.lru.unpin(pid); }
+                            return Err(e);
+                        }
+                    };
+                    pending_sum_jobs.push((lp, spid));
+                }
+            }
+
             // Compute Tiered-SWA old inner boundary and exact graduation list [old_inner_start .. new_inner_start)
             let old_inner_start = if cur_p0 == 0 {
                 0usize
@@ -4521,31 +4550,20 @@ impl<'a> Kv256kPool<'a> {
             }
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_ok(&cb, "kv256k_prefill_append_chunk");
 
-            if let (Some(cb_fn), Some(tb)) = (on_chunk_taps.as_deref_mut(), &chunk_taps_buf) {
-                cb_fn(tb, t, cur_p0);
-            }
-
-            // Summarize any full pages completed by this chunk
-            let completed_end = new_pos / pt;
-            for lp in first_page..completed_end {
-                if sess.sum_pages[lp] == u32::MAX {
-                    let spid = match self.alloc_sum_page() {
-                        Ok(s) => s,
-                        Err(e) => {
-                            for pid in pinned_now { self.lru.unpin(pid); }
-                            return Err(e);
-                        }
-                    };
-                    let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
-                    self.summarize_completed_page(hot_pid, spid, pt as u32);
-                    sess.sum_pages[lp] = spid;
-                }
+            // Summarize any full pages completed by this chunk (summary pages were pre-allocated above)
+            for (lp, spid) in pending_sum_jobs {
+                let hot_pid = self.lru.peek_hot(sess.logical_pages[lp]).unwrap();
+                self.summarize_completed_page(hot_pid, spid, pt as u32);
+                sess.sum_pages[lp] = spid;
             }
 
             for pid in pinned_now { self.lru.unpin(pid); }
             sess.pos = new_pos;
+            if let (Some(cb_fn), Some(tb)) = (on_chunk_taps.as_deref_mut(), &chunk_taps_buf) {
+                cb_fn(tb, t, cur_p0);
+            }
             off += t;
         }
         Ok(t0.elapsed())
@@ -4598,6 +4616,11 @@ impl<'a> Kv256kPool<'a> {
         let t = tree.n_nodes;
         if t == 0 || t > 8 {
             return Err(format!("verify_tokens requires 1 <= T <= 8, got {t}"));
+        }
+        if let Some(toks) = toks_opt {
+            if toks.len() != t {
+                return Err(format!("verify_tokens token length mismatch: got {}, expected tree.n_nodes={t}", toks.len()));
+            }
         }
         if !self.cfg.use_tiered_swa {
             return Err("verify_tokens requires use_tiered_swa = true".to_string());
@@ -5341,7 +5364,7 @@ impl<'a> Kv256kPool<'a> {
         self.encode_verify_body(&e, &prep, capture_taps);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "kv256k_verify_tree_tokens");
         let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
         Ok((self.read_verify_topk(toks.len()), gpu_ms))
     }
@@ -5384,7 +5407,7 @@ impl<'a> Kv256kPool<'a> {
         let mut commit_cs_slot = 0u32;
         let old_pos = sess.pos;
 
-        if n_acc > 0 {
+        let mut removed_pages = if n_acc > 0 {
             let cs_slot = match sess.cs_slot {
                 Some(cs) => cs,
                 None => {
@@ -5445,23 +5468,29 @@ impl<'a> Kv256kPool<'a> {
                 }
             }
 
-            // Free any unused speculative spill full-KV page past (new_pos - 1) / pt
+            // Defer freeing unused speculative spill pages until AFTER next_prep & GPU commit succeed,
+            // so rollback restores sess.logical_pages atomically and freed IDs can never be reused before pinned_old unpins!
             let used_pages = new_pos.div_ceil(pt);
-            while sess.logical_pages.len() > used_pages.max(old_n_pages) {
+            let keep_pages = used_pages.max(old_n_pages);
+            let mut removed_pages: Vec<(u64, u32, Option<u64>)> = Vec::new();
+            while sess.logical_pages.len() > keep_pages {
                 let lid = sess.logical_pages.pop().unwrap();
-                sess.sum_pages.pop();
-                sess.page_hashes.pop();
-                self.lru.free_logical(lid, &mut self.cold);
+                let sp = sess.sum_pages.pop().unwrap();
+                let ph = sess.page_hashes.pop().unwrap();
+                removed_pages.push((lid, sp, ph));
             }
             sess.pos = new_pos;
+            removed_pages
         } else {
+            let mut removed_pages: Vec<(u64, u32, Option<u64>)> = Vec::new();
             while sess.logical_pages.len() > old_n_pages {
                 let lid = sess.logical_pages.pop().unwrap();
-                sess.sum_pages.pop();
-                sess.page_hashes.pop();
-                self.lru.free_logical(lid, &mut self.cold);
+                let sp = sess.sum_pages.pop().unwrap();
+                let ph = sess.page_hashes.pop().unwrap();
+                removed_pages.push((lid, sp, ph));
             }
-        }
+            removed_pages
+        };
 
         // Upload commit grad_jobs into meta[0] and summary jobs + full commit write_pids into meta[1] BEFORE next_prep!
         unsafe {
@@ -5481,12 +5510,24 @@ impl<'a> Kv256kPool<'a> {
             }
         }
 
-        // Prepare NEXT verify step; on error roll back sess.pos, allocated_sums, and pending_pinned so
-        // no uncommitted position advance or stranded pin can ever leak!
+        // Prepare NEXT verify step; on error roll back sess.pos, any pages pushed during prep,
+        // removed speculative pages, allocated_sums, and pending_pinned atomically!
+        let post_pop_pages = sess.logical_pages.len();
         let next_prep = if let Some((next_tree, toks_opt)) = next_spec {
             match self.prepare_verify_step_tree(sess, next_tree, toks_opt) {
                 Ok(prep) => Some(prep),
                 Err(e) => {
+                    while sess.logical_pages.len() > post_pop_pages {
+                        let lid = sess.logical_pages.pop().unwrap();
+                        sess.sum_pages.pop();
+                        sess.page_hashes.pop();
+                        self.lru.free_logical(lid, &mut self.cold);
+                    }
+                    while let Some((lid, sp, ph)) = removed_pages.pop() {
+                        sess.logical_pages.push(lid);
+                        sess.sum_pages.push(sp);
+                        sess.page_hashes.push(ph);
+                    }
                     sess.pos = old_pos;
                     for &(rlp, rsp) in &allocated_sums {
                         sess.sum_pages[rlp] = u32::MAX;
@@ -5614,6 +5655,9 @@ impl<'a> Kv256kPool<'a> {
 
         for pid in pinned_old {
             self.lru.unpin(pid);
+        }
+        for (lid, _, _) in removed_pages {
+            self.lru.free_logical(lid, &mut self.cold);
         }
         Ok(gpu_ms)
     }
