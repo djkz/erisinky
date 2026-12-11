@@ -464,7 +464,7 @@ class InklingVarloopQLoRA(nn.Module):
         st = sink.permute(1, 0)       # [NH, T] fp32
 
         out_chunks = []
-        qc = self.q_chunk
+        qc = min(self.q_chunk, 128) if T > 6144 else self.q_chunk
         use_tile_ckpt = self.training and T > qc
 
         def _attn_tile(q_sub, k_sub, v_sub, r_sub, s_sub, rb, q0_i: int, k0_i: int):
@@ -623,12 +623,14 @@ class InklingVarloopQLoRA(nn.Module):
         blocks: List[torch.Tensor] = []
 
         bf16_ckpt = use_checkpoint and self.training and int(ids_cpu.numel()) > 6144
+        if bf16_ckpt:
+            cur = cur.to(torch.bfloat16)
 
         def run_step(ip, cur_t, blocks_t, m0, m1):
             if use_checkpoint and self.training:
                 # Pack variable-length blocks into tuple for checkpoint.
-                # For long >6K sequences, store checkpoint boundary tensors in bf16 on GPU (saves ~3.8 GiB VRAM
-                # with ZERO host-RAM pinning or swap risk) while keeping all layer math in fp32.
+                # For long >6K sequences, keep inter-layer boundary tensors in shared bf16 on GPU
+                # (zero per-layer duplicate copies, zero host-RAM pinning) while all layer math stays fp32.
                 n_b = len(blocks_t)
                 has_m = m0 is not None
                 def fn(*args):
@@ -636,13 +638,9 @@ class InklingVarloopQLoRA(nn.Module):
                     b_in = tuple(b.float() for b in args[1 : 1 + n_b]) if bf16_ckpt else args[1 : 1 + n_b]
                     mm0 = (args[1 + n_b].float() if bf16_ckpt else args[1 + n_b]) if has_m else None
                     mm1 = (args[2 + n_b].float() if bf16_ckpt else args[2 + n_b]) if has_m else None
-                    return self._run_layer(ip, c_in, b_in, mm0, mm1, lora_start)
-                if bf16_ckpt:
-                    c_args = (cur_t.to(torch.bfloat16), *(b.to(torch.bfloat16) for b in blocks_t)) + (
-                        (m0.to(torch.bfloat16), m1.to(torch.bfloat16)) if has_m else ()
-                    )
-                else:
-                    c_args = (cur_t, *blocks_t) + ((m0, m1) if has_m else ())
+                    out_t = self._run_layer(ip, c_in, b_in, mm0, mm1, lora_start)
+                    return out_t.to(torch.bfloat16) if bf16_ckpt else out_t
+                c_args = (cur_t, *blocks_t) + ((m0, m1) if has_m else ())
                 return checkpoint(fn, *c_args, use_reentrant=False)
             return self._run_layer(ip, cur_t, tuple(blocks_t), m0, m1, lora_start)
 
@@ -680,7 +678,8 @@ class InklingVarloopQLoRA(nn.Module):
             cur = nxt
 
         # Output AttnResMix + output_norm
-        h_out = self._attn_res_mix(blocks + [cur], self.output_res_query)[0]
+        out_stack = ([b.float() for b in blocks] + [cur.float()]) if bf16_ckpt else (blocks + [cur])
+        h_out = self._attn_res_mix(out_stack, self.output_res_query)[0]
         return rms_norm(h_out, self.output_norm, self.eps)
 
     def logits_from_hidden(self, h: torch.Tensor) -> torch.Tensor:
