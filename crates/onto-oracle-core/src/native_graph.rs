@@ -6,9 +6,10 @@
 //! stdlib `ast` for Python, and refuses to execute untrusted JS compilers from inside audited repos.
 
 use crate::store::{Edge, Node, OntologyGraph};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Structured facts harvested from native toolchain adapters (optional enrichment layer).
@@ -47,6 +48,79 @@ pub fn normalize_anchor_path(raw: &str) -> String {
         }
     }
     s.trim_start_matches('/').to_string()
+}
+
+/// Strip C-style block comments (`/* ... */`) while preserving line count (`\n`) and respecting
+/// string literals and `//` line comments. No-op for hash-comment languages (`py`, `sh`, etc.).
+pub fn strip_block_comments(txt: &str, ext: &str) -> String {
+    if matches!(ext, "py" | "sh" | "bash" | "toml" | "yaml" | "yml") || !txt.contains("/*") {
+        return txt.to_string();
+    }
+    let bytes = txt.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut in_block = false;
+    let mut in_line = false;
+    let mut in_quote: Option<u8> = None;
+    let allow_single_q = matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs");
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_block {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block = false;
+                out.push(b' ');
+                out.push(b' ');
+                i += 2;
+            } else {
+                out.push(if b == b'\n' { b'\n' } else { b' ' });
+                i += 1;
+            }
+            continue;
+        }
+        if in_line {
+            out.push(b);
+            if b == b'\n' {
+                in_line = false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            out.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == q || b == b'\n' {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            in_block = true;
+            out.push(b' ');
+            out.push(b' ');
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            in_line = true;
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'"' || (allow_single_q && b == b'\'') {
+            in_quote = Some(b);
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| txt.to_string())
 }
 
 /// Strip double/single-quoted string literals and line comments (`//`, `#`) from code text
@@ -394,8 +468,8 @@ fn infer_resource_ident(line: &str) -> Option<String> {
     None
 }
 
-/// Run a child command with a hard wall-clock deadline and concurrent stdout/stderr draining
-/// so large outputs (>64 KiB, e.g. `cargo metadata`) NEVER deadlock on full OS pipe buffers.
+/// Run a child command with a hard wall-clock deadline covering BOTH process exit AND stdout/stderr
+/// pipe draining (so escaped grandchildren holding pipes open NEVER stall `init` past `timeout`).
 fn run_cmd_bounded_with_stdin(
     mut cmd: Command,
     stdin_payload: Option<&str>,
@@ -415,26 +489,44 @@ fn run_cmd_bounded_with_stdin(
             let _ = stdin.write_all(&bytes);
         });
     }
-    let out_handle = child.stdout.take().map(|mut r| {
+    let out_rx = child.stdout.take().map(|mut r| {
+        let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = r.read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
-    let err_handle = child.stderr.take().map(|mut r| {
+    let err_rx = child.stderr.take().map(|mut r| {
+        let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = r.read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let stdout_bytes = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-                let stderr_bytes = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                let rem1 = timeout.saturating_sub(start.elapsed());
+                let stdout_bytes = match out_rx {
+                    Some(rx) => match rx.recv_timeout(rem1) {
+                        Ok(b) => b,
+                        Err(_) => return Err(format!("timeout={}s", timeout.as_secs())),
+                    },
+                    None => Vec::new(),
+                };
+                let rem2 = timeout.saturating_sub(start.elapsed());
+                let stderr_bytes = match err_rx {
+                    Some(rx) => match rx.recv_timeout(rem2) {
+                        Ok(b) => b,
+                        Err(_) => return Err(format!("timeout={}s", timeout.as_secs())),
+                    },
+                    None => Vec::new(),
+                };
                 let code = status.code().unwrap_or(-1);
                 let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
                 if code != 0 {
@@ -882,7 +974,8 @@ for rel in rels:
             if existing_files.contains(rel) {
                 let lno = p[3].parse::<usize>().unwrap_or(1);
                 let is_pub = p[4] == "1";
-                facts.symbols.push((p[1].into(), rel.into(), lno, is_pub, p[5].into()));
+                let cid = canonicalize_adapter_sym_id(p[1], rel, existing_files);
+                facts.symbols.push((cid, rel.into(), lno, is_pub, p[5].into()));
                 added += 1;
             }
         } else if p.first() == Some(&"I") && p.len() >= 5 {
@@ -979,6 +1072,32 @@ fn harvest_go_packages(root: &Path, existing_files: &BTreeSet<String>, facts: &m
     }
 }
 
+fn global_sym_prefix(rel: &str, existing_files: &BTreeSet<String>) -> String {
+    let p = Path::new(rel);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let count = existing_files
+        .iter()
+        .filter(|f| Path::new(f.as_str()).file_stem().and_then(|s| s.to_str()) == Some(stem))
+        .count();
+    if count > 1 {
+        match rel.rsplit_once('.') {
+            Some((base, _)) if !base.is_empty() => base.to_string(),
+            _ => rel.to_string(),
+        }
+    } else {
+        stem.to_string()
+    }
+}
+
+fn canonicalize_adapter_sym_id(raw_id: &str, rel: &str, existing_files: &BTreeSet<String>) -> String {
+    let suffix = raw_id
+        .strip_prefix("sym:")
+        .and_then(|rest| rest.split_once("::").map(|(_, s)| s))
+        .unwrap_or(raw_id);
+    let spref = global_sym_prefix(rel, existing_files);
+    format!("sym:{spref}::{suffix}")
+}
+
 fn harvest_ts_pinned_compiler(root: &Path, pinned_ts_path: &str, existing_files: &BTreeSet<String>, facts: &mut ToolchainFacts) {
     let script = r#"
 const fs = require('fs'), path = require('path');
@@ -1032,7 +1151,8 @@ for (const file of (parsed.fileNames || []).slice(0, 400)) {
         let p: Vec<&str> = line.split('\t').collect();
         if p.first() == Some(&"S") && p.len() >= 6 && existing_files.contains(p[2]) {
             let lno = p[3].parse::<usize>().unwrap_or(1);
-            facts.symbols.push((p[1].into(), p[2].into(), lno, p[4] == "1", p[5].into()));
+            let cid = canonicalize_adapter_sym_id(p[1], p[2], existing_files);
+            facts.symbols.push((cid, p[2].into(), lno, p[4] == "1", p[5].into()));
             added += 1;
         } else if p.first() == Some(&"I") && p.len() >= 5 && existing_files.contains(p[1]) && existing_files.contains(p[2]) {
             facts.import_edges.push((p[1].into(), p[2].into(), p[3].into(), p[4].into()));
@@ -1084,7 +1204,7 @@ pub fn merge_toolchain_facts(g: &mut OntologyGraph, facts: &ToolchainFacts) -> (
             entry.value = format!("{rel}:L{lno} ({sig})");
         }
     }
-    let mut existing_edges: BTreeSet<(String, String, String)> = g
+    let mut existing_edges: HashSet<(String, String, String)> = g
         .edges
         .iter()
         .map(|e| (e.src.clone(), e.rel.clone(), e.dst.clone()))
@@ -1153,7 +1273,7 @@ pub fn compute_boundary_cut(g: &OntologyGraph, core_files: &BTreeSet<String>, is
 
     let mut test_called_syms: BTreeSet<&str> = BTreeSet::new();
     for e in &g.edges {
-        if e.rel == "calls" {
+        if e.rel == "calls" && !e.note.starts_with("ambiguous(") {
             let src_is_test = test_syms.contains(e.src.as_str())
                 || is_test_fn(
                     sym_file

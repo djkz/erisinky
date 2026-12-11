@@ -100,21 +100,23 @@ impl SourceView for FsSourceView {
                 .to_string();
             return Ok(vec![name]);
         }
-        if self.root.join(".git").exists() {
-            if let Ok(o) = std::process::Command::new("git")
-                .args(["-C", &self.root.to_string_lossy(), "ls-files", "--cached", "--others", "--exclude-standard"])
-                .output()
-            {
-                if o.status.success() {
-                    let mut out: Vec<String> = String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .map(|l| l.trim().replace('\\', "/"))
-                        .filter(|l| !l.is_empty() && self.root.join(l).is_file())
-                        .collect();
-                    out.sort();
-                    out.dedup();
-                    return Ok(out);
-                }
+        // Use `git ls-files -z` whenever `self.root` is anywhere inside a Git worktree (root OR subdirectory!),
+        // with NUL-delimited raw paths so non-ASCII filenames (`café.py`) are never C-quoted or dropped.
+        if let Ok(o) = std::process::Command::new("git")
+            .args(["-C", &self.root.to_string_lossy(), "ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+            .output()
+        {
+            if o.status.success() {
+                let mut out: Vec<String> = o
+                    .stdout
+                    .split(|&b| b == 0)
+                    .filter(|part| !part.is_empty())
+                    .map(|part| String::from_utf8_lossy(part).replace('\\', "/"))
+                    .filter(|l| !l.is_empty() && self.root.join(l).is_file())
+                    .collect();
+                out.sort();
+                out.dedup();
+                return Ok(out);
             }
         }
         let mut out = Vec::new();
@@ -1099,5 +1101,127 @@ mod tests {
         assert!(!rec.taints.iter().any(|t| t.contains("priv_added")), "Rust private field must not taint: {:?}", rec.taints);
         assert!(rec.taints.iter().any(|t| t == "untested_public_struct_field_added:pkg/cfg.go::Cfg.Port"), "Go exported field must taint: {:?}", rec.taints);
         assert!(!rec.taints.iter().any(|t| t.contains("privAdded")), "Go unexported field must not taint: {:?}", rec.taints);
+    }
+
+    #[test]
+    fn v012_astra_reverify_fixes_read_err_git_sub_unicode_block_comment_first_field_and_parity() {
+        // 1. P0-2: Read error on a listed test file must emit `scan_incomplete`, NEVER `dropped_p2p_test`!
+        struct ReadFailTestView;
+        impl SourceView for ReadFailTestView {
+            fn manifest(&self) -> Result<Vec<String>, String> {
+                Ok(vec!["math.py".into(), "tests/test_math.py".into()])
+            }
+            fn read(&self, rel_path: &str) -> Result<String, String> {
+                if rel_path == "tests/test_math.py" {
+                    Err("permission_denied".into())
+                } else {
+                    Ok("def total(x):\n    return x\n".into())
+                }
+            }
+        }
+        let mut base_mem = MemorySourceView::new("mem://reverify_p02");
+        base_mem.insert("math.py", "def total(x):\n    return x\n");
+        base_mem.insert("tests/test_math.py", "def test_total():\n    assert True\n");
+        let mut o_p02 = Oracle::new();
+        o_p02.init_from_source(&base_mem).unwrap();
+        let r_read_err = o_p02.ask_receipt_with_source(None, &ReadFailTestView);
+        assert!(
+            r_read_err.unknowns.iter().any(|u| u.starts_with("scan_incomplete:read_failed:tests/test_math.py:")),
+            "P0-2: expected scan_incomplete on unreadable test, got {:?}",
+            r_read_err.unknowns
+        );
+        assert!(
+            !r_read_err.taints.iter().any(|t| t.starts_with("dropped_p2p_test:")),
+            "P0-2: unreadable test must NEVER be reported as dropped_p2p_test, got {:?}",
+            r_read_err.taints
+        );
+
+        // 2. P1-A: Git `-z` preserves non-ASCII tracked files (`café.py`) AND Git subdirectory respects `.gitignore`.
+        let td = std::env::temp_dir().join(format!("onto_v012_reverify_git_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(td.join("sub/cache")).unwrap();
+        let _ = std::process::Command::new("git").args(["-C", &td.to_string_lossy(), "init", "-q"]).status();
+        fs::write(td.join(".gitignore"), "sub/cache/\n").unwrap();
+        fs::write(td.join("app.py"), "def ok():\n    return 1\n").unwrap();
+        fs::write(td.join("café.py"), "def coffee():\n    return 2\n").unwrap();
+        fs::write(td.join("sub/keep.py"), "def keep():\n    return 3\n").unwrap();
+        fs::write(td.join("sub/cache/generated.py"), "import marshal\ndef gen():\n    return 4\n").unwrap();
+        let _ = std::process::Command::new("git")
+            .args(["-C", &td.to_string_lossy(), "add", ".gitignore", "app.py", "café.py", "sub/keep.py"])
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["-C", &td.to_string_lossy(), "-c", "user.email=t@e.com", "-c", "user.name=T", "commit", "-q", "-m", "init"])
+            .status();
+        let mut o_root = Oracle::new();
+        o_root.init(&td).unwrap();
+        assert!(o_root.graph().anchors.contains_key("café.py"), "P1-A: non-ASCII tracked file must be indexed");
+        let mut o_sub = Oracle::new();
+        o_sub.init(&td.join("sub")).unwrap();
+        assert!(o_sub.graph().anchors.contains_key("keep.py"));
+        assert!(!o_sub.graph().anchors.contains_key("cache/generated.py"), "P1-A: gitignored file in subdir must be excluded");
+        let _ = fs::remove_dir_all(&td);
+
+        // 3. P1-B + P1-C + P1-D + P1-E + P1-F in one fast in-memory fixture
+        let mut mem = MemorySourceView::new("mem://reverify_p1");
+        mem.insert("app/src/lib.rs", "pub fn app_id() -> u32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert_eq!(super::app_id(), 1); }\n}\n");
+        mem.insert("leaf/src/lib.rs", "pub fn app_id() -> u32 { 2 }\n");
+        mem.insert("src/a.rs", "pub struct PrivOnly {\n    priv_x: usize,\n}\npub fn fa() { let lock = Mutex::new(1); }\n");
+        mem.insert("src/b.rs", "pub fn fb() { let lock = Mutex::new(2); }\n");
+        mem.insert("include/sensor.hpp", "struct Sensor {\n  int base = 0;\n};\n");
+        mem.insert("tests/sensor_test.cc", "/*\n  Sensor{};\n*/\nvoid test_noop() {}\n");
+        mem.insert("pkg/limits.py", "from . import helper\nclass Limits:\n    def measure(self):\n        return 1\n");
+        mem.insert("pkg/helper.py", "def help_fn():\n    return 2\n");
+
+        let mut o = Oracle::new();
+        o.init_from_source(&mem).unwrap();
+
+        // P1-B: `super::app_id()` in app tests must NOT clear leaf's `app_id`!
+        let leaf_cut = o.ask_boundaries(&["leaf/src/lib.rs".into()]);
+        assert!(
+            leaf_cut.untested_public_entries.iter().any(|s| s.contains("leaf/src/lib::app_id")),
+            "P1-B: leaf::app_id must remain UNTESTED_PUB, got {:?}",
+            leaf_cut.untested_public_entries
+        );
+        // P1-D: Independent local `let lock = Mutex::new(...)` must NOT create `shared:lock` cross-file edge!
+        assert!(
+            !o.graph().edges.iter().any(|e| e.rel == "async_boundary" && e.note == "shared:lock"),
+            "P1-D: generic local lock must not emit shared:lock cross-file edge"
+        );
+        // P1-F: MemorySourceView (Docker path) marks Python public class method `Limits::measure` as PUBLIC_ENTRY
+        // AND resolves `from . import helper`!
+        assert!(
+            o.graph().nodes.values().any(|n| n.id.contains("Limits::measure") && n.proof.contains("PUBLIC_ENTRY")),
+            "P1-F: Python class method must be PUBLIC_ENTRY without host python3"
+        );
+        assert!(
+            o.graph().edges.iter().any(|e| e.src == "file:pkg/limits.py" && e.rel == "imports" && e.dst == "file:pkg/helper.py"),
+            "P1-F: `from . import helper` must resolve without host python3"
+        );
+
+        // P1-C: C++ `/* Sensor{}; */` block comment must NOT clear field taint, AND existing `PrivOnly` gaining its FIRST `pub` field MUST taint!
+        mem.insert("src/a.rs", "pub struct PrivOnly {\n    priv_x: usize,\n    pub first_pub: usize,\n}\npub fn fa() { let lock = Mutex::new(1); }\n");
+        mem.insert("include/sensor.hpp", "struct Sensor {\n  int base = 0;\n  int scale = 0;\n};\n");
+        let r_fields = o.ask_receipt_with_source(None, &mem);
+        assert!(
+            r_fields.taints.iter().any(|t| t == "untested_public_struct_field_added:include/sensor.hpp::Sensor.scale"),
+            "P1-C: block comment Sensor{{}} must NOT clear taint, got {:?}",
+            r_fields.taints
+        );
+        assert!(
+            r_fields.taints.iter().any(|t| t == "untested_public_struct_field_added:src/a.rs::PrivOnly.first_pub"),
+            "P1-C: existing struct gaining FIRST public field must taint, got {:?}",
+            r_fields.taints
+        );
+
+        // P1-E: STALE node excluded from `ask_plan`, and UNVERIFIED node excluded from `ask_packet` `[YOUR_TASK]`.
+        o.note_with_source("@n_ok = plan(\"ok\", pkg/helper.py:L1)\n@n_bad = plan(\"bad\", pkg/helper.py:L999)\n", &mem).unwrap();
+        let pkt = o.ask_packet_with_source("pkg/helper.py", 500, &mem);
+        assert!(pkt.contains("n_ok"), "live node should appear in packet:\n{pkt}");
+        assert!(!pkt.contains("n_bad"), "P1-E: UNVERIFIED node must NOT appear in packet:\n{pkt}");
+        mem.insert("pkg/helper.py", "def renamed_fn():\n    return 2\n");
+        o.refresh(&mem, 1).unwrap();
+        assert_eq!(o.graph().nodes["n_ok"].status, "STALE");
+        let (slices, _, _) = o.ask_plan_with_source(&mem);
+        assert!(!slices.iter().any(|s| s.nodes.iter().any(|id| id == "n_ok")), "P1-E: STALE node must NOT be scheduled in ask_plan");
     }
 }
