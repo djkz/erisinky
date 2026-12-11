@@ -1,21 +1,21 @@
 //! Native toolchain AST/graph adapters + scale-invariant hidden-boundary, public-entry,
-//! non-optional struct-field taint, and explicit async/concurrency boundary extraction.
+//! non-optional struct-field optionality, and explicit async/concurrency boundary extraction.
 //!
-//! Zero external crate dependencies: compiles into the single 1.5 MB static `onto-oracle` binary.
-//! When running on a local workspace directory (`SourceView::host_root() == Some(root)`),
-//! automatically invokes available native language tools (`cargo metadata`, `python3 -c 'import ast'`,
-//! `go list -json`, `node`+`typescript`) to enrich the ontology graph with compiler-grade facts,
-//! while remaining 100% deterministic and self-contained on Docker / in-memory `SourceView`s.
+//! Zero external crate dependencies: compiles into the single ~1.6 MB static `onto-oracle` binary.
+//! Uses a structural JSON parser for `cargo metadata`, exact-directory package matching for Go,
+//! stdlib `ast` for Python, and refuses to execute untrusted JS compilers from inside audited repos.
 
 use crate::store::{Edge, Node, OntologyGraph};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Structured facts harvested from native toolchain adapters (optional enrichment layer).
 #[derive(Default, Debug)]
 pub struct ToolchainFacts {
     pub toolchains_used: Vec<String>,
+    pub adapter_diagnostics: Vec<String>,
     /// `(src_file_rel, dst_file_rel, anchor, note)`
     pub import_edges: Vec<(String, String, String, String)>,
     /// `(sym_id, rel_file, line, is_public, sig)`
@@ -49,11 +49,51 @@ pub fn normalize_anchor_path(raw: &str) -> String {
     s.trim_start_matches('/').to_string()
 }
 
-/// True if a struct field declaration line uses an optional or neutral sentinel type/default
-/// (e.g. `std::optional<T>`, `Option<T>`, `Optional[T]`, `| undefined`, `| null`, `= None`,
+/// Strip double/single-quoted string literals and line comments (`//`, `#`) from code text
+/// before lexical heuristic scanning (prevents string literals like `"thread::spawn"` from triggering edges).
+pub fn strip_code_literals_and_comments(line: &str, ext: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0usize;
+    let hash_comment = matches!(ext, "py" | "sh" | "bash" | "toml" | "yaml" | "yml");
+    let slash_comment = !hash_comment;
+    while i < chars.len() {
+        let c = chars[i];
+        if slash_comment && c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            break;
+        }
+        if hash_comment && c == '#' {
+            break;
+        }
+        if c == '"' || (c == '\'' && (hash_comment || matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs"))) {
+            let q = c;
+            out.push(' ');
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// True if a struct field declaration line (comments stripped!) uses an optional or neutral sentinel
+/// type/default (`std::optional<T>`, `Option<T>`, `Optional[T]`, `| undefined`, `| null`, `?:`, `= None`,
 /// `= nullptr`, `= null`, `::max()`, `MAX`).
-pub fn is_optional_or_neutral_field_decl(line: &str) -> bool {
-    let low = line.to_ascii_lowercase();
+pub fn is_optional_or_neutral_field_decl(line: &str, ext: &str) -> bool {
+    let clean = strip_code_literals_and_comments(line, ext);
+    let low = clean.to_ascii_lowercase();
     low.contains("std::optional")
         || low.contains("optional<")
         || low.contains("optional[")
@@ -66,17 +106,21 @@ pub fn is_optional_or_neutral_field_decl(line: &str) -> bool {
         || low.contains("= nullptr")
         || low.contains("= std::nullopt")
         || low.contains("::max()")
-        || low.contains("_max")
         || low.contains("u64::max")
         || low.contains("usize::max")
+        || low.contains("u32::max")
+        || low.contains("i64::max")
         || low.contains("int64_max")
         || low.contains("uint64_max")
 }
 
-/// Detect whether a symbol declaration line in `rel` (with extension `ext`) is a public API entry point.
-pub fn is_public_entry_line(rel: &str, ext: &str, line: &str) -> bool {
-    let t = line.trim();
-    if t.is_empty() || t.starts_with("//") || t.starts_with('#') || t.starts_with('*') {
+/// Detect whether a symbol declaration line in `rel` (with extension `ext`) is a public callable/API entry point.
+/// `cpp_public_scope` indicates whether we are currently in a `public:` access region (true for top-level / `struct`,
+/// false inside `class` until `public:`).
+pub fn is_public_entry_line(rel: &str, ext: &str, line: &str, cpp_public_scope: bool) -> bool {
+    let clean = strip_code_literals_and_comments(line, ext);
+    let t = clean.trim();
+    if t.is_empty() || t.starts_with('*') || t.starts_with("/*") {
         return false;
     }
     match ext {
@@ -84,33 +128,34 @@ pub fn is_public_entry_line(rel: &str, ext: &str, line: &str) -> bool {
             (t.starts_with("pub fn ")
                 || t.starts_with("pub async fn ")
                 || t.starts_with("pub unsafe fn ")
-                || t.starts_with("pub struct ")
-                || t.starts_with("pub enum ")
-                || t.starts_with("pub trait "))
+                || t.starts_with("pub const fn "))
                 && !t.starts_with("pub(crate)")
                 && !t.starts_with("pub(super)")
         }
         "h" | "hpp" | "hh" => {
-            // Public C/C++ header declarations: structs, classes, and non-static functions/methods.
-            if t.starts_with("struct ") || t.starts_with("class ") {
-                !t.ends_with(';')
-            } else if t.contains('(') && !t.starts_with("if ") && !t.starts_with("for ") && !t.starts_with("while ") {
-                !t.starts_with("private:") && !t.starts_with("protected:")
-            } else {
-                false
+            if !cpp_public_scope {
+                return false;
             }
+            if t.starts_with("struct ") || t.starts_with("class ") || t.starts_with("namespace ") {
+                return false;
+            }
+            t.contains('(')
+                && !t.starts_with("if ")
+                && !t.starts_with("for ")
+                && !t.starts_with("while ")
+                && !t.starts_with("return ")
+                && !t.starts_with("using ")
+                && !t.starts_with("typedef ")
+                && !t.starts_with("friend ")
         }
         "go" => {
             if let Some(rest) = t.strip_prefix("func ") {
-                // Method receiver: `func (r *Recv) ExportedName(` or free `func ExportedName(`
                 let name_start = if rest.starts_with('(') {
                     rest.find(')').map(|i| rest[i + 1..].trim_start()).unwrap_or("")
                 } else {
                     rest.trim_start()
                 };
                 name_start.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-            } else if let Some(rest) = t.strip_prefix("type ") {
-                rest.trim_start().chars().next().is_some_and(|c| c.is_ascii_uppercase())
             } else {
                 false
             }
@@ -119,12 +164,9 @@ pub fn is_public_entry_line(rel: &str, ext: &str, line: &str) -> bool {
             t.starts_with("export function ")
                 || t.starts_with("export async function ")
                 || t.starts_with("export class ")
-                || t.starts_with("export interface ")
-                || t.starts_with("export type ")
                 || t.starts_with("export const ")
         }
         "py" => {
-            // Top-level non-underscore functions/classes in non-test Python modules.
             if line.starts_with(' ') || line.starts_with('\t') {
                 return false;
             }
@@ -139,21 +181,25 @@ pub fn is_public_entry_line(rel: &str, ext: &str, line: &str) -> bool {
 }
 
 /// Extract async/concurrency/channel/lock boundary interactions from a single file.
-/// Returns `(tag, resource_key, line_no, snippet)` where `resource_key` names the shared
-/// channel, mutex, thread/task handle, or queue so producer/consumer sides link across files.
+/// Strips string literals & comments first so scanner/test strings never invent edges.
+/// Returns `(tag, resource_key, line_no, snippet)`.
 pub fn extract_async_interactions(ext: &str, txt: &str) -> Vec<(String, String, usize, String)> {
     let mut out = Vec::new();
+    let has_rust_rwlock = ext == "rs" && txt.contains("RwLock");
+    let has_rust_mutex = ext == "rs" && txt.contains("Mutex");
+
     for (idx, line) in txt.lines().enumerate() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with("//") || t.starts_with('#') || t.starts_with('*') {
+        let stripped = strip_code_literals_and_comments(line, ext);
+        let t = stripped.trim();
+        if t.is_empty() || t.starts_with('*') || t.starts_with("/*") {
             continue;
         }
         let lno = idx + 1;
-        let snip: String = t.chars().take(100).collect();
+        let snip: String = line.trim().chars().take(100).collect();
 
         // 1. Thread / task / goroutine spawn
         let spawn = match ext {
-            "rs" => t.contains("thread::spawn") || t.contains("tokio::spawn") || t.contains("spawn_blocking"),
+            "rs" => t.contains("thread::spawn") || t.contains("tokio::spawn") || t.contains("spawn_blocking") || t.contains("thread::scope"),
             "go" => t.starts_with("go ") || t.contains(" go func("),
             "py" => t.contains("create_task(") || t.contains("threading.Thread(") || t.contains("run_in_executor("),
             "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => t.contains("std::thread") || t.contains("std::async"),
@@ -165,51 +211,131 @@ pub fn extract_async_interactions(ext: &str, txt: &str) -> Vec<(String, String, 
             out.push(("SPAWN".into(), res, lno, snip.clone()));
         }
 
-        // 2. Channel / queue send & receive (explicit producer <-> consumer edges!)
-        let is_send = t.contains(".send(") || t.contains(".try_send(") || t.contains(".put_nowait(") || t.contains(".push_back(");
-        let is_recv = t.contains(".recv(")
-            || t.contains(".try_recv(")
-            || t.contains(".recv_timeout(")
-            || t.contains(".try_iter(")
-            || t.contains(".get_nowait(")
-            || (ext == "go" && t.contains("<-"));
-        if is_send {
-            if let Some(res) = extract_receiver_ident(t, &[".send(", ".try_send(", ".put_nowait(", ".push_back("]) {
-                out.push(("CHAN_SEND".into(), res, lno, snip.clone()));
+        // 2. Channel / queue send & receive
+        if ext == "go" {
+            if let Some(pos) = t.find("<-") {
+                let lhs = t[..pos].trim();
+                let rhs = t[pos + 2..].trim();
+                if let Some(ch) = extract_trailing_ident(lhs) {
+                    if !matches!(ch.as_str(), "chan" | "return" | "case" | "if" | "for" | "var" | "range") && !lhs.ends_with(":=") && !lhs.ends_with('=') {
+                        out.push(("CHAN_SEND".into(), ch, lno, snip.clone()));
+                    } else if let Some(rch) = extract_leading_ident(rhs) {
+                        out.push(("CHAN_RECV".into(), rch, lno, snip.clone()));
+                    }
+                } else if let Some(rch) = extract_leading_ident(rhs) {
+                    out.push(("CHAN_RECV".into(), rch, lno, snip.clone()));
+                }
             }
-        }
-        if is_recv {
-            if let Some(res) = extract_receiver_ident(
-                t,
-                &[".recv(", ".try_recv(", ".recv_timeout(", ".try_iter(", ".get_nowait("],
-            ) {
-                out.push(("CHAN_RECV".into(), res, lno, snip.clone()));
+        } else {
+            let send_pats: &[&str] = match ext {
+                "rs" => &[".send(", ".try_send(", ".send_timeout("],
+                "py" => &[".put(", ".put_nowait("],
+                _ => &[],
+            };
+            let recv_pats: &[&str] = match ext {
+                "rs" => &[".recv(", ".try_recv(", ".recv_timeout(", ".try_iter("],
+                "py" => &[".get(", ".get_nowait("],
+                _ => &[],
+            };
+            if let Some(res) = extract_receiver_ident(t, send_pats) {
+                if ext != "py" || txt.contains("Queue") || txt.contains("queue") {
+                    out.push(("CHAN_SEND".into(), res, lno, snip.clone()));
+                }
+            }
+            if let Some(res) = extract_receiver_ident(t, recv_pats) {
+                if ext != "py" || txt.contains("Queue") || txt.contains("queue") {
+                    out.push(("CHAN_RECV".into(), res, lno, snip.clone()));
+                }
             }
         }
 
-        // 3. Shared lock / atomic state access
-        let is_lock = t.contains(".lock()")
-            || t.contains(".read()")
-            || t.contains(".write()")
-            || t.contains("lock_guard")
-            || t.contains("unique_lock")
-            || t.contains(".Lock()")
-            || t.contains(".RLock()")
-            || t.contains("async with ")
-            || t.contains("AtomicBool")
-            || t.contains("AtomicU64")
-            || t.contains("AtomicUsize");
-        if is_lock {
-            if let Some(res) = extract_receiver_ident(t, &[".lock()", ".read()", ".write()", ".Lock()", ".RLock()"]) {
-                out.push(("LOCK".into(), res, lno, snip));
-            } else if t.contains("lock_guard") || t.contains("unique_lock") {
-                if let Some(res) = infer_resource_ident(t) {
-                    out.push(("LOCK".into(), res, lno, snip));
+        // 3. Shared lock / Arc<Mutex> / Arc<RwLock> / atomic state access
+        if ext == "rs" {
+            if t.contains("Arc<Mutex<") || t.contains("Arc<RwLock<") || t.contains("Mutex::new(") || t.contains("RwLock::new(") {
+                let res = extract_binding_ident(t)
+                    .or_else(|| infer_resource_ident(t))
+                    .unwrap_or_else(|| "shared_lock".into());
+                out.push(("LOCK".into(), res, lno, snip.clone()));
+            } else if t.contains(".lock()") && (has_rust_mutex || t.contains("Mutex")) {
+                if let Some(res) = extract_receiver_ident(t, &[".lock()"]) {
+                    out.push(("LOCK".into(), res, lno, snip.clone()));
                 }
+            } else if (t.contains(".read()") || t.contains(".write()")) && has_rust_rwlock {
+                if let Some(res) = extract_receiver_ident(t, &[".read()", ".write()"]) {
+                    out.push(("LOCK".into(), res, lno, snip.clone()));
+                }
+            }
+        } else if matches!(ext, "c" | "cc" | "cpp" | "cxx" | "h" | "hpp") {
+            if t.contains("lock_guard") || t.contains("unique_lock") || t.contains("shared_lock") || t.contains(".lock()") {
+                let res = extract_receiver_ident(t, &[".lock()"])
+                    .or_else(|| infer_resource_ident(t))
+                    .unwrap_or_else(|| "cpp_mutex".into());
+                out.push(("LOCK".into(), res, lno, snip.clone()));
+            }
+        } else if ext == "go" {
+            if t.contains(".Lock()") || t.contains(".RLock()") {
+                if let Some(res) = extract_receiver_ident(t, &[".Lock()", ".RLock()"]) {
+                    out.push(("LOCK".into(), res, lno, snip.clone()));
+                }
+            }
+        } else if ext == "py" {
+            if (t.contains("asyncio.Lock(") || t.contains("threading.Lock(") || t.contains("threading.RLock("))
+                || (t.contains("async with ") && (txt.contains("Lock(") || t.contains("lock")))
+            {
+                let res = extract_binding_ident(t)
+                    .or_else(|| infer_resource_ident(t))
+                    .unwrap_or_else(|| "py_lock".into());
+                out.push(("LOCK".into(), res, lno, snip));
             }
         }
     }
     out
+}
+
+fn extract_leading_ident(s: &str) -> Option<String> {
+    let trimmed = s.trim_start();
+    let id: String = trimmed.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+    if id.len() >= 2 && id.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn extract_trailing_ident(s: &str) -> Option<String> {
+    let trimmed = s.trim_end();
+    let id: String = trimmed
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if id.len() >= 2 && id.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn extract_binding_ident(line: &str) -> Option<String> {
+    let t = line.trim();
+    if let Some(rest) = t.strip_prefix("let mut ").or_else(|| t.strip_prefix("let ")) {
+        return extract_leading_ident(rest);
+    }
+    if let Some((lhs, _)) = t.split_once(':') {
+        let lhs = lhs.trim().strip_prefix("pub ").unwrap_or(lhs.trim());
+        if let Some(id) = extract_leading_ident(lhs) {
+            if lhs == id {
+                return Some(id);
+            }
+        }
+    }
+    if let Some((lhs, _)) = t.split_once('=') {
+        return extract_trailing_ident(lhs);
+    }
+    None
 }
 
 fn extract_receiver_ident(line: &str, patterns: &[&str]) -> Option<String> {
@@ -224,7 +350,12 @@ fn extract_receiver_ident(line: &str, patterns: &[&str]) -> Option<String> {
                 .chars()
                 .rev()
                 .collect();
-            if ident.len() >= 2 && !matches!(ident.as_str(), "self" | "this" | "let" | "mut" | "return") {
+            if ident.len() >= 2
+                && !matches!(
+                    ident.as_str(),
+                    "self" | "this" | "let" | "mut" | "return" | "file" | "stream" | "reader" | "writer" | "buf" | "fp" | "fh"
+                )
+            {
                 return Some(ident);
             }
         }
@@ -233,7 +364,7 @@ fn extract_receiver_ident(line: &str, patterns: &[&str]) -> Option<String> {
 }
 
 fn infer_resource_ident(line: &str) -> Option<String> {
-    for kw in ["inbox", "stash", "queue", "events", "inputs", "channel", "mutex", "lock", "state", "shared", "jobs"] {
+    for kw in ["inbox", "stash", "queue", "events", "inputs", "channel", "mutex", "rwlock", "lock", "state", "shared", "jobs"] {
         if line.to_ascii_lowercase().contains(kw) {
             return Some(kw.to_string());
         }
@@ -241,199 +372,488 @@ fn infer_resource_ident(line: &str) -> Option<String> {
     None
 }
 
+/// Run a child command with a hard wall-clock deadline and concurrent stdout/stderr draining
+/// so large outputs (>64 KiB, e.g. `cargo metadata`) NEVER deadlock on full OS pipe buffers.
+fn run_cmd_bounded_with_stdin(
+    mut cmd: Command,
+    stdin_payload: Option<&str>,
+    timeout: Duration,
+) -> Result<(i32, String), String> {
+    use std::io::{Read, Write};
+    if stdin_payload.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("spawn_failed:{e}"))?;
+    if let (Some(payload), Some(mut stdin)) = (stdin_payload, child.stdin.take()) {
+        let bytes = payload.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        });
+    }
+    let out_handle = child.stdout.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let err_handle = child.stderr.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout_bytes = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                let stderr_bytes = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                let code = status.code().unwrap_or(-1);
+                let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+                if code != 0 {
+                    let stderr_snip: String = String::from_utf8_lossy(&stderr_bytes)
+                        .trim()
+                        .chars()
+                        .take(120)
+                        .collect();
+                    return Err(format!("exit={code}({stderr_snip})"));
+                }
+                return Ok((code, stdout));
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("timeout={}s", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("poll_failed:{e}"));
+            }
+        }
+    }
+}
+
+fn run_cmd_bounded(cmd: Command, timeout: Duration) -> Result<(i32, String), String> {
+    run_cmd_bounded_with_stdin(cmd, None, timeout)
+}
+
+// ---- Minimal zero-dependency JSON parser for structural `cargo metadata` parsing ----
+
+#[derive(Debug)]
+enum JsonVal {
+    Null,
+    Bool,
+    Num,
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(BTreeMap<String, JsonVal>),
+}
+
+impl JsonVal {
+    fn as_str(&self) -> Option<&str> {
+        if let JsonVal::Str(s) = self { Some(s.as_str()) } else { None }
+    }
+    fn as_arr(&self) -> Option<&[JsonVal]> {
+        if let JsonVal::Arr(v) = self { Some(v.as_slice()) } else { None }
+    }
+    fn get(&self, key: &str) -> Option<&JsonVal> {
+        if let JsonVal::Obj(m) = self { m.get(key) } else { None }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    i: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(s: &'a str) -> Self {
+        Self { bytes: s.as_bytes(), i: 0 }
+    }
+    fn skip_ws(&mut self) {
+        while self.i < self.bytes.len() && matches!(self.bytes[self.i], b' ' | b'\n' | b'\r' | b'\t') {
+            self.i += 1;
+        }
+    }
+    fn parse_val(&mut self) -> Option<JsonVal> {
+        self.skip_ws();
+        let b = *self.bytes.get(self.i)?;
+        match b {
+            b'"' => self.parse_str().map(JsonVal::Str),
+            b'{' => self.parse_obj(),
+            b'[' => self.parse_arr(),
+            b't' => {
+                if self.bytes.get(self.i..self.i + 4) == Some(b"true") {
+                    self.i += 4;
+                    Some(JsonVal::Bool)
+                } else {
+                    None
+                }
+            }
+            b'f' => {
+                if self.bytes.get(self.i..self.i + 5) == Some(b"false") {
+                    self.i += 5;
+                    Some(JsonVal::Bool)
+                } else {
+                    None
+                }
+            }
+            b'n' => {
+                if self.bytes.get(self.i..self.i + 4) == Some(b"null") {
+                    self.i += 4;
+                    Some(JsonVal::Null)
+                } else {
+                    None
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                while self.i < self.bytes.len()
+                    && matches!(self.bytes[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                {
+                    self.i += 1;
+                }
+                Some(JsonVal::Num)
+            }
+            _ => None,
+        }
+    }
+    fn parse_str(&mut self) -> Option<String> {
+        if *self.bytes.get(self.i)? != b'"' {
+            return None;
+        }
+        self.i += 1;
+        let mut out = String::new();
+        while self.i < self.bytes.len() {
+            let b = self.bytes[self.i];
+            if b == b'"' {
+                self.i += 1;
+                return Some(out);
+            }
+            if b == b'\\' {
+                self.i += 1;
+                let esc = *self.bytes.get(self.i)?;
+                self.i += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'u' => {
+                        let hex = std::str::from_utf8(self.bytes.get(self.i..self.i + 4)?).ok()?;
+                        self.i += 4;
+                        if let Ok(cp) = u32::from_str_radix(hex, 16) {
+                            if let Some(ch) = char::from_u32(cp) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    other => out.push(other as char),
+                }
+            } else {
+                let rest = std::str::from_utf8(&self.bytes[self.i..]).ok()?;
+                let ch = rest.chars().next()?;
+                out.push(ch);
+                self.i += ch.len_utf8();
+            }
+        }
+        None
+    }
+    fn parse_arr(&mut self) -> Option<JsonVal> {
+        self.i += 1; // '['
+        let mut out = Vec::new();
+        loop {
+            self.skip_ws();
+            if *self.bytes.get(self.i)? == b']' {
+                self.i += 1;
+                return Some(JsonVal::Arr(out));
+            }
+            out.push(self.parse_val()?);
+            self.skip_ws();
+            match *self.bytes.get(self.i)? {
+                b',' => self.i += 1,
+                b']' => {
+                    self.i += 1;
+                    return Some(JsonVal::Arr(out));
+                }
+                _ => return None,
+            }
+        }
+    }
+    fn parse_obj(&mut self) -> Option<JsonVal> {
+        self.i += 1; // '{'
+        let mut out = BTreeMap::new();
+        loop {
+            self.skip_ws();
+            if *self.bytes.get(self.i)? == b'}' {
+                self.i += 1;
+                return Some(JsonVal::Obj(out));
+            }
+            let k = self.parse_str()?;
+            self.skip_ws();
+            if *self.bytes.get(self.i)? != b':' {
+                return None;
+            }
+            self.i += 1;
+            let v = self.parse_val()?;
+            out.insert(k, v);
+            self.skip_ws();
+            match *self.bytes.get(self.i)? {
+                b',' => self.i += 1,
+                b'}' => {
+                    self.i += 1;
+                    return Some(JsonVal::Obj(out));
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
 /// Harvest native toolchain graph facts when running on a local filesystem workspace.
-/// Fast, fail-soft: if a compiler/runtime isn't installed or returns nonzero, silently skips it.
+/// Bounded by timeouts; records explicit adapter status (never silently pretends an errored adapter succeeded).
 pub fn harvest_native_toolchains(root: &Path, existing_files: &BTreeSet<String>) -> ToolchainFacts {
     let mut facts = ToolchainFacts::default();
     if !root.is_dir() {
         return facts;
     }
 
-    // 1. Rust workspace crate-dependency graph via `cargo metadata --no-deps --format-version 1`
+    // 1. Rust workspace crate-dependency graph via structural `cargo metadata --no-deps --format-version 1`
     if root.join("Cargo.toml").exists() {
         harvest_rust_cargo_metadata(root, existing_files, &mut facts);
     }
 
     // 2. Python exact stdlib `ast` extraction via `python3` (only if repo contains `.py` files)
     let py_files: Vec<&String> = existing_files.iter().filter(|f| f.ends_with(".py")).collect();
-    if !py_files.is_empty() && py_files.len() <= 250 {
-        harvest_python_ast(root, existing_files, &mut facts);
+    if !py_files.is_empty() {
+        if py_files.len() <= 400 {
+            harvest_python_ast(root, existing_files, &mut facts);
+        } else {
+            facts
+                .adapter_diagnostics
+                .push(format!("python:ast(skipped:file_count={}>400)", py_files.len()));
+        }
     }
 
-    // 3. Go exact package import graph via `go list -json ./...`
+    // 3. Go exact package import graph via `go list`
     if root.join("go.mod").exists() {
         harvest_go_packages(root, existing_files, &mut facts);
     }
 
-    // 4. TypeScript compiler API (`require('typescript')`) if installed locally in node_modules
+    // 4. TypeScript: NEVER load untrusted JS from inside the audited repo (P0-4 trust boundary!).
+    //    Only run if the operator explicitly pins an external TS compiler via `ONTO_TS_COMPILER`.
     if root.join("tsconfig.json").exists() || root.join("package.json").exists() {
-        harvest_ts_compiler_api(root, existing_files, &mut facts);
+        if let Ok(pinned) = std::env::var("ONTO_TS_COMPILER") {
+            let pinned = pinned.trim();
+            if !pinned.is_empty() {
+                harvest_ts_pinned_compiler(root, pinned, existing_files, &mut facts);
+            }
+        } else {
+            facts.adapter_diagnostics.push("ts:skipped(no_ONTO_TS_COMPILER)".into());
+        }
     }
 
     facts
 }
 
 fn harvest_rust_cargo_metadata(root: &Path, existing_files: &BTreeSet<String>, facts: &mut ToolchainFacts) {
-    let Ok(out) = Command::new("cargo")
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .current_dir(root)
-        .output()
-    else {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["metadata", "--no-deps", "--format-version", "1"]).current_dir(root);
+    let text = match run_cmd_bounded(cmd, Duration::from_secs(15)) {
+        Ok((_, out)) => out,
+        Err(e) => {
+            facts.adapter_diagnostics.push(format!("rust:cargo-metadata(failed:{e})"));
+            return;
+        }
+    };
+    let Some(doc) = JsonParser::new(&text).parse_val() else {
+        facts.adapter_diagnostics.push("rust:cargo-metadata(failed:json_parse)".into());
         return;
     };
-    if !out.status.success() {
+    let Some(pkgs) = doc.get("packages").and_then(JsonVal::as_arr) else {
+        facts.adapter_diagnostics.push("rust:cargo-metadata(failed:missing_packages)".into());
         return;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    // Zero-dep lightweight extraction of workspace package names -> manifest_path & local path deps.
+    };
+
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let root_str = canon_root.to_string_lossy().to_string();
 
-    // Map crate name -> crate entry file relative to root (e.g. `crates/kernel/src/lib.rs`).
-    let mut pkg_entry: BTreeMap<String, String> = BTreeMap::new();
-    let mut pkg_deps: Vec<(String, String)> = Vec::new();
-
-    // Split on `"manifest_path":` blocks (each package in `packages` array has one).
-    let chunks: Vec<&str> = text.split("\"manifest_path\":").collect();
-    for ch in chunks.iter().skip(1) {
-        let Some(mpath) = extract_first_json_str(ch) else { continue };
-        let Some(rel_manifest) = mpath
+    let to_rel = |abs_path: &str| -> Option<String> {
+        let p = Path::new(abs_path);
+        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = canon.to_string_lossy();
+        let rel = s
             .strip_prefix(&root_str)
-            .map(|s| s.trim_start_matches('/').to_string())
-        else {
-            continue;
-        };
-        let pkg_dir = Path::new(&rel_manifest)
+            .or_else(|| abs_path.strip_prefix(&root.to_string_lossy().as_ref()))?
+            .trim_start_matches('/')
+            .replace('\\', "/");
+        if existing_files.contains(&rel) { Some(rel) } else { None }
+    };
+
+    let mut pkg_entry_by_name: BTreeMap<String, String> = BTreeMap::new();
+    let mut pkg_entry_by_dir: BTreeMap<String, String> = BTreeMap::new();
+    let mut raw_deps: Vec<(String, String, Option<String>)> = Vec::new();
+
+    for pkg in pkgs {
+        let Some(name) = pkg.get("name").and_then(JsonVal::as_str) else { continue };
+        let Some(mpath) = pkg.get("manifest_path").and_then(JsonVal::as_str) else { continue };
+        let pkg_dir = Path::new(mpath)
             .parent()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+            .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
-        let cand_lib = if pkg_dir.is_empty() { "src/lib.rs".into() } else { format!("{pkg_dir}/src/lib.rs") };
-        let cand_main = if pkg_dir.is_empty() { "src/main.rs".into() } else { format!("{pkg_dir}/src/main.rs") };
-        let entry = if existing_files.contains(&cand_lib) {
-            cand_lib
-        } else if existing_files.contains(&cand_main) {
-            cand_main
-        } else {
-            continue;
-        };
-        // Package name appears right before `"manifest_path"` in the previous chunk; also in `"targets"` `"name"`.
-        let prev = chunks[chunks.iter().position(|x| std::ptr::eq(*x, *ch)).unwrap_or(1) - 1];
-        let pkg_name = prev
-            .rsplit("\"name\":")
-            .next()
-            .and_then(extract_first_json_str)
-            .unwrap_or_default();
-        if pkg_name.is_empty() {
-            continue;
-        }
-        pkg_entry.insert(pkg_name.clone(), entry);
-        // Local path dependencies inside `"dependencies":[...]` mention `"path":"<root>/..."`
-        if let Some(deps_start) = ch.find("\"dependencies\":[") {
-            let deps_slice = &ch[deps_start..];
-            if let Some(deps_end) = deps_slice.find("],\"targets\"") {
-                let block = &deps_slice[..deps_end];
-                for dep_piece in block.split("\"name\":").skip(1) {
-                    if let Some(dname) = extract_first_json_str(dep_piece) {
-                        if dep_piece.contains("\"path\":\"") {
-                            pkg_deps.push((pkg_name.clone(), dname));
-                        }
+
+        // Pick primary entry target from `targets[].src_path` (prefer `lib` / `proc-macro`, else `bin`).
+        let mut lib_entry: Option<String> = None;
+        let mut bin_entry: Option<String> = None;
+        if let Some(targets) = pkg.get("targets").and_then(JsonVal::as_arr) {
+            for t in targets {
+                let Some(src_p) = t.get("src_path").and_then(JsonVal::as_str) else { continue };
+                let Some(rel) = to_rel(src_p) else { continue };
+                let kinds: Vec<&str> = t
+                    .get("kind")
+                    .and_then(JsonVal::as_arr)
+                    .map(|a| a.iter().filter_map(JsonVal::as_str).collect())
+                    .unwrap_or_default();
+                if kinds.iter().any(|k| matches!(*k, "lib" | "rlib" | "proc-macro" | "cdylib" | "staticlib")) {
+                    if lib_entry.is_none() {
+                        lib_entry = Some(rel);
                     }
+                } else if kinds.iter().any(|k| *k == "bin") && bin_entry.is_none() {
+                    bin_entry = Some(rel);
+                }
+            }
+        }
+        let Some(entry) = lib_entry.or(bin_entry) else { continue };
+        pkg_entry_by_name.insert(name.to_string(), entry.clone());
+        if !pkg_dir.is_empty() {
+            pkg_entry_by_dir.insert(pkg_dir, entry.clone());
+        }
+        if let Some(deps) = pkg.get("dependencies").and_then(JsonVal::as_arr) {
+            for dep in deps {
+                let Some(dname) = dep.get("name").and_then(JsonVal::as_str) else { continue };
+                let dpath = dep.get("path").and_then(JsonVal::as_str).map(|p| {
+                    std::fs::canonicalize(p)
+                        .unwrap_or_else(|_| Path::new(p).to_path_buf())
+                        .to_string_lossy()
+                        .to_string()
+                });
+                if dpath.is_some() {
+                    raw_deps.push((name.to_string(), dname.to_string(), dpath));
                 }
             }
         }
     }
 
-    if !pkg_entry.is_empty() {
-        facts.toolchains_used.push("rust:cargo-metadata".into());
-        for (src_pkg, dst_pkg) in pkg_deps {
-            if let (Some(sf), Some(df)) = (pkg_entry.get(&src_pkg), pkg_entry.get(&dst_pkg)) {
-                if sf != df {
-                    facts.import_edges.push((
-                        sf.clone(),
-                        df.clone(),
-                        format!("{sf}:L1"),
-                        format!("cargo_dep:{src_pkg}->{dst_pkg}"),
-                    ));
-                }
+    let mut edges_added = 0usize;
+    for (src_pkg, dst_pkg, dst_dir_opt) in raw_deps {
+        let Some(sf) = pkg_entry_by_name.get(&src_pkg) else { continue };
+        let df_opt = dst_dir_opt
+            .as_deref()
+            .and_then(|d| pkg_entry_by_dir.get(d))
+            .or_else(|| pkg_entry_by_name.get(&dst_pkg));
+        if let Some(df) = df_opt {
+            if sf != df {
+                facts.import_edges.push((
+                    sf.clone(),
+                    df.clone(),
+                    format!("{sf}:L1"),
+                    format!("cargo_dep:{src_pkg}->{dst_pkg}"),
+                ));
+                edges_added += 1;
             }
         }
     }
-}
-
-fn extract_first_json_str(s: &str) -> Option<String> {
-    let trimmed = s.trim_start();
-    let rest = trimmed.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut esc = false;
-    for c in rest.chars() {
-        if esc {
-            out.push(c);
-            esc = false;
-        } else if c == '\\' {
-            esc = true;
-        } else if c == '"' {
-            return Some(out);
-        } else {
-            out.push(c);
-        }
+    if !pkg_entry_by_name.is_empty() {
+        facts.toolchains_used.push(format!(
+            "rust:cargo-metadata(pkgs={},deps={edges_added})",
+            pkg_entry_by_name.len()
+        ));
     }
-    None
 }
 
 fn harvest_python_ast(root: &Path, existing_files: &BTreeSet<String>, facts: &mut ToolchainFacts) {
+    let py_rels: Vec<&str> = existing_files
+        .iter()
+        .filter(|f| f.ends_with(".py"))
+        .map(String::as_str)
+        .collect();
+    if py_rels.is_empty() {
+        return;
+    }
+    let stdin_list = py_rels.join("\n");
     let script = r#"
-import ast, os, sys
+import ast, collections, os, sys
 root = sys.argv[1]
-skip = {'.git','target','node_modules','__pycache__','.venv','venv','dist','build','.mypy_cache','.pytest_cache'}
+rels = [l.strip() for l in sys.stdin.read().splitlines() if l.strip()]
 py_mod = {}
-files = []
-for dp, dns, fns in os.walk(root):
-    dns[:] = [d for d in dns if d not in skip and not d.startswith('.')]
-    for fn in sorted(fns):
-        if fn.endswith('.py'):
-            full = os.path.join(dp, fn)
-            rel = os.path.relpath(full, root).replace(os.sep, '/')
-            files.append((rel, full))
-            mod = rel[:-3].replace('/', '.')
-            if mod.endswith('.__init__'): mod = mod[:-9]
-            py_mod[mod] = rel
-            py_mod[mod.rsplit('.', 1)[-1]] = rel
-for rel, full in files:
+stem_counts = collections.Counter(os.path.splitext(os.path.basename(r))[0] for r in rels)
+for rel in rels:
+    mod = rel[:-3].replace('/', '.')
+    if mod.endswith('.__init__'): mod = mod[:-9]
+    py_mod[mod] = rel
+for rel in rels:
+    full = os.path.join(root, rel)
     try:
         src = open(full, 'r', encoding='utf-8', errors='ignore').read()
         tree = ast.parse(src, filename=rel)
     except Exception:
         continue
     stem = os.path.splitext(os.path.basename(rel))[0]
+    spref = rel[:-3] if stem_counts[stem] > 1 else stem
+    rel_dir = os.path.dirname(rel)
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             pub = '1' if not node.name.startswith('_') else '0'
             kind = 'class' if isinstance(node, ast.ClassDef) else ('async_def' if isinstance(node, ast.AsyncFunctionDef) else 'def')
-            print(f"S\tsym:{stem}::{node.name}\t{rel}\t{node.lineno}\t{pub}\t{kind} {node.name}")
+            print(f"S\tsym:{spref}::{node.name}\t{rel}\t{node.lineno}\t{pub}\t{kind} {node.name}")
             if isinstance(node, ast.ClassDef):
                 for sub in node.body:
                     if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         spub = '1' if (pub == '1' and not sub.name.startswith('_')) else '0'
-                        print(f"S\tsym:{stem}::{node.name}::{sub.name}\t{rel}\t{sub.lineno}\t{spub}\tmethod {node.name}.{sub.name}")
+                        print(f"S\tsym:{spref}::{node.name}::{sub.name}\t{rel}\t{sub.lineno}\t{spub}\tmethod {node.name}.{sub.name}")
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
-                dst = py_mod.get(a.name) or py_mod.get(a.name.rsplit('.', 1)[-1])
+                dst = py_mod.get(a.name)
                 if dst and dst != rel:
                     print(f"I\t{rel}\t{dst}\t{rel}:L{node.lineno}\tpy_ast")
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            dst = py_mod.get(node.module) or py_mod.get(node.module.rsplit('.', 1)[-1])
+        elif isinstance(node, ast.ImportFrom):
+            dst = None
+            if node.level and node.level > 0:
+                base_parts = rel_dir.split('/') if rel_dir else []
+                up = max(0, len(base_parts) - (node.level - 1))
+                prefix = '.'.join(base_parts[:up])
+                full_mod = (prefix + '.' + node.module) if (prefix and node.module) else (node.module or prefix)
+                dst = py_mod.get(full_mod)
+            elif node.module:
+                dst = py_mod.get(node.module)
             if dst and dst != rel:
                 print(f"I\t{rel}\t{dst}\t{rel}:L{node.lineno}\tpy_ast")
 "#;
-    let Ok(out) = Command::new("python3").args(["-c", script, &root.to_string_lossy()]).output() else {
-        return;
+    let mut cmd = Command::new("python3");
+    cmd.args(["-c", script, &root.to_string_lossy()]);
+    let stdout = match run_cmd_bounded_with_stdin(cmd, Some(&stdin_list), Duration::from_secs(15)) {
+        Ok((_, out)) => out,
+        Err(e) => {
+            facts.adapter_diagnostics.push(format!("python:ast(failed:{e})"));
+            return;
+        }
     };
-    if !out.status.success() {
-        return;
-    }
     let mut added = 0usize;
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    for line in stdout.lines() {
         let p: Vec<&str> = line.split('\t').collect();
         if p.first() == Some(&"S") && p.len() >= 6 {
             let rel = p[2];
@@ -451,51 +871,71 @@ for rel, full in files:
         }
     }
     if added > 0 {
-        facts.toolchains_used.push("python:ast".into());
+        facts.toolchains_used.push(format!("python:ast(facts={added})"));
     }
 }
 
 fn harvest_go_packages(root: &Path, existing_files: &BTreeSet<String>, facts: &mut ToolchainFacts) {
-    let Ok(out) = Command::new("go")
-        .args(["list", "-f", "{{.ImportPath}}\t{{.Dir}}\t{{join .Imports \",\"}}\t{{join .TestImports \",\"}}", "./..."])
-        .current_dir(root)
-        .output()
-    else {
-        return;
+    let mut cmd = Command::new("go");
+    cmd.args([
+        "list",
+        "-f",
+        "{{.ImportPath}}\t{{.Dir}}\t{{join .GoFiles \",\"}}\t{{join .Imports \",\"}}\t{{join .TestImports \",\"}}\t{{join .XTestImports \",\"}}",
+        "./...",
+    ])
+    .current_dir(root);
+    let stdout = match run_cmd_bounded(cmd, Duration::from_secs(15)) {
+        Ok((_, out)) => out,
+        Err(e) => {
+            facts.adapter_diagnostics.push(format!("go:list(failed:{e})"));
+            return;
+        }
     };
-    if !out.status.success() {
-        return;
-    }
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let root_str = canon_root.to_string_lossy().to_string();
     let mut pkg_rep_file: BTreeMap<String, String> = BTreeMap::new();
     let mut raw_deps: Vec<(String, Vec<String>)> = Vec::new();
 
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    for line in stdout.lines() {
         let p: Vec<&str> = line.split('\t').collect();
-        if p.len() < 4 {
+        if p.len() < 6 {
             continue;
         }
         let imp_path = p[0].to_string();
         let dir = p[1];
-        let rel_dir = dir
+        let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| Path::new(dir).to_path_buf());
+        let rel_dir = canon_dir
+            .to_string_lossy()
             .strip_prefix(&root_str)
             .map(|s| s.trim_start_matches('/').replace('\\', "/"))
             .unwrap_or_default();
-        let rep = existing_files.iter().find(|f| {
-            f.ends_with(".go")
-                && !f.ends_with("_test.go")
-                && (if rel_dir.is_empty() { !f.contains('/') } else { f.starts_with(&format!("{rel_dir}/")) })
-        });
+        // Exact package directory membership using GoFiles (never prefix-match child packages like `api/detail`!).
+        let rep = p[2]
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|gf| if rel_dir.is_empty() { gf.to_string() } else { format!("{rel_dir}/{gf}") })
+            .find(|cand| existing_files.contains(cand))
+            .or_else(|| {
+                existing_files
+                    .iter()
+                    .find(|f| {
+                        f.ends_with(".go")
+                            && !f.ends_with("_test.go")
+                            && Path::new(f.as_str()).parent().map(|d| d.to_string_lossy().replace('\\', "/")).unwrap_or_default() == rel_dir
+                    })
+                    .cloned()
+            });
         if let Some(rf) = rep {
-            pkg_rep_file.insert(imp_path.clone(), rf.clone());
-            let mut imps: Vec<String> = p[2].split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
-            imps.extend(p[3].split(',').filter(|s| !s.is_empty()).map(str::to_string));
+            pkg_rep_file.insert(imp_path.clone(), rf);
+            let mut imps: Vec<String> = Vec::new();
+            for col in [p[3], p[4], p[5]] {
+                imps.extend(col.split(',').filter(|s| !s.is_empty()).map(str::to_string));
+            }
             raw_deps.push((imp_path, imps));
         }
     }
+    let mut edges_added = 0usize;
     if !pkg_rep_file.is_empty() {
-        facts.toolchains_used.push("go:list".into());
         for (src_pkg, imps) in raw_deps {
             if let Some(sf) = pkg_rep_file.get(&src_pkg) {
                 for dst_pkg in imps {
@@ -507,25 +947,29 @@ fn harvest_go_packages(root: &Path, existing_files: &BTreeSet<String>, facts: &m
                                 format!("{sf}:L1"),
                                 format!("go_pkg:{dst_pkg}"),
                             ));
+                            edges_added += 1;
                         }
                     }
                 }
             }
         }
+        facts.toolchains_used.push(format!("go:list(pkgs={},deps={edges_added})", pkg_rep_file.len()));
     }
 }
 
-fn harvest_ts_compiler_api(root: &Path, existing_files: &BTreeSet<String>, facts: &mut ToolchainFacts) {
+fn harvest_ts_pinned_compiler(root: &Path, pinned_ts_path: &str, existing_files: &BTreeSet<String>, facts: &mut ToolchainFacts) {
     let script = r#"
 const fs = require('fs'), path = require('path');
 let ts;
-try { ts = require(require.resolve('typescript', { paths: [process.argv[1]] })); } catch { process.exit(0); }
+try { ts = require(process.argv[2]); } catch (e) { process.stderr.write(String(e)); process.exit(2); }
+if (!ts || !ts.sys || typeof ts.findConfigFile !== 'function') { process.stderr.write('incompatible_ts_api'); process.exit(3); }
 const root = process.argv[1];
 const cfgPath = ts.findConfigFile(root, ts.sys.fileExists, 'tsconfig.json');
 if (!cfgPath) process.exit(0);
 const cfg = ts.readConfigFile(cfgPath, ts.sys.readFile);
 const parsed = ts.parseJsonConfigFileContent(cfg.config, ts.sys, path.dirname(cfgPath));
-for (const file of (parsed.fileNames || []).slice(0, 300)) {
+const host = ts.createCompilerHost(parsed.options);
+for (const file of (parsed.fileNames || []).slice(0, 400)) {
   const rel = path.relative(root, file).replace(/\\/g, '/');
   if (rel.startsWith('..') || rel.includes('node_modules')) continue;
   let txt; try { txt = fs.readFileSync(file, 'utf8'); } catch { continue; }
@@ -537,31 +981,32 @@ for (const file of (parsed.fileNames || []).slice(0, 300)) {
     if (isExp && node.name && node.name.text) {
       console.log(`S\tsym:${stem}::${node.name.text}\t${rel}\t${lno}\t1\texport ${node.name.text}`);
     }
-    if (ts.isImportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
-      const spec = node.moduleSpecifier.text;
-      if (spec.startsWith('.')) {
-        const base = path.resolve(path.dirname(file), spec);
-        for (const ext of ['.ts', '.tsx', '.js', '/index.ts', '/index.tsx']) {
-          const cand = base + ext;
-          if (fs.existsSync(cand)) {
-            const drel = path.relative(root, cand).replace(/\\/g, '/');
-            console.log(`I\t${rel}\t${drel}\t${rel}:L${lno}\tts_ast`);
-            break;
-          }
+    const spec = (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)
+      ? node.moduleSpecifier.text : null;
+    if (spec) {
+      const resolved = ts.resolveModuleName(spec, file, parsed.options, host);
+      const rf = resolved && resolved.resolvedModule && resolved.resolvedModule.resolvedFileName;
+      if (rf && !rf.includes('node_modules')) {
+        const drel = path.relative(root, rf).replace(/\\/g, '/');
+        if (!drel.startsWith('..') && drel !== rel) {
+          console.log(`I\t${rel}\t${drel}\t${rel}:L${lno}\tts_ast`);
         }
       }
     }
   });
 }
 "#;
-    let Ok(out) = Command::new("node").args(["-e", script, &root.to_string_lossy()]).output() else {
-        return;
+    let mut cmd = Command::new("node");
+    cmd.args(["-e", script, &root.to_string_lossy(), pinned_ts_path]);
+    let stdout = match run_cmd_bounded(cmd, Duration::from_secs(15)) {
+        Ok((_, out)) => out,
+        Err(e) => {
+            facts.adapter_diagnostics.push(format!("ts:pinned(failed:{e})"));
+            return;
+        }
     };
-    if !out.status.success() {
-        return;
-    }
     let mut added = 0usize;
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    for line in stdout.lines() {
         let p: Vec<&str> = line.split('\t').collect();
         if p.first() == Some(&"S") && p.len() >= 6 && existing_files.contains(p[2]) {
             let lno = p[3].parse::<usize>().unwrap_or(1);
@@ -573,16 +1018,26 @@ for (const file of (parsed.fileNames || []).slice(0, 300)) {
         }
     }
     if added > 0 {
-        facts.toolchains_used.push("ts:compiler-api".into());
+        facts.toolchains_used.push(format!("ts:pinned(facts={added})"));
     }
 }
 
 /// Apply harvested native toolchain facts cleanly into `g` (deduplicating edges and promoting public symbols).
-pub fn merge_toolchain_facts(g: &mut OntologyGraph, facts: &ToolchainFacts) {
-    if !facts.toolchains_used.is_empty() {
+pub fn merge_toolchain_facts(g: &mut OntologyGraph, facts: &ToolchainFacts) -> (usize, usize) {
+    let mut merged_syms = 0usize;
+    let mut merged_imports = 0usize;
+    if facts.toolchains_used.is_empty() {
+        g.meta.remove("native_toolchains");
+    } else {
         g.meta.insert("native_toolchains".into(), facts.toolchains_used.join(","));
     }
+    if facts.adapter_diagnostics.is_empty() {
+        g.meta.remove("adapter_diagnostics");
+    } else {
+        g.meta.insert("adapter_diagnostics".into(), facts.adapter_diagnostics.join("; "));
+    }
     for (sym_id, rel, lno, is_pub, sig) in &facts.symbols {
+        let existed = g.nodes.contains_key(sym_id);
         let entry = g.nodes.entry(sym_id.clone()).or_insert_with(|| Node {
             id: sym_id.clone(),
             kind: "symbol".into(),
@@ -593,6 +1048,9 @@ pub fn merge_toolchain_facts(g: &mut OntologyGraph, facts: &ToolchainFacts) {
             proof: if *is_pub { "PUBLIC_ENTRY".into() } else { String::new() },
             hash: String::new(),
         });
+        if !existed {
+            merged_syms += 1;
+        }
         if *is_pub && !entry.proof.contains("PUBLIC_ENTRY") {
             entry.proof = if entry.proof.is_empty() {
                 "PUBLIC_ENTRY".into()
@@ -619,6 +1077,7 @@ pub fn merge_toolchain_facts(g: &mut OntologyGraph, facts: &ToolchainFacts) {
                 anchor: anchor.clone(),
                 note: note.clone(),
             });
+            merged_imports += 1;
         }
     }
     for (src, rel, dst, anchor, note) in &facts.extra_edges {
@@ -633,11 +1092,13 @@ pub fn merge_toolchain_facts(g: &mut OntologyGraph, facts: &ToolchainFacts) {
             });
         }
     }
+    (merged_syms, merged_imports)
 }
 
 /// Compute scale-invariant graph cut around `core_files`:
 /// - `outside_boundaries`: files OUTSIDE `core_files` connected by `imports`, `calls`, or `async_boundary`
-/// - `untested_public_entries`: `PUBLIC_ENTRY` symbols in `core_files` with 0 test callers
+/// - `untested_public_entries`: `PUBLIC_ENTRY` symbols in `core_files` with 0 observed test callers
+///   (including BOTH `tests/*` files AND inline `#[cfg(test)]`/`#[test]` symbols in the same file!)
 /// - `async_boundaries`: `async_boundary` edges touching `core_files`
 pub fn compute_boundary_cut(g: &OntologyGraph, core_files: &BTreeSet<String>, is_test_fn: impl Fn(&str) -> bool) -> BoundaryCutReport {
     let mut rep = BoundaryCutReport {
@@ -648,28 +1109,37 @@ pub fn compute_boundary_cut(g: &OntologyGraph, core_files: &BTreeSet<String>, is
         return rep;
     }
 
-    // Map symbol ID -> base file path
     let mut sym_file: BTreeMap<&str, String> = BTreeMap::new();
+    let mut test_syms: BTreeSet<&str> = BTreeSet::new();
     let mut pub_syms_in_core: Vec<(&str, String)> = Vec::new();
     for n in g.nodes.values() {
         if n.kind == "symbol" {
             let base = n.anchor.split(":L").next().unwrap_or(&n.anchor).to_string();
             sym_file.insert(n.id.as_str(), base.clone());
-            if core_files.contains(&base) && !is_test_fn(&base) && n.proof.contains("PUBLIC_ENTRY") {
+            if is_test_fn(&base) || n.proof.contains("TEST_FN") {
+                test_syms.insert(n.id.as_str());
+            }
+            if core_files.contains(&base)
+                && !is_test_fn(&base)
+                && !n.proof.contains("TEST_FN")
+                && n.proof.contains("PUBLIC_ENTRY")
+            {
                 pub_syms_in_core.push((n.id.as_str(), n.anchor.clone()));
             }
         }
     }
 
-    // Count direct test callers for every symbol
     let mut test_called_syms: BTreeSet<&str> = BTreeSet::new();
     for e in &g.edges {
         if e.rel == "calls" {
-            let src_f = sym_file
-                .get(e.src.as_str())
-                .map(String::as_str)
-                .unwrap_or_else(|| e.anchor.split(":L").next().unwrap_or(""));
-            if is_test_fn(src_f) {
+            let src_is_test = test_syms.contains(e.src.as_str())
+                || is_test_fn(
+                    sym_file
+                        .get(e.src.as_str())
+                        .map(String::as_str)
+                        .unwrap_or_else(|| e.anchor.split(":L").next().unwrap_or("")),
+                );
+            if src_is_test {
                 test_called_syms.insert(e.dst.as_str());
             }
         }
@@ -681,7 +1151,6 @@ pub fn compute_boundary_cut(g: &OntologyGraph, core_files: &BTreeSet<String>, is
     }
     rep.untested_public_entries.sort();
 
-    // Outside interacting files & async boundaries crossing the cut
     let mut outside_reasons: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
     let mut async_seen: BTreeSet<String> = BTreeSet::new();
 

@@ -8,7 +8,7 @@
 use crate::calendar::{resolve_relative, Date};
 use crate::store::{Anchor, Edge, Node, OntologyGraph, SearchLog, VaultLock};
 use crate::{FsSourceView, SourceView};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,7 +24,7 @@ fn read_anchor_text(a: &Anchor, source: Option<&dyn SourceView>) -> Option<Strin
 
 fn usage() {
     eprintln!(
-        "onto-oracle v0.11.9 — Dual-Profile Semantic-Ontology & Honest Proof Engine\n\n\
+        "onto-oracle v0.12.0 — Dual-Profile Semantic-Ontology & Honest Proof Engine\n\n\
 PROFILES:\n\
   onto-oracle [--state|-s <file>] <cmd> ...            Simple Coding & Memory (lean 4-verb: init/ask/note/check)\n\
   onto-oracle --research [--state|-s <file>] <cmd> ... Advanced Research (or `onto-research`: hardware/kernel axioms, candidates, theorems, refute, dead-kernel surfacing, idle-GPU guard)\n\n\
@@ -355,7 +355,7 @@ pub fn format_receipt_json(g: &OntologyGraph, r: &ReceiptReport, relocated: usiz
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     format!(
-        "{{\"schema_version\":1,\"oracle_version\":\"0.11.9\",\"receipt_id\":{},\"revision\":{},\"verdict\":{},\"tainted\":{},\"relocated\":{},\"stale\":{},\"taints\":{},\"unknown_surfaces\":{},\"trust_items\":{},\"counts\":{{\"anchors\":{},\"symbols\":{},\"sync_sites\":{},\"working\":{},\"certified\":{},\"tested_dynamic\":{},\"stale\":{},\"open_assumptions\":{},\"open_mutants\":{},\"proofs\":{}}},\"obligations\":{}}}",
+        "{{\"schema_version\":1,\"oracle_version\":\"0.12.0\",\"receipt_id\":{},\"revision\":{},\"verdict\":{},\"tainted\":{},\"relocated\":{},\"stale\":{},\"taints\":{},\"unknown_surfaces\":{},\"trust_items\":{},\"counts\":{{\"anchors\":{},\"symbols\":{},\"sync_sites\":{},\"working\":{},\"certified\":{},\"tested_dynamic\":{},\"stale\":{},\"open_assumptions\":{},\"open_mutants\":{},\"proofs\":{}}},\"obligations\":{}}}",
         json_esc(&r.receipt_hash),
         revision,
         json_esc(&r.verdict),
@@ -395,7 +395,7 @@ fn cmd_draft(g: &OntologyGraph, target: Option<&str>) {
         println!("# onto-oracle draft: no matching indexed anchors (run `onto-oracle init <repo>` first)");
         return;
     }
-    println!("# onto-oracle v0.11.9 pre-anchored DSL draft (pipe edited output to `onto-oracle note -`)");
+    println!("# onto-oracle v0.12.0 pre-anchored DSL draft (pipe edited output to `onto-oracle note -`)");
     for a in anchors {
         let stem: String = Path::new(&a.id)
             .file_stem()
@@ -495,8 +495,25 @@ pub fn refresh_working_anchors_with_source(g: &mut OntologyGraph, source: Option
             let n = &g.nodes[&nid];
             (n.anchor.clone(), n.hash.clone(), n.status.clone())
         };
-        let (base_aid, Some(lno)) = parse_line_anchor(&anchor_str) else { continue; };
-        let Some(anc) = resolve_anchor(g, &base_aid).cloned() else { continue; };
+        let (base_aid, Some((start_lno, end_lno))) = parse_line_range_checked(&anchor_str).unwrap_or_else(|_| {
+            let (b, l) = parse_line_anchor(&anchor_str);
+            (b, l.map(|v| (v, v)))
+        }) else {
+            continue;
+        };
+        let Some(anc) = resolve_anchor(g, &base_aid).cloned() else {
+            if let Some(n) = g.nodes.get_mut(&nid) {
+                if cur_status != "STALE" && cur_status != "STALE_PROOF" {
+                    n.status = if matches!(cur_status.as_str(), "PROVED" | "TESTED_DYNAMIC" | "CERTIFIED") {
+                        "STALE_PROOF".into()
+                    } else {
+                        "STALE".into()
+                    };
+                }
+                staled += 1;
+            }
+            continue;
+        };
         let Some(txt) = read_anchor_text(&anc, source) else {
             if let Some(n) = g.nodes.get_mut(&nid) {
                 n.status = if matches!(cur_status.as_str(), "PROVED" | "TESTED_DYNAMIC" | "CERTIFIED") { "STALE_PROOF".into() } else { "STALE".into() };
@@ -505,11 +522,21 @@ pub fn refresh_working_anchors_with_source(g: &mut OntologyGraph, source: Option
             continue;
         };
         let lines: Vec<&str> = txt.lines().collect();
-        let idx = lno.saturating_sub(1);
+        let idx = start_lno.saturating_sub(1);
+        let end_idx = end_lno.saturating_sub(1).min(lines.len().saturating_sub(1));
         if idx < lines.len() {
-            let (exact3, line1) = hash_matches_line(&want_hash, &lines, idx);
-            if exact3 || line1 {
-                continue; // Line still intact at same position!
+            let mut matched_in_range = false;
+            for k in idx..=end_idx.max(idx) {
+                if k < lines.len() {
+                    let (exact3, line1) = hash_matches_line(&want_hash, &lines, k);
+                    if exact3 || line1 {
+                        matched_in_range = true;
+                        break;
+                    }
+                }
+            }
+            if matched_in_range {
+                continue; // Line still intact at declared position/range!
             }
         }
         // Search within ±120 lines: prefer unique 3-line context match, else unique 1-line match; >1 match => AMBIGUOUS_RELOC!
@@ -811,21 +838,47 @@ fn extract_symbol(ext: &str, raw_line: &str) -> Option<(String, bool)> {
                     }
                 }
             }
-            if !t.ends_with(';') && t.contains('(') && !t.starts_with("if") && !t.starts_with("for") && !t.starts_with("while") && !t.starts_with("switch") && !t.starts_with("return") {
-                if let Some(lp) = t.find('(') {
-                    let before = t[..lp].trim_end();
+            let is_header = matches!(ext, "h" | "hpp" | "hh");
+            let stripped = crate::native_graph::strip_code_literals_and_comments(t, ext);
+            let st = stripped.trim();
+            let header_proto_ok = is_header
+                && st.ends_with(';')
+                && !st.contains('=')
+                && !st.starts_with("using ")
+                && !st.starts_with("typedef ")
+                && !st.starts_with("friend ")
+                && !st.starts_with("return ");
+            if (!st.ends_with(';') || header_proto_ok)
+                && st.contains('(')
+                && !st.starts_with("if")
+                && !st.starts_with("for")
+                && !st.starts_with("while")
+                && !st.starts_with("switch")
+                && !st.starts_with("return")
+            {
+                if let Some(lp) = st.find('(') {
+                    let before = st[..lp].trim_end();
                     let tok = before
                         .split(|c: char| c.is_whitespace() || c == '*' || c == '&')
                         .next_back()
                         .unwrap_or("");
                     let clean = tok.trim_start_matches('~');
+                    let is_c_ctrl_kw = |w: &str| {
+                        matches!(
+                            w,
+                            "if" | "for" | "while" | "switch" | "catch" | "return" | "sizeof"
+                                | "typeof" | "else" | "case" | "default" | "delete" | "new"
+                                | "static_cast" | "reinterpret_cast" | "const_cast" | "dynamic_cast"
+                                | "decltype" | "alignof" | "noexcept" | "namespace" | "template"
+                        )
+                    };
                     if !clean.is_empty()
                         && clean.chars().all(|c| is_ident_char(c) || c == ':')
-                        && !is_common_kw(clean)
-                        && (t.contains('{') || raw_line.ends_with(')') || before.contains("::"))
+                        && !is_c_ctrl_kw(clean)
+                        && (st.contains('{') || st.ends_with(')') || before.contains("::") || header_proto_ok)
                     {
                         let short = clean.rsplit("::").next().unwrap_or(clean);
-                        if !short.is_empty() && !is_common_kw(short) {
+                        if !short.is_empty() && !is_c_ctrl_kw(short) {
                             return Some((clean.to_string(), true));
                         }
                     }
@@ -1060,6 +1113,9 @@ pub fn ingest_code_from_source(g: &mut OntologyGraph, view: &dyn SourceView, qui
         g.meta.entry("baseline_root".into()).or_insert(root_label);
     }
     if !is_single_file {
+        let live_rels: BTreeSet<&str> = entries.iter().map(|(_, rel, _, _)| rel.as_str()).collect();
+        // Prune deleted code anchors on full-dir refresh while keeping memory-bank episode anchors.
+        g.anchors.retain(|id, a| !a.iso_date.is_empty() || live_rels.contains(id.as_str()));
         g.nodes.retain(|_, n| !is_raw_code_node(n));
         g.edges.retain(|e| !is_raw_code_edge(e));
     }
@@ -1085,6 +1141,20 @@ fn cmd_ingest_code(g: &mut OntologyGraph, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn sym_prefix_for(rel: &str, stem_counts: &HashMap<String, usize>) -> String {
+    let p = Path::new(rel);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    if stem_counts.get(stem).copied().unwrap_or(0) > 1 {
+        let without_ext = match rel.rsplit_once('.') {
+            Some((base, _)) if !base.is_empty() => base,
+            _ => rel,
+        };
+        without_ext.to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
 fn ingest_code_entries(
     g: &mut OntologyGraph,
     entries: &[(String, String, String, String)],
@@ -1097,6 +1167,8 @@ fn ingest_code_entries(
     let mut bare_to_nids: HashMap<String, Vec<String>> = HashMap::new();
     let mut basename_to_rel: HashMap<String, Vec<String>> = HashMap::new();
     let mut stem_to_rel: HashMap<String, Vec<String>> = HashMap::new();
+    let mut stem_counts: HashMap<String, usize> = HashMap::new();
+    let mut rel_set: HashSet<String> = HashSet::new();
     // Per-file Python alias map: alias_ident -> target bare symbol or stem
     let mut file_aliases: HashMap<String, HashMap<String, (String, Option<String>)>> = HashMap::new();
 
@@ -1105,8 +1177,26 @@ fn ingest_code_entries(
         let bname = rp.file_name().and_then(|s| s.to_str()).unwrap_or(rel).to_string();
         let stem = rp.file_stem().and_then(|s| s.to_str()).unwrap_or(rel).to_string();
         basename_to_rel.entry(bname).or_default().push(rel.clone());
-        stem_to_rel.entry(stem).or_default().push(rel.clone());
+        stem_to_rel.entry(stem.clone()).or_default().push(rel.clone());
+        *stem_counts.entry(stem).or_insert(0) += 1;
+        rel_set.insert(rel.clone());
     }
+
+    // O(1) edge deduplication set during ingestion (avoids O(E^2) linear scans on large repos).
+    let mut edge_keys: HashSet<(String, String, String)> = g
+        .edges
+        .iter()
+        .map(|e| (e.src.clone(), e.rel.clone(), e.dst.clone()))
+        .collect();
+    let mut add_edge_fast = |g: &mut OntologyGraph, src: String, rel: String, dst: String, anchor: String, note: String| -> bool {
+        let key = (src.clone(), rel.clone(), dst.clone());
+        if edge_keys.insert(key) {
+            g.edges.push(Edge { src, rel, dst, anchor, note });
+            true
+        } else {
+            false
+        }
+    };
 
     // Pass 1: Anchors, Symbols, Sync/Lock sites, and Includes/Imports/Aliases
     for (anchor_path, rel, ext, txt) in entries {
@@ -1114,33 +1204,86 @@ fn ingest_code_entries(
             rel.clone(),
             Anchor { id: rel.clone(), raw_date: String::new(), iso_date: String::new(), path: anchor_path.clone() },
         );
-        let stem = Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+        let spref = sym_prefix_for(rel, &stem_counts);
+        let is_c_like = matches!(ext.as_str(), "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh");
         let mut cur_class: Option<String> = None;
+        let mut brace_depth: i32 = 0;
+        let mut rust_cfg_test_pending = false;
+        let mut rust_test_mod_depth: Option<i32> = None;
+        let mut pending_rust_test_attr = false;
+        let mut cpp_scopes: Vec<(String, bool, i32)> = Vec::new();
+        let mut cpp_pending_type: Option<(String, bool)> = None;
 
         for (li, line) in txt.lines().enumerate() {
             let lno = li + 1;
             let t = line.trim();
+            let stripped_code = crate::native_graph::strip_code_literals_and_comments(line, ext);
+            let st = stripped_code.trim();
+            let opens = st.chars().filter(|&c| c == '{').count() as i32;
+            let closes = st.chars().filter(|&c| c == '}').count() as i32;
+
+            // Track Rust inline `#[cfg(test)]` modules & `#[test]` functions so they count as test callers.
+            if ext == "rs" {
+                if st.contains("#[cfg(test)]") {
+                    rust_cfg_test_pending = true;
+                }
+                if st.contains("#[test]")
+                    || st.contains("#[tokio::test]")
+                    || st.contains("#[async_std::test]")
+                    || st.contains("#[rstest]")
+                {
+                    pending_rust_test_attr = true;
+                }
+                if rust_cfg_test_pending && opens > 0 && !st.starts_with('#') {
+                    rust_test_mod_depth = Some(brace_depth);
+                    rust_cfg_test_pending = false;
+                }
+            }
+
+            // Track C/C++ class/struct access specifiers (`class` defaults private, `struct` defaults public).
+            if is_c_like {
+                if let Some((pname, is_pub)) = cpp_pending_type.take() {
+                    if opens > 0 {
+                        cpp_scopes.push((pname, is_pub, brace_depth));
+                    } else if !st.is_empty() && !st.ends_with(';') {
+                        cpp_pending_type = Some((pname, is_pub));
+                    }
+                }
+                if st == "public:" || st.starts_with("public:") {
+                    if let Some(top) = cpp_scopes.last_mut() {
+                        top.1 = true;
+                    }
+                } else if st == "private:" || st.starts_with("private:") || st == "protected:" || st.starts_with("protected:") {
+                    if let Some(top) = cpp_scopes.last_mut() {
+                        top.1 = false;
+                    }
+                }
+            }
+
             // C/C++ #include "..."
             if let Some(rest) = t.strip_prefix("#include \"") {
                 if let Some(inc) = rest.split('"').next() {
                     let inc_base = Path::new(inc).file_name().and_then(|s| s.to_str()).unwrap_or(inc);
                     if let Some(targets) = basename_to_rel.get(inc_base) {
                         for dst_rel in targets {
-                            if dst_rel != rel && push_unique_edge(g, format!("file:{rel}"), "imports".into(), format!("file:{dst_rel}"), format!("{rel}:L{lno}"), String::new()) {
+                            if dst_rel != rel && add_edge_fast(g, format!("file:{rel}"), "imports".into(), format!("file:{dst_rel}"), format!("{rel}:L{lno}"), String::new()) {
                                 import_edges += 1;
                             }
                         }
                     }
                 }
             } else if ext == "py" {
-                // Python `from <mod> import <sym> [as <alias>]` or `import <mod> [as <alias>]`
+                // Python `from <mod> import <sym> [as <alias>]` or `import <mod> [as <alias>]` (filter to `.py` targets only!)
                 if let Some(rest) = t.strip_prefix("from ") {
                     if let Some((mod_part, imp_part)) = rest.split_once(" import ") {
                         let mod_clean = mod_part.trim().trim_start_matches('.');
                         let mod_last = mod_clean.rsplit('.').next().unwrap_or(mod_clean);
                         if let Some(targets) = stem_to_rel.get(mod_last) {
                             for dst_rel in targets {
-                                if dst_rel != rel && push_unique_edge(g, format!("file:{rel}"), "imports".into(), format!("file:{dst_rel}"), format!("{rel}:L{lno}"), String::new()) {
+                                if dst_rel != rel
+                                    && dst_rel.ends_with(".py")
+                                    && add_edge_fast(g, format!("file:{rel}"), "imports".into(), format!("file:{dst_rel}"), format!("{rel}:L{lno}"), String::new())
+                                {
                                     import_edges += 1;
                                 }
                             }
@@ -1167,7 +1310,10 @@ fn ingest_code_entries(
                         let mod_last = mod_p.rsplit('.').next().unwrap_or(mod_p);
                         if let Some(targets) = stem_to_rel.get(mod_last) {
                             for dst_rel in targets {
-                                if dst_rel != rel && push_unique_edge(g, format!("file:{rel}"), "imports".into(), format!("file:{dst_rel}"), format!("{rel}:L{lno}"), String::new()) {
+                                if dst_rel != rel
+                                    && dst_rel.ends_with(".py")
+                                    && add_edge_fast(g, format!("file:{rel}"), "imports".into(), format!("file:{dst_rel}"), format!("{rel}:L{lno}"), String::new())
+                                {
                                     import_edges += 1;
                                 }
                             }
@@ -1179,18 +1325,63 @@ fn ingest_code_entries(
                 }
             } else if ext == "rs" {
                 let mut target_mod: Option<&str> = None;
+                let mut is_mod_decl = false;
                 if let Some(r) = t.strip_prefix("mod ").or_else(|| t.strip_prefix("pub mod ")).or_else(|| t.strip_prefix("pub(crate) mod ")) {
                     if r.contains(';') {
                         target_mod = first_ident(r);
+                        is_mod_decl = true;
                     }
                 } else if let Some(r) = t.strip_prefix("use crate::").or_else(|| t.strip_prefix("use super::")).or_else(|| t.strip_prefix("pub use crate::")) {
                     target_mod = first_ident(r);
                 }
                 if let Some(m) = target_mod {
-                    if let Some(targets) = stem_to_rel.get(m) {
-                        for dst_rel in targets {
-                            if dst_rel != rel && push_unique_edge(g, format!("file:{rel}"), "imports".into(), format!("file:{dst_rel}"), format!("{rel}:L{lno}"), String::new()) {
+                    let parent = Path::new(rel).parent().and_then(|p| p.to_str()).unwrap_or("");
+                    let cur_stem = Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                    let mut local_cands = Vec::new();
+                    if parent.is_empty() {
+                        local_cands.push(format!("{m}.rs"));
+                        local_cands.push(format!("{m}/mod.rs"));
+                        if cur_stem != "lib" && cur_stem != "main" && cur_stem != "mod" {
+                            local_cands.push(format!("{cur_stem}/{m}.rs"));
+                            local_cands.push(format!("{cur_stem}/{m}/mod.rs"));
+                        }
+                    } else {
+                        local_cands.push(format!("{parent}/{m}.rs"));
+                        local_cands.push(format!("{parent}/{m}/mod.rs"));
+                        if cur_stem != "lib" && cur_stem != "main" && cur_stem != "mod" {
+                            local_cands.push(format!("{parent}/{cur_stem}/{m}.rs"));
+                            local_cands.push(format!("{parent}/{cur_stem}/{m}/mod.rs"));
+                        }
+                    }
+                    let mut matched_local = false;
+                    for cand in local_cands {
+                        if cand != *rel && rel_set.contains(&cand) {
+                            matched_local = true;
+                            if add_edge_fast(g, format!("file:{rel}"), "imports".into(), format!("file:{cand}"), format!("{rel}:L{lno}"), String::new()) {
                                 import_edges += 1;
+                            }
+                        }
+                    }
+                    if !matched_local && !is_mod_decl {
+                        let mod_suffix = format!("/{m}/mod.rs");
+                        if let Some(targets) = stem_to_rel.get(m) {
+                            for dst_rel in targets {
+                                if dst_rel != rel
+                                    && dst_rel.ends_with(".rs")
+                                    && add_edge_fast(g, format!("file:{rel}"), "imports".into(), format!("file:{dst_rel}"), format!("{rel}:L{lno}"), String::new())
+                                {
+                                    import_edges += 1;
+                                }
+                            }
+                        }
+                        if let Some(mod_targets) = basename_to_rel.get("mod.rs") {
+                            for dst_rel in mod_targets {
+                                if dst_rel != rel
+                                    && (dst_rel.ends_with(&mod_suffix) || dst_rel == &format!("{m}/mod.rs"))
+                                    && add_edge_fast(g, format!("file:{rel}"), "imports".into(), format!("file:{dst_rel}"), format!("{rel}:L{lno}"), String::new())
+                                {
+                                    import_edges += 1;
+                                }
                             }
                         }
                     }
@@ -1204,7 +1395,7 @@ fn ingest_code_entries(
                             let cand_file = format!("{base_stem}.{candidate_ext}");
                             if let Some(targets) = basename_to_rel.get(&cand_file) {
                                 if targets.len() == 1 && &targets[0] != rel {
-                                    if push_unique_edge(g, format!("file:{rel}"), "imports".into(), format!("file:{}", targets[0]), format!("{rel}:L{lno}"), String::new()) {
+                                    if add_edge_fast(g, format!("file:{rel}"), "imports".into(), format!("file:{}", targets[0]), format!("{rel}:L{lno}"), String::new()) {
                                         import_edges += 1;
                                     }
                                 }
@@ -1215,10 +1406,10 @@ fn ingest_code_entries(
             }
 
             // Concurrency / sync / ordering / durability sites (production code only — never let test mocks eat the sync cap)
-            if !is_test_path(rel) {
+            if !is_test_path(rel) && rust_test_mod_depth.is_none() {
                 if let Some(tag) = detect_sync_tag(line) {
                     if syncs < 450 {
-                        let sid = format!("sync:{stem}:L{lno}");
+                        let sid = format!("sync:{spref}:L{lno}");
                         g.nodes.insert(
                             sid.clone(),
                             Node {
@@ -1248,16 +1439,40 @@ fn ingest_code_entries(
                 }
             }
 
+            let cpp_public_scope = cpp_scopes.last().map(|(_, p, _)| *p).unwrap_or(true);
             if let Some((mut sym_name, callable)) = extract_symbol(ext, line) {
                 if ext == "py" && callable && (line.starts_with("    ") || line.starts_with('\t')) {
                     if let Some(ref cls) = cur_class {
                         sym_name = format!("{cls}::{sym_name}");
                     }
+                } else if is_c_like && callable && !sym_name.contains("::") {
+                    if let Some((cls, _, _)) = cpp_scopes.last() {
+                        sym_name = format!("{cls}::{sym_name}");
+                    }
+                } else if is_c_like && !callable {
+                    let is_struct_decl = st.starts_with("struct ");
+                    if opens > 0 {
+                        cpp_scopes.push((sym_name.clone(), is_struct_decl, brace_depth));
+                    } else if !st.ends_with(';') {
+                        cpp_pending_type = Some((sym_name.clone(), is_struct_decl));
+                    }
                 }
                 let bare = sym_name.rsplit("::").next().unwrap_or(&sym_name).to_string();
-                let nid = format!("sym:{stem}::{sym_name}");
+                let nid = format!("sym:{spref}::{sym_name}");
+                let is_inline_test = ext == "rs" && (pending_rust_test_attr || rust_test_mod_depth.is_some());
+                if ext == "rs" && callable {
+                    pending_rust_test_attr = false;
+                }
                 if !g.nodes.contains_key(&nid) {
-                    let is_pub = crate::native_graph::is_public_entry_line(rel, ext, line);
+                    let is_pub = !is_inline_test
+                        && crate::native_graph::is_public_entry_line(rel, ext, line, cpp_public_scope);
+                    let proof_tag = if is_inline_test {
+                        "TEST_FN".into()
+                    } else if is_pub {
+                        "PUBLIC_ENTRY".into()
+                    } else {
+                        String::new()
+                    };
                     g.nodes.insert(
                         nid.clone(),
                         Node {
@@ -1267,13 +1482,28 @@ fn ingest_code_entries(
                             anchor: format!("{rel}:L{lno}"),
                             date: String::new(),
                             status: "VERIFIED".into(),
-                            proof: if is_pub { "PUBLIC_ENTRY".into() } else { String::new() },
+                            proof: proof_tag,
                             hash: fnv1a_12(line),
                         },
                     );
                     bare_to_nids.entry(bare).or_default().push(nid);
                     syms += 1;
                 }
+            } else if ext == "rs" && !st.is_empty() && !st.starts_with('#') {
+                pending_rust_test_attr = false;
+            }
+
+            brace_depth += opens - closes;
+            if brace_depth < 0 {
+                brace_depth = 0;
+            }
+            if let Some(td) = rust_test_mod_depth {
+                if brace_depth <= td {
+                    rust_test_mod_depth = None;
+                }
+            }
+            while cpp_scopes.last().is_some_and(|(_, _, d)| brace_depth <= *d) {
+                cpp_scopes.pop();
             }
         }
     }
@@ -1281,13 +1511,31 @@ fn ingest_code_entries(
     // Pass 2: Qualified & alias-aware O(tokens) call-edge scan with ambiguity notes
     let mut call_edges = 0usize;
     for (_, rel, ext, txt) in entries {
-        let stem = Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+        let spref = sym_prefix_for(rel, &stem_counts);
+        let is_c_like = matches!(ext.as_str(), "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh");
         let aliases = file_aliases.get(rel);
         let mut cur_class: Option<String> = None;
         let mut cur_fn: Option<String> = None;
+        let mut brace_depth: i32 = 0;
+        let mut cpp_scopes: Vec<(String, i32)> = Vec::new();
+        let mut cpp_pending_type: Option<String> = None;
 
         for (li, line) in txt.lines().enumerate() {
             let t = line.trim();
+            let stripped_code = crate::native_graph::strip_code_literals_and_comments(line, ext);
+            let st = stripped_code.trim();
+            let opens = st.chars().filter(|&c| c == '{').count() as i32;
+            let closes = st.chars().filter(|&c| c == '}').count() as i32;
+
+            if is_c_like {
+                if let Some(pname) = cpp_pending_type.take() {
+                    if opens > 0 {
+                        cpp_scopes.push((pname, brace_depth));
+                    } else if !st.is_empty() && !st.ends_with(';') {
+                        cpp_pending_type = Some(pname);
+                    }
+                }
+            }
             if ext == "py" && !line.starts_with(' ') && !line.starts_with('\t') {
                 if let Some(r) = t.strip_prefix("class ") {
                     cur_class = first_ident(r).map(|s| s.to_string());
@@ -1295,21 +1543,37 @@ fn ingest_code_entries(
                     cur_class = None;
                 }
             }
+            let mut scan_body_line: Option<&str> = Some(line);
             if let Some((mut sym_name, callable)) = extract_symbol(ext, line) {
                 if callable {
                     if ext == "py" && (line.starts_with("    ") || line.starts_with('\t')) {
                         if let Some(ref cls) = cur_class {
                             sym_name = format!("{cls}::{sym_name}");
                         }
+                    } else if is_c_like && !sym_name.contains("::") {
+                        if let Some((cls, _)) = cpp_scopes.last() {
+                            sym_name = format!("{cls}::{sym_name}");
+                        }
                     }
-                    cur_fn = Some(format!("sym:{stem}::{sym_name}"));
-                    continue;
+                    cur_fn = Some(format!("sym:{spref}::{sym_name}"));
+                    // Handle single-line bodies like `fn test_x() { app_id(); }` by scanning after `{` (or `=>`).
+                    scan_body_line = line
+                        .find('{')
+                        .map(|p| &line[p + 1..])
+                        .or_else(|| line.find("=>").map(|p| &line[p + 2..]));
+                } else if is_c_like {
+                    if opens > 0 {
+                        cpp_scopes.push((sym_name, brace_depth));
+                    } else if !st.ends_with(';') {
+                        cpp_pending_type = Some(sym_name);
+                    }
+                    scan_body_line = None;
                 }
             }
-            if let Some(ref src) = cur_fn {
+            if let (Some(ref src), Some(body_line)) = (&cur_fn, scan_body_line) {
                 // Rust/host -> GPU shader PSO dispatch edge extraction (`pso("k_...")`, `go(..., "k_...", ...)`)
                 if ext == "rs" {
-                    let code_part = strip_line_comment(line);
+                    let code_part = strip_line_comment(body_line);
                     if code_part.contains("pso(\"") || code_part.contains(".go(") || code_part.contains(".go_rows(") {
                         let mut rest = code_part;
                         while let Some(q1) = rest.find('"') {
@@ -1368,7 +1632,7 @@ fn ingest_code_entries(
                                                         ex.note = format!("gpu_dispatch[{dmeta}]");
                                                     }
                                                 }
-                                            } else if push_unique_edge(g, src.clone(), "calls".into(), dst.clone(), format!("{rel}:{site_l}"), note_val) {
+                                            } else if add_edge_fast(g, src.clone(), "calls".into(), dst.clone(), format!("{rel}:{site_l}"), note_val) {
                                                 call_edges += 1;
                                             }
                                         }
@@ -1379,7 +1643,7 @@ fn ingest_code_entries(
                         }
                     }
                 }
-                for (qual_opt, ident) in extract_called_sites(line) {
+                for (qual_opt, ident) in extract_called_sites(body_line) {
                     // Check Python alias expansion (`_step_a(...)` -> `_stage_a::_run`)
                     let (lookup_qual, lookup_ident): (Option<String>, String) = if let Some(amap) = aliases {
                         if let Some((target_mod, target_sym)) = amap.get(ident) {
@@ -1412,7 +1676,7 @@ fn ingest_code_entries(
                         if targets.is_empty() {
                             continue;
                         }
-                        // Prefer qualified match (`Class::Method` or `stem::...`) if qualifier is present
+                        // Prefer qualified match (`Class::Method` or `stem::...` or `.../stem::...`) if qualifier is present
                         let narrowed: Vec<&String> = if let Some(ref q) = lookup_qual {
                             let ql = q.to_lowercase();
                             let exact: Vec<&String> = targets
@@ -1420,7 +1684,10 @@ fn ingest_code_entries(
                                 .copied()
                                 .filter(|nid| {
                                     let nl = nid.to_lowercase();
-                                    nl.contains(&format!("::{ql}::")) || nl.starts_with(&format!("sym:{ql}::"))
+                                    nl.contains(&format!("::{ql}::"))
+                                        || nl.starts_with(&format!("sym:{ql}::"))
+                                        || nl.contains(&format!("/{ql}::"))
+                                        || nl.contains(&format!("sym:{ql}/"))
                                 })
                                 .collect();
                             if !exact.is_empty() { exact } else { targets }
@@ -1435,7 +1702,7 @@ fn ingest_code_entries(
                                 String::new()
                             };
                             for dst in narrowed {
-                                if dst != src && push_unique_edge(g, src.clone(), "calls".into(), dst.clone(), format!("{rel}:L{}", li + 1), note.clone()) {
+                                if dst != src && add_edge_fast(g, src.clone(), "calls".into(), dst.clone(), format!("{rel}:L{}", li + 1), note.clone()) {
                                     call_edges += 1;
                                 }
                             }
@@ -1443,10 +1710,40 @@ fn ingest_code_entries(
                     }
                 }
             }
+            brace_depth = (brace_depth + opens - closes).max(0);
+            while cpp_scopes.last().is_some_and(|(_, d)| brace_depth <= *d) {
+                cpp_scopes.pop();
+            }
         }
     }
 
-    // Pass 3: Explicit async/concurrency/channel/lock boundary edges across files & shared resources
+    // Pass 3: Explicit async/concurrency/channel/lock boundary edges across connected/sibling files
+    let mut sym_file_map: HashMap<&str, String> = HashMap::new();
+    for n in g.nodes.values() {
+        if n.kind == "symbol" {
+            let f = n.anchor.split(":L").next().unwrap_or(&n.anchor).to_string();
+            sym_file_map.insert(n.id.as_str(), f);
+        }
+    }
+    let mut connected_files: HashSet<(String, String)> = HashSet::new();
+    for e in &g.edges {
+        if e.rel == "imports" {
+            let sf = e.src.strip_prefix("file:").unwrap_or(&e.src).to_string();
+            let df = e.dst.strip_prefix("file:").unwrap_or(&e.dst).to_string();
+            if sf != df {
+                connected_files.insert((sf.clone(), df.clone()));
+                connected_files.insert((df, sf));
+            }
+        } else if e.rel == "calls" {
+            if let (Some(sf), Some(df)) = (sym_file_map.get(e.src.as_str()), sym_file_map.get(e.dst.as_str())) {
+                if sf != df {
+                    connected_files.insert((sf.clone(), df.clone()));
+                    connected_files.insert((df.clone(), sf.clone()));
+                }
+            }
+        }
+    }
+
     let mut resource_sites: BTreeMap<String, Vec<(String, String, usize)>> = BTreeMap::new();
     for (_, rel, ext, txt) in entries {
         if is_test_path(rel) {
@@ -1456,48 +1753,77 @@ fn ingest_code_entries(
             resource_sites.entry(res).or_default().push((rel.clone(), tag, lno));
         }
     }
+    let mut async_seen: HashSet<(String, String, String)> = HashSet::new();
     for (res, sites) in resource_sites {
         let distinct_files: BTreeSet<&str> = sites.iter().map(|(f, _, _)| f.as_str()).collect();
+        let mut emitted_cross = false;
         if distinct_files.len() >= 2 && distinct_files.len() <= 8 {
-            // Link every producer/sender/lock side to sibling files sharing the same channel/lock resource.
             let files_vec: Vec<&str> = distinct_files.into_iter().collect();
             for i in 0..files_vec.len() {
                 for j in (i + 1)..files_vec.len() {
                     let fa = files_vec[i];
                     let fb = files_vec[j];
+                    let related = connected_files.contains(&(fa.to_string(), fb.to_string()))
+                        || Path::new(fa).parent() == Path::new(fb).parent();
+                    if !related {
+                        continue;
+                    }
                     let lno = sites.iter().find(|(f, _, _)| f == fa).map(|(_, _, l)| *l).unwrap_or(1);
-                    let _ = push_unique_edge(
-                        g,
-                        format!("file:{fa}"),
-                        "async_boundary".into(),
-                        format!("file:{fb}"),
-                        format!("{fa}:L{lno}"),
-                        format!("shared:{res}"),
-                    );
+                    let src_e = format!("file:{fa}");
+                    let dst_e = format!("file:{fb}");
+                    let note_e = format!("shared:{res}");
+                    if async_seen.insert((src_e.clone(), dst_e.clone(), note_e.clone())) {
+                        g.edges.push(Edge {
+                            src: src_e,
+                            rel: "async_boundary".into(),
+                            dst: dst_e,
+                            anchor: format!("{fa}:L{lno}"),
+                            note: note_e,
+                        });
+                        emitted_cross = true;
+                    }
                 }
             }
-        } else if let Some((fa, tag, lno)) = sites.first() {
-            // Single-file spawn/channel/lock site: still make the async/concurrency boundary explicit.
-            let has_multi_role = sites.iter().any(|(_, t, _)| t == "SPAWN")
-                || (sites.iter().any(|(_, t, _)| t == "CHAN_SEND") && sites.iter().any(|(_, t, _)| t == "CHAN_RECV"));
-            if has_multi_role {
-                let _ = push_unique_edge(
-                    g,
-                    format!("file:{fa}"),
-                    "async_boundary".into(),
-                    format!("async:{res}"),
-                    format!("{fa}:L{lno}"),
-                    format!("{tag}:{res}"),
-                );
+        }
+        if !emitted_cross {
+            // Single-file (or unconnected) spawn/channel/lock site: make explicit per-file async boundaries visible.
+            let mut per_file: BTreeMap<&str, Vec<(&str, usize)>> = BTreeMap::new();
+            for (f, tag, lno) in &sites {
+                per_file.entry(f.as_str()).or_default().push((tag.as_str(), *lno));
+            }
+            for (fa, fsites) in per_file {
+                let has_multi_role = fsites.iter().any(|(t, _)| *t == "SPAWN")
+                    || (fsites.iter().any(|(t, _)| *t == "CHAN_SEND")
+                        && fsites.iter().any(|(t, _)| *t == "CHAN_RECV"));
+                if has_multi_role {
+                    let (tag, lno) = fsites[0];
+                    let src_e = format!("file:{fa}");
+                    let dst_e = format!("async:{res}");
+                    let note_e = format!("{tag}:{res}");
+                    if async_seen.insert((src_e.clone(), dst_e.clone(), note_e.clone())) {
+                        g.edges.push(Edge {
+                            src: src_e,
+                            rel: "async_boundary".into(),
+                            dst: dst_e,
+                            anchor: format!("{fa}:L{lno}"),
+                            note: note_e,
+                        });
+                    }
+                }
             }
         }
     }
 
-    // Pass 4: Native compiler/AST toolchain enrichment (cargo metadata, python ast, go list, ts compiler API)
+    // Pass 4: Native compiler/AST toolchain enrichment (cargo metadata, python ast, go list, operator-pinned ts)
     if let Some(root) = source.and_then(|v| v.host_root()).filter(|p| p.is_dir()) {
         let existing_files: BTreeSet<String> = entries.iter().map(|(_, rel, _, _)| rel.clone()).collect();
         let tc = crate::native_graph::harvest_native_toolchains(root, &existing_files);
-        crate::native_graph::merge_toolchain_facts(g, &tc);
+        let (merged_syms, merged_imports) = crate::native_graph::merge_toolchain_facts(g, &tc);
+        syms += merged_syms;
+        import_edges += merged_imports;
+    } else {
+        g.meta.remove("native_toolchains");
+        g.meta.remove("adapter_diagnostics");
     }
 
     // Build an in-memory snapshot of the already-read entries so baseline scanning & anchor refresh
@@ -1845,32 +2171,6 @@ fn is_test_path(rel: &str) -> bool {
         || fname.contains(".spec.")
 }
 
-fn walk_code_files(root: &Path) -> Vec<(String, PathBuf)> {
-    fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
-        if let Ok(rd) = fs::read_dir(dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if is_skip_dir(name) { continue; }
-                if p.is_dir() {
-                    walk(base, &p, out);
-                } else if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
-                    if is_code_ext(ext) {
-                        let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().replace('\\', "/");
-                        out.push((rel, p));
-                    }
-                }
-            }
-        }
-    }
-    let mut out = Vec::new();
-    if root.is_dir() {
-        walk(root, root, &mut out);
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-    }
-    out
-}
-
 #[derive(Default)]
 struct RepoSurface {
     tests: BTreeSet<String>,
@@ -1881,8 +2181,52 @@ struct RepoSurface {
     public_struct_fields: BTreeSet<String>,
     /// Maps `{rel}::{Type}.{field}` -> true if declared optional/neutral (e.g. `std::optional`, `Option<`, `::max()`).
     public_struct_field_opt: BTreeMap<String, bool>,
-    /// Public struct type names directly referenced/constructed in test files (`tests/*`).
+    /// Public struct type names directly constructed/default-initialized in test files or inline Rust `#[cfg(test)]`.
     tested_struct_types: BTreeSet<String>,
+    /// Errors encountered during manifest/read scanning (propagated to `unknowns` so unavailable sources fail honestly).
+    scan_errors: Vec<String>,
+    manifest_failed: bool,
+}
+
+fn line_has_direct_type_init(stripped_line: &str, tname: &str, ext: &str) -> bool {
+    let bytes = stripped_line.as_bytes();
+    let tbytes = tname.as_bytes();
+    if tbytes.is_empty() || bytes.len() < tbytes.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(pos) = stripped_line[start..].find(tname) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !is_ident_char(stripped_line[..abs].chars().next_back().unwrap_or(' '));
+        let after = &stripped_line[abs + tname.len()..];
+        if left_ok {
+            if after.starts_with('{')
+                || after.starts_with(" {")
+                || after.starts_with('(')
+                || after.starts_with("::new(")
+                || after.starts_with("::default(")
+            {
+                return true;
+            }
+            // C/C++ stack default-initialization statement: `SnapshotContext ctx;` or `SnapshotContext ctx{};`
+            if matches!(ext, "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh") {
+                let trim_l = stripped_line.trim();
+                let not_sig = !trim_l.contains('(')
+                    && !trim_l.starts_with("struct ")
+                    && !trim_l.starts_with("class ")
+                    && !trim_l.starts_with("using ")
+                    && !trim_l.starts_with("typedef ");
+                if not_sig && after.starts_with(' ') && (trim_l.ends_with(';') || trim_l.ends_with("{};")) {
+                    let rest = after.trim_start();
+                    if first_ident(rest).is_some() {
+                        return true;
+                    }
+                }
+            }
+        }
+        start = abs + tname.len();
+    }
+    false
 }
 
 fn extract_public_struct_fields(
@@ -1896,16 +2240,85 @@ fn extract_public_struct_fields(
     let is_rust = ext == "rs";
     let is_go = ext == "go";
     let is_ts = matches!(ext, "ts" | "tsx");
-    if !(is_c_like || is_rust || is_go || is_ts) {
+    let is_py = ext == "py";
+    if !(is_c_like || is_rust || is_go || is_ts || is_py) {
+        return;
+    }
+
+    if is_py {
+        let mut pending_dc = false;
+        let mut cur_dc: Option<(String, usize, Option<usize>)> = None; // (class_name, class_indent, body_indent)
+        for raw in txt.lines() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+            if let Some((ref cname, c_ind, ref mut body_ind)) = cur_dc {
+                if indent <= c_ind {
+                    cur_dc = None;
+                } else {
+                    let bi = match *body_ind {
+                        Some(b) => b,
+                        None => {
+                            *body_ind = Some(indent);
+                            indent
+                        }
+                    };
+                    if indent == bi
+                        && !trimmed.starts_with("def ")
+                        && !trimmed.starts_with("async def ")
+                        && !trimmed.starts_with("class ")
+                        && !trimmed.starts_with('@')
+                        && !trimmed.starts_with("\"\"\"")
+                        && !trimmed.starts_with("'''")
+                    {
+                        let stripped = crate::native_graph::strip_code_literals_and_comments(raw, ext);
+                        if let Some((lhs, rhs)) = stripped.trim().split_once(':') {
+                            if !rhs.contains("ClassVar") {
+                                if let Some(fname) = first_ident(lhs) {
+                                    if !fname.starts_with('_') {
+                                        let key = format!("{rel}::{cname}.{fname}");
+                                        let is_opt = crate::native_graph::is_optional_or_neutral_field_decl(raw, ext);
+                                        out.insert(key.clone());
+                                        opt_map.insert(key, is_opt);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            if trimmed.starts_with("@dataclass") || trimmed.starts_with("@dataclasses.dataclass") {
+                pending_dc = true;
+                continue;
+            }
+            if pending_dc {
+                if trimmed.starts_with('@') {
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("class ") {
+                    if let Some(cname) = first_ident(rest) {
+                        if !cname.starts_with('_') {
+                            cur_dc = Some((cname.to_string(), indent, None));
+                        }
+                    }
+                }
+                pending_dc = false;
+            }
+        }
         return;
     }
 
     let mut cur_type: Option<String> = None;
+    let mut cur_public: bool = true;
     let mut brace_depth: i32 = 0;
-    let mut waiting_open_brace: Option<String> = None;
+    let mut waiting_open_brace: Option<(String, bool)> = None;
 
     for raw in txt.lines() {
-        let code = raw.split("//").next().unwrap_or(raw).trim();
+        let stripped = crate::native_graph::strip_code_literals_and_comments(raw, ext);
+        let code = stripped.trim();
         if code.is_empty() || code.starts_with("/*") || code.starts_with('*') || code.starts_with('#') {
             continue;
         }
@@ -1913,9 +2326,10 @@ fn extract_public_struct_fields(
         let closes = code.chars().filter(|&c| c == '}').count() as i32;
 
         if cur_type.is_none() {
-            if let Some(pending) = waiting_open_brace.take() {
+            if let Some((pending, is_pub)) = waiting_open_brace.take() {
                 if opens > 0 {
                     cur_type = Some(pending);
+                    cur_public = is_pub;
                     brace_depth = opens - closes;
                     if brace_depth <= 0 {
                         cur_type = None;
@@ -1924,22 +2338,25 @@ fn extract_public_struct_fields(
                     continue;
                 }
             }
-            let type_name: Option<String> = if is_c_like {
-                code.strip_prefix("struct ")
-                    .and_then(|rest| first_ident(rest))
-                    .filter(|_| !code.ends_with(';'))
-                    .map(str::to_string)
+            let type_info: Option<(String, bool)> = if is_c_like {
+                if let Some(rest) = code.strip_prefix("struct ") {
+                    first_ident(rest).filter(|_| !code.ends_with(';')).map(|n| (n.to_string(), true))
+                } else if let Some(rest) = code.strip_prefix("class ") {
+                    first_ident(rest).filter(|_| !code.ends_with(';')).map(|n| (n.to_string(), false))
+                } else {
+                    None
+                }
             } else if is_rust {
                 code.strip_prefix("pub struct ")
                     .and_then(|rest| first_ident(rest))
-                    .map(str::to_string)
+                    .map(|n| (n.to_string(), true))
             } else if is_go {
                 code.strip_prefix("type ")
                     .and_then(|rest| {
                         let name = first_ident(rest)?;
                         let after = rest[name.len()..].trim_start();
                         if after.starts_with("struct") && name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-                            Some(name.to_string())
+                            Some((name.to_string(), true))
                         } else {
                             None
                         }
@@ -1948,29 +2365,42 @@ fn extract_public_struct_fields(
                 code.strip_prefix("export interface ")
                     .or_else(|| code.strip_prefix("export type "))
                     .and_then(|rest| first_ident(rest))
-                    .map(str::to_string)
+                    .map(|n| (n.to_string(), true))
             } else {
                 None
             };
-            if let Some(name) = type_name {
+            if let Some((name, is_pub)) = type_info {
                 if opens > 0 {
                     cur_type = Some(name);
+                    cur_public = is_pub;
                     brace_depth = opens - closes;
                     if brace_depth <= 0 {
                         cur_type = None;
                         brace_depth = 0;
                     }
                 } else {
-                    waiting_open_brace = Some(name);
+                    waiting_open_brace = Some((name, is_pub));
                 }
             }
             continue;
         }
 
         if brace_depth == 1 {
+            if is_c_like {
+                if code == "public:" || code.starts_with("public:") {
+                    cur_public = true;
+                    brace_depth += opens - closes;
+                    continue;
+                } else if code == "private:" || code.starts_with("private:") || code == "protected:" || code.starts_with("protected:") {
+                    cur_public = false;
+                    brace_depth += opens - closes;
+                    continue;
+                }
+            }
             if let Some(ref tname) = cur_type {
                 let field: Option<&str> = if is_c_like {
-                    if code.ends_with(';')
+                    if cur_public
+                        && code.ends_with(';')
                         && !code.ends_with(':')
                         && !code.starts_with("using ")
                         && !code.starts_with("typedef ")
@@ -1989,14 +2419,14 @@ fn extract_public_struct_fields(
                         None
                     }
                 } else if is_rust {
-                    let s = code.strip_prefix("pub(crate) ")
-                        .or_else(|| code.strip_prefix("pub "))
-                        .unwrap_or(code)
-                        .trim();
-                    s.split_once(':').and_then(|(lhs, _)| first_ident(lhs))
+                    // Only genuinely public (`pub `) fields on `pub struct` (never private or `pub(crate)`/`pub(super)`).
+                    code.strip_prefix("pub ")
+                        .and_then(|s| s.trim().split_once(':'))
+                        .and_then(|(lhs, _)| first_ident(lhs))
                 } else if is_go {
                     if !code.starts_with('}') {
                         first_ident(code)
+                            .filter(|fname| fname.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
                     } else {
                         None
                     }
@@ -2013,7 +2443,7 @@ fn extract_public_struct_fields(
                 if let Some(fname) = field {
                     if fname.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
                         let key = format!("{rel}::{tname}.{fname}");
-                        let is_opt = crate::native_graph::is_optional_or_neutral_field_decl(raw);
+                        let is_opt = crate::native_graph::is_optional_or_neutral_field_decl(raw, ext);
                         out.insert(key.clone());
                         opt_map.insert(key, is_opt);
                     }
@@ -2028,11 +2458,30 @@ fn extract_public_struct_fields(
     }
 }
 
-/// Scan current code files (using `SourceView` when provided, else preferring `baseline_root` on disk).
+/// Scan current code files using `SourceView` (or `FsSourceView::new(baseline_root)` so `.gitignore` policy
+/// matches `init` 1:1 and unavailable/failing views report explicit `scan_errors`).
 fn scan_repo_surface_with_source(g: &OntologyGraph, source: Option<&dyn SourceView>) -> RepoSurface {
     let mut surf = RepoSurface::default();
-    let entries: Vec<(String, String)> = if let Some(view) = source {
-        let mut manifest = view.manifest().unwrap_or_default();
+    let fallback_fs: Option<FsSourceView> = if source.is_none() {
+        g.meta
+            .get("baseline_root")
+            .map(Path::new)
+            .filter(|p| p.is_dir())
+            .map(FsSourceView::new)
+    } else {
+        None
+    };
+    let effective_view: Option<&dyn SourceView> = source.or_else(|| fallback_fs.as_ref().map(|v| v as &dyn SourceView));
+
+    let entries: Vec<(String, String)> = if let Some(view) = effective_view {
+        let mut manifest = match view.manifest() {
+            Ok(m) => m,
+            Err(e) => {
+                surf.manifest_failed = true;
+                surf.scan_errors.push(format!("manifest_failed:{e}"));
+                return surf;
+            }
+        };
         manifest.sort();
         manifest.dedup();
         let mut out = Vec::new();
@@ -2045,26 +2494,22 @@ fn scan_repo_surface_with_source(g: &OntologyGraph, source: Option<&dyn SourceVi
             if !is_code_ext(ext) {
                 continue;
             }
-            if let Ok(txt) = view.read(&rel) {
-                out.push((rel, txt));
+            match view.read(&rel) {
+                Ok(txt) => out.push((rel, txt)),
+                Err(e) => surf.scan_errors.push(format!("read_failed:{rel}:{e}")),
             }
         }
         out
     } else {
-        let disk_entries: Vec<(String, PathBuf)> = if let Some(br) = g.meta.get("baseline_root") {
-            let p = Path::new(br);
-            if p.is_dir() {
-                walk_code_files(p)
-            } else {
-                g.anchors.values().map(|a| (a.id.clone(), PathBuf::from(&a.path))).collect()
-            }
-        } else {
-            g.anchors.values().map(|a| (a.id.clone(), PathBuf::from(&a.path))).collect()
-        };
         let mut out = Vec::new();
-        for (rel, path) in disk_entries {
-            if let Ok(txt) = fs::read_to_string(&path) {
-                out.push((rel, txt));
+        for a in g.anchors.values() {
+            let ext = Path::new(&a.id).extension().and_then(|s| s.to_str()).unwrap_or("");
+            if !is_code_ext(ext) {
+                continue;
+            }
+            match fs::read_to_string(anchor_file_path(&a.path)) {
+                Ok(txt) => out.push((a.id.clone(), txt)),
+                Err(e) => surf.scan_errors.push(format!("read_failed:{}:{e}", a.id)),
             }
         }
         out
@@ -2148,7 +2593,7 @@ fn scan_repo_surface_with_source(g: &OntologyGraph, source: Option<&dyn SourceVi
             }
         }
     }
-    // Second quick pass over test files to detect direct struct construction/references (`Type{`, `Type(`, `Type::`).
+    // Second quick pass over test files (and inline Rust `#[cfg(test)]` blocks) to detect direct struct construction.
     let known_struct_names: BTreeSet<String> = surf
         .public_struct_fields
         .iter()
@@ -2160,13 +2605,44 @@ fn scan_repo_surface_with_source(g: &OntologyGraph, source: Option<&dyn SourceVi
         .collect();
     if !known_struct_names.is_empty() {
         for (rel, txt) in &entries {
+            let ext = Path::new(rel).extension().and_then(|s| s.to_str()).unwrap_or("");
             if is_test_path(rel) {
-                for tname in &known_struct_names {
-                    let direct_pat1 = format!("{tname}{{");
-                    let direct_pat2 = format!("{tname}(");
-                    let direct_pat3 = format!("{tname} ");
-                    if txt.contains(&direct_pat1) || txt.contains(&direct_pat2) || txt.contains(&direct_pat3) {
-                        surf.tested_struct_types.insert(tname.clone());
+                for line in txt.lines() {
+                    let stripped = crate::native_graph::strip_code_literals_and_comments(line, ext);
+                    if stripped.trim().is_empty() {
+                        continue;
+                    }
+                    for tname in &known_struct_names {
+                        if line_has_direct_type_init(&stripped, tname, ext) {
+                            surf.tested_struct_types.insert(tname.clone());
+                        }
+                    }
+                }
+            } else if ext == "rs" && txt.contains("#[cfg(test)]") {
+                let mut brace_depth = 0i32;
+                let mut pending_cfg = false;
+                let mut in_test_depth: Option<i32> = None;
+                for line in txt.lines() {
+                    let stripped = crate::native_graph::strip_code_literals_and_comments(line, ext);
+                    let st = stripped.trim();
+                    let opens = st.chars().filter(|&c| c == '{').count() as i32;
+                    let closes = st.chars().filter(|&c| c == '}').count() as i32;
+                    if st.contains("#[cfg(test)]") {
+                        pending_cfg = true;
+                    } else if pending_cfg && opens > 0 && !st.starts_with('#') {
+                        in_test_depth = Some(brace_depth);
+                        pending_cfg = false;
+                    }
+                    if in_test_depth.is_some() && !st.is_empty() {
+                        for tname in &known_struct_names {
+                            if line_has_direct_type_init(&stripped, tname, ext) {
+                                surf.tested_struct_types.insert(tname.clone());
+                            }
+                        }
+                    }
+                    brace_depth = (brace_depth + opens - closes).max(0);
+                    if in_test_depth.is_some_and(|d| brace_depth <= d) {
+                        in_test_depth = None;
                     }
                 }
             }
@@ -2184,6 +2660,7 @@ struct RepoDiff {
     sync_drift: Vec<String>,
     added_public_struct_fields: Vec<String>,
     untested_non_optional_struct_fields: Vec<String>,
+    scan_errors: Vec<String>,
 }
 
 fn diff_repo_surface(g: &OntologyGraph) -> RepoDiff {
@@ -2196,7 +2673,12 @@ fn diff_repo_surface_with_source(g: &OntologyGraph, source: Option<&dyn SourceVi
         return d;
     }
     let surf = scan_repo_surface_with_source(g, source);
-    if surf.files.is_empty() {
+    d.scan_errors = surf.scan_errors.clone();
+    if surf.manifest_failed {
+        return d;
+    }
+    // If no baseline files existed either and current surface is empty, nothing to diff.
+    if surf.files.is_empty() && g.meta.get("baseline_files").map(|s| s.is_empty()).unwrap_or(true) {
         return d;
     }
     if let Some(base_t_csv) = g.meta.get("baseline_tests") {
@@ -2836,7 +3318,7 @@ fn is_raw_code_node(n: &Node) -> bool {
 }
 
 fn is_raw_code_edge(e: &Edge) -> bool {
-    e.rel == "calls" || e.rel == "imports"
+    e.rel == "calls" || e.rel == "imports" || e.rel == "async_boundary"
 }
 
 fn compute_target_hash(g: &OntologyGraph, target: &str) -> Option<(String, String)> {
@@ -3106,6 +3588,10 @@ pub fn compute_receipt_with_source(
 
     // RSI-011 & RSI-008: works in BOTH git and non-git repos (e.g. Docker /app containers)!
     let rdiff = diff_repo_surface_with_source(g, source);
+    for err in &rdiff.scan_errors {
+        trust_items.push(format!("WARN|SCAN_INCOMPLETE: {err}"));
+        unknowns.push(format!("scan_incomplete:{err}"));
+    }
     for nf in &rdiff.new_files {
         if !is_test_path(nf) {
             let covered = accounted_paths.iter().any(|ap| nf.ends_with(ap) || ap.ends_with(nf));
@@ -3244,7 +3730,7 @@ fn format_worker_packet_impl(
     count_tokens: Option<&dyn Fn(&str) -> usize>,
     source: Option<&dyn SourceView>,
 ) -> String {
-    let max_chars = budget_toks.saturating_mul(4).max(320);
+    let max_chars = budget_toks.saturating_mul(4);
     let root_cap_chars = (max_chars * 42) / 100;
     let task_cap_chars = (max_chars * 84) / 100;
     let root_cap_toks = (budget_toks * 42) / 100;
@@ -3439,6 +3925,9 @@ pub struct PlanSlice {
     pub est_prompt_toks: usize,
     pub est_gen_toks: usize,
     pub rec_ctx: usize,
+    pub outside_boundaries: Vec<String>,
+    pub untested_public_entries: Vec<String>,
+    pub async_boundaries: Vec<String>,
 }
 
 pub fn compute_plan_slices(g: &OntologyGraph) -> (Vec<PlanSlice>, usize, Vec<String>) {
@@ -3451,7 +3940,12 @@ pub fn compute_plan_slices_with_source(
 ) -> (Vec<PlanSlice>, usize, Vec<String>) {
     let mut touched_files: BTreeSet<String> = BTreeSet::new();
     let mut file_nodes: BTreeMap<String, Vec<&Node>> = BTreeMap::new();
-    for n in g.nodes.values().filter(|n| !is_raw_code_node(n) && n.kind != "proof" && n.status != "DISPROVED") {
+    for n in g.nodes.values().filter(|n| {
+        !is_raw_code_node(n)
+            && n.kind != "proof"
+            && n.status != "DISPROVED"
+            && n.status != "UNVERIFIED"
+    }) {
         if !matches!(n.kind.as_str(), "plan" | "bug" | "edit" | "invariant" | "constraint") {
             continue;
         }
@@ -3497,10 +3991,29 @@ pub fn compute_plan_slices_with_source(
     let stem_of = |rel: &str| -> String {
         Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or(rel).to_string()
     };
+    let ext_of = |rel: &str| -> String {
+        Path::new(rel).extension().and_then(|s| s.to_str()).unwrap_or("").to_string()
+    };
+    let mut stem_ext_counts: HashMap<(String, String), usize> = HashMap::new();
+    for f in &touched_files {
+        *stem_ext_counts.entry((stem_of(f), ext_of(f))).or_insert(0) += 1;
+    }
+    let is_generic_stem = |st: &str| matches!(st, "lib" | "mod" | "main" | "index" | "__init__");
     let mut slice_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for f in &touched_files {
         let st = stem_of(f);
-        let key = if is_test_path(f) { format!("zzz_test_{st}") } else { st };
+        let ex = ext_of(f);
+        let disambig = is_generic_stem(&st)
+            || stem_ext_counts.get(&(st.clone(), ex)).copied().unwrap_or(0) > 1;
+        let base_key = if disambig {
+            match f.rsplit_once('.') {
+                Some((b, _)) if !b.is_empty() => b.to_string(),
+                _ => f.clone(),
+            }
+        } else {
+            st
+        };
+        let key = if is_test_path(f) { format!("zzz_test_{base_key}") } else { base_key };
         slice_files.entry(key).or_default().push(f.clone());
     }
     let mut file_to_slice: HashMap<String, String> = HashMap::new();
@@ -3606,6 +4119,14 @@ pub fn compute_plan_slices_with_source(
         let rec_ctx = next_ctx(est_prompt + est_gen + 1024);
         let is_hotspot = flist.iter().any(|f| auto_lock_hotspots.contains(f));
         let clean_name = sk.trim_start_matches("zzz_test_").to_string();
+        let slice_set: BTreeSet<String> = flist.iter().cloned().collect();
+        let cut = crate::native_graph::compute_boundary_cut(g, &slice_set, is_test_path);
+        let outside_boundaries: Vec<String> = cut
+            .outside_boundaries
+            .into_iter()
+            .take(12)
+            .map(|(f, cnt, why)| format!("{f} ({cnt}e:{why})"))
+            .collect();
         slices.push(PlanSlice {
             slice: idx + 1,
             wave,
@@ -3620,6 +4141,9 @@ pub fn compute_plan_slices_with_source(
             est_prompt_toks: est_prompt,
             est_gen_toks: est_gen,
             rec_ctx,
+            outside_boundaries,
+            untested_public_entries: cut.untested_public_entries,
+            async_boundaries: cut.async_boundaries,
         });
     }
     (slices, wave_idx, uncovered_siblings.into_iter().collect())
@@ -3630,7 +4154,7 @@ pub fn format_plan_json(slices: &[PlanSlice]) -> String {
     for (idx, s) in slices.iter().enumerate() {
         if idx > 0 { out.push(','); }
         out.push_str(&format!(
-            "{{\"slice\":{},\"wave\":{},\"name\":{},\"depends_on\":{},\"cycle_broken\":{},\"editable\":{},\"readonly_deps\":{},\"nodes\":{},\"sync_sites\":{},\"lock_hotspot\":{},\"est_prompt_toks\":{},\"est_gen_toks\":{},\"rec_ctx\":{}}}",
+            "{{\"slice\":{},\"wave\":{},\"name\":{},\"depends_on\":{},\"cycle_broken\":{},\"editable\":{},\"readonly_deps\":{},\"nodes\":{},\"sync_sites\":{},\"lock_hotspot\":{},\"est_prompt_toks\":{},\"est_gen_toks\":{},\"rec_ctx\":{},\"outside_boundaries\":{},\"untested_public_entries\":{},\"async_boundaries\":{}}}",
             s.slice,
             s.wave,
             json_esc(&s.name),
@@ -3644,9 +4168,72 @@ pub fn format_plan_json(slices: &[PlanSlice]) -> String {
             s.est_prompt_toks,
             s.est_gen_toks,
             s.rec_ctx,
+            json_str_arr(&s.outside_boundaries),
+            json_str_arr(&s.untested_public_entries),
+            json_str_arr(&s.async_boundaries),
         ));
     }
     out.push(']');
+    out
+}
+
+pub fn compute_boundary_cut_for_targets(
+    g: &OntologyGraph,
+    targets: &[String],
+) -> crate::native_graph::BoundaryCutReport {
+    let mut core_set: BTreeSet<String> = BTreeSet::new();
+    for raw in targets {
+        if raw.starts_with('-') {
+            continue;
+        }
+        let norm = crate::native_graph::normalize_anchor_path(raw);
+        if let Some(a) = resolve_anchor(g, &norm) {
+            core_set.insert(a.id.clone());
+        } else {
+            for k in g.anchors.keys() {
+                if k.contains(&norm) {
+                    core_set.insert(k.clone());
+                }
+            }
+        }
+    }
+    if core_set.is_empty() && targets.iter().all(|t| t.starts_with('-')) {
+        for n in g.nodes.values().filter(|n| !is_raw_code_node(n) && n.kind != "proof" && n.status != "UNVERIFIED") {
+            let (base, _) = parse_line_anchor(&n.anchor);
+            if let Some(a) = resolve_anchor(g, &base) {
+                core_set.insert(a.id.clone());
+            }
+        }
+    }
+    crate::native_graph::compute_boundary_cut(g, &core_set, is_test_path)
+}
+
+pub fn format_boundary_cut(g: &OntologyGraph, targets: &[String]) -> String {
+    let cut = compute_boundary_cut_for_targets(g, targets);
+    let tc = g.meta.get("native_toolchains").map(String::as_str).unwrap_or("scanner-only");
+    let diag = g.meta.get("adapter_diagnostics").map(String::as_str).unwrap_or("");
+    let mut out = String::new();
+    out.push_str(&format!(
+        "=== GRAPH BOUNDARY CUT (core={} files | outside={} files | untested_public={} | async={} | toolchains={}) ===\n",
+        cut.core_files.len(),
+        cut.outside_boundaries.len(),
+        cut.untested_public_entries.len(),
+        cut.async_boundaries.len(),
+        tc
+    ));
+    if !diag.is_empty() {
+        out.push_str(&format!("  ADAPTER_DIAGNOSTICS: {diag}\n"));
+    }
+    out.push_str(&format!("  CORE_FILES: {:?}\n", cut.core_files));
+    for (f, cnt, why) in cut.outside_boundaries.iter().take(25) {
+        out.push_str(&format!("  OUTSIDE_EDGE  [{cnt}e | {why}] {f}\n"));
+    }
+    for pe in cut.untested_public_entries.iter().take(25) {
+        out.push_str(&format!("  UNTESTED_PUB  {pe}\n"));
+    }
+    for ae in cut.async_boundaries.iter().take(25) {
+        out.push_str(&format!("  ASYNC_EDGE    {ae}\n"));
+    }
     out
 }
 
@@ -4391,49 +4978,8 @@ fn cmd_query_with_source(
             false
         }
         "boundaries" => {
-            let mut core_set: BTreeSet<String> = BTreeSet::new();
-            for raw in rest {
-                if raw.starts_with('-') {
-                    continue;
-                }
-                let norm = crate::native_graph::normalize_anchor_path(raw);
-                if let Some(a) = resolve_anchor(g, &norm) {
-                    core_set.insert(a.id.clone());
-                } else {
-                    for k in g.anchors.keys() {
-                        if k.contains(&norm) {
-                            core_set.insert(k.clone());
-                        }
-                    }
-                }
-            }
-            if core_set.is_empty() {
-                for n in g.nodes.values().filter(|n| !is_raw_code_node(n) && n.kind != "proof") {
-                    let (base, _) = parse_line_anchor(&n.anchor);
-                    if let Some(a) = resolve_anchor(g, &base) {
-                        core_set.insert(a.id.clone());
-                    }
-                }
-            }
-            let cut = crate::native_graph::compute_boundary_cut(g, &core_set, is_test_path);
-            let tc = g.meta.get("native_toolchains").map(String::as_str).unwrap_or("scanner-only");
-            println!(
-                "=== GRAPH BOUNDARY CUT (core={} files | outside={} files | untested_public={} | async={} | toolchains={}) ===",
-                cut.core_files.len(),
-                cut.outside_boundaries.len(),
-                cut.untested_public_entries.len(),
-                cut.async_boundaries.len(),
-                tc
-            );
-            println!("  CORE_FILES: {:?}", cut.core_files);
-            for (f, cnt, why) in cut.outside_boundaries.iter().take(25) {
-                println!("  OUTSIDE_EDGE  [{cnt}e | {why}] {f}");
-            }
-            for pe in cut.untested_public_entries.iter().take(25) {
-                println!("  UNTESTED_PUB  {pe}");
-            }
-            for ae in cut.async_boundaries.iter().take(25) {
-                println!("  ASYNC_EDGE    {ae}");
+            if !quiet {
+                print!("{}", format_boundary_cut(g, rest));
             }
             false
         }
@@ -4924,8 +5470,12 @@ pub fn dispatch_with_source(
                     && (g.anchors.keys().any(|k| k.to_lowercase().contains(&ql))
                         || g.nodes.keys().any(|k| k.to_lowercase().contains(&ql)));
                 if matches_graph {
-                    print!("{}", format_worker_packet(g, q, budget));
-                    let _ = cmd_query(g, "blast", &[q.to_string(), "--depth".into(), "1".into()]);
+                    let pkt = format_worker_packet(g, q, budget);
+                    print!("{pkt}");
+                    // Respect tight explicit budgets (skip appending unbounded blast trailer when budget < 160t).
+                    if budget >= 160 {
+                        let _ = cmd_query(g, "blast", &[q.to_string(), "--depth".into(), "1".into()]);
+                    }
                 } else {
                     cmd_find(g, q, false, false, None, word_only, case_sens);
                     dirty = true;
@@ -6245,7 +6795,7 @@ mod tests {
         // 2. Structured JSON receipt (P0-14 / P1-A) emits separate `anchor_status` and `evidence_status`.
         let r = compute_receipt(&g, None);
         let js = format_receipt_json(&g, &r, 0, 0);
-        assert!(js.starts_with("{\"schema_version\":1,\"oracle_version\":\"0.11.9\","), "got: {js}");
+        assert!(js.starts_with("{\"schema_version\":1,\"oracle_version\":\"0.12.0\","), "got: {js}");
         assert!(js.contains("\"verdict\":\"UNKNOWN\""), "got: {js}");
         assert!(js.contains("\"anchor_status\":\"ANCHORED_LINE\""), "got: {js}");
         assert!(js.contains("\"evidence_status\":\"UNVERIFIED\""), "got: {js}");

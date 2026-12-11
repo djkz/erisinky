@@ -16,9 +16,10 @@ use std::path::{Path, PathBuf};
 pub use native_graph::BoundaryCutReport;
 
 pub use engine::{
-    cmd_dsl, cmd_dsl_with_source, cmd_prove_in_dir, cmd_prove_quiet, compute_plan_slices,
-    compute_plan_slices_with_source, compute_receipt, compute_receipt_with_source, dispatch,
-    dispatch_with_source, format_plan_json, format_receipt_json, format_worker_packet,
+    cmd_dsl, cmd_dsl_with_source, cmd_prove_in_dir, cmd_prove_quiet,
+    compute_boundary_cut_for_targets, compute_plan_slices, compute_plan_slices_with_source,
+    compute_receipt, compute_receipt_with_source, dispatch, dispatch_with_source,
+    format_boundary_cut, format_plan_json, format_receipt_json, format_worker_packet,
     format_worker_packet_with_counter, format_worker_packet_with_counter_and_source,
     format_worker_packet_with_source, ingest_code_from_source, is_invalid_red_failure,
     refresh_working_anchors, refresh_working_anchors_with_source, run_cli, IngestStats, PlanSlice,
@@ -112,9 +113,7 @@ impl SourceView for FsSourceView {
                         .collect();
                     out.sort();
                     out.dedup();
-                    if !out.is_empty() {
-                        return Ok(out);
-                    }
+                    return Ok(out);
                 }
             }
         }
@@ -349,6 +348,17 @@ impl Oracle {
     pub fn ask_plan_json_with_source(&self, source: &dyn SourceView) -> String {
         let (slices, _, _) = self.ask_plan_with_source(source);
         format_plan_json(&slices)
+    }
+
+    /// Compute the scale-invariant hidden-boundary, untested public-entry, and async-boundary cut
+    /// around the requested target file/path patterns (or all working-plan files if `targets` is empty).
+    pub fn ask_boundaries(&self, targets: &[String]) -> BoundaryCutReport {
+        compute_boundary_cut_for_targets(&self.graph, targets)
+    }
+
+    /// Render the scale-invariant boundary cut in the exact CLI `ask boundaries` format.
+    pub fn format_boundaries(&self, targets: &[String]) -> String {
+        format_boundary_cut(&self.graph, targets)
     }
 
     /// Read-only live receipt evaluation: refreshes anchors on an ephemeral copy (identical to CLI
@@ -903,5 +913,191 @@ mod tests {
         let pkt = oracle.ask_packet_with_source("src/producer.rs", 599, &src);
         assert!(pkt.contains("[BOUNDARIES]"), "packet missing [BOUNDARIES]:\n{pkt}");
         assert!(pkt.contains("src/consumer.rs"), "packet missing async outside boundary:\n{pkt}");
+    }
+
+    #[test]
+    fn v012_astra_p0_gitignore_unavailable_source_and_refresh_parity() {
+        // P0-1: Clean git repo with gitignored `.py` file must NOT produce false taints on `ask_receipt(None)`.
+        let td = std::env::temp_dir().join(format!("onto_v012_p0_gitignore_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        let git_ok = std::process::Command::new("git")
+            .args(["-C", &td.to_string_lossy(), "init", "-q"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(git_ok, "git init failed");
+        fs::write(td.join(".gitignore"), "ignored_dir/\n").unwrap();
+        fs::write(td.join("main.py"), "def run():\n    return 1\n").unwrap();
+        let _ = std::process::Command::new("git")
+            .args(["-C", &td.to_string_lossy(), "add", ".gitignore", "main.py"])
+            .status();
+        let _ = std::process::Command::new("git")
+            .args([
+                "-C",
+                &td.to_string_lossy(),
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ])
+            .status();
+        fs::create_dir_all(td.join("ignored_dir")).unwrap();
+        fs::write(td.join("ignored_dir/scratch.py"), "import marshal\ndef junk():\n    return 0\n").unwrap();
+
+        let mut oracle = Oracle::new();
+        oracle.init(&td).unwrap();
+        assert!(!oracle.graph().anchors.contains_key("ignored_dir/scratch.py"));
+        let r_clean = oracle.ask_receipt(None);
+        assert!(
+            !r_clean.taints.iter().any(|t| t.starts_with("new_imports_vs_baseline:") || t.starts_with("unaccounted_touched_paths:")),
+            "P0-1: gitignored file must NOT taint clean repo, got taints={:?}",
+            r_clean.taints
+        );
+        let _ = fs::remove_dir_all(&td);
+
+        // P0-2: Unavailable SourceView (manifest failure) must emit `scan_incomplete:` unknown AND distinct receipt_id.
+        struct BrokenView;
+        impl SourceView for BrokenView {
+            fn manifest(&self) -> Result<Vec<String>, String> {
+                Err("container_offline".into())
+            }
+            fn read(&self, _rel_path: &str) -> Result<String, String> {
+                Err("container_offline".into())
+            }
+        }
+        let mut mem = MemorySourceView::new("mem://p0_2");
+        mem.insert("app.py", "def ok():\n    return 1\n");
+        let mut o2 = Oracle::new();
+        o2.init_from_source(&mem).unwrap();
+        o2.note_with_source("@inv1 = inv(\"returns 1\", app.py:L1)", &mem).unwrap();
+        let r_ok = o2.ask_receipt_with_source(None, &mem);
+        let r_err = o2.ask_receipt_with_source(None, &BrokenView);
+        assert_ne!(r_ok.receipt_hash, r_err.receipt_hash, "P0-2: errored mount must have distinct receipt_id");
+        assert!(
+            r_err.unknowns.iter().any(|u| u.starts_with("scan_incomplete:manifest_failed:")),
+            "P0-2: expected scan_incomplete unknown, got {:?}",
+            r_err.unknowns
+        );
+
+        // P0-3: Refresh after deleting a file prunes anchors + stale async_boundary edges and stales working nodes.
+        let mut m3 = MemorySourceView::new("mem://p0_3");
+        m3.insert("src/a.rs", "pub fn send_it() { std::thread::spawn(|| { tx.send(1).ok(); }); }\n");
+        m3.insert("src/b.rs", "pub fn recv_it() { let _ = tx.recv(); }\n");
+        let mut o3 = Oracle::new();
+        o3.init_from_source(&m3).unwrap();
+        o3.note_with_source("@n_b = plan(\"check b\", src/b.rs:L1)", &m3).unwrap();
+        assert!(o3.graph().edges.iter().any(|e| e.rel == "async_boundary"));
+        m3.remove("src/b.rs");
+        o3.refresh(&m3, 1).unwrap();
+        assert!(!o3.graph().anchors.contains_key("src/b.rs"), "P0-3: deleted file must be pruned from anchors");
+        assert!(
+            !o3.graph().edges.iter().any(|e| e.rel == "async_boundary" && e.dst == "file:src/b.rs"),
+            "P0-3: stale async_boundary edge must be pruned on refresh"
+        );
+        assert_eq!(o3.graph().nodes["n_b"].status, "STALE", "P0-3: working node on deleted file must stale");
+    }
+
+    #[test]
+    fn v012_astra_p1_multicrate_visibility_inline_test_range_and_budget() {
+        // P1-1 + P1-2: Multi-crate Cargo workspace with two `src/lib.rs`, inline Rust `#[test]`, and `mod sub;` -> `sub/mod.rs`.
+        let td = std::env::temp_dir().join(format!("onto_v012_p1_cargo_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(td.join("app/src/sub")).unwrap();
+        fs::create_dir_all(td.join("leaf/src")).unwrap();
+        fs::write(td.join("Cargo.toml"), "[workspace]\nmembers = [\"app\", \"leaf\"]\nresolver = \"2\"\n").unwrap();
+        fs::write(
+            td.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nleaf = { path = \"../leaf\" }\n",
+        ).unwrap();
+        fs::write(
+            td.join("leaf/Cargo.toml"),
+            "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ).unwrap();
+        fs::write(
+            td.join("app/src/lib.rs"),
+            "mod sub;\npub fn app_id() -> u32 { leaf::leaf_id() + sub::helper() }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn test_app_id() { assert!(app_id() > 0); }\n}\n",
+        ).unwrap();
+        fs::write(td.join("app/src/sub/mod.rs"), "pub fn helper() -> u32 { 1 }\n").unwrap();
+        fs::write(td.join("leaf/src/lib.rs"), "pub fn leaf_id() -> u32 { 41 }\n").unwrap();
+
+        let mut o = Oracle::new();
+        o.init(&td).unwrap();
+        // Distinct non-colliding symbol IDs for duplicate `lib.rs` stems
+        assert!(o.graph().nodes.contains_key("sym:app/src/lib::app_id"), "nodes={:?}", o.graph().nodes.keys().collect::<Vec<_>>());
+        assert!(o.graph().nodes.contains_key("sym:leaf/src/lib::leaf_id"));
+        // `mod sub;` resolves to `app/src/sub/mod.rs`
+        assert!(o.graph().edges.iter().any(|e| e.src == "file:app/src/lib.rs" && e.rel == "imports" && e.dst == "file:app/src/sub/mod.rs"));
+        // Structural `cargo metadata` emits `cargo_dep:leaf` edge from `app/src/lib.rs` -> `leaf/src/lib.rs`
+        assert!(
+            o.graph().edges.iter().any(|e| e.src == "file:app/src/lib.rs" && e.rel == "imports" && e.dst == "file:leaf/src/lib.rs"),
+            "P1-1: cargo metadata must emit app -> leaf import edge; edges={:?}",
+            o.graph().edges.iter().filter(|e| e.rel == "imports").collect::<Vec<_>>()
+        );
+        // Inline Rust `#[cfg(test)]` `test_app_id` clears `app_id` from `untested_public_entries`!
+        let cut = o.ask_boundaries(&["app/src/lib.rs".into()]);
+        assert!(
+            !cut.untested_public_entries.iter().any(|s| s.contains("app_id")),
+            "P1-2: inline Rust #[test] calling app_id must clear UNTESTED_PUB, got {:?}",
+            cut.untested_public_entries
+        );
+        // `ask plan` keeps `app/src/lib.rs` and `leaf/src/lib.rs` in 2 separate slices/waves!
+        o.note("@p_leaf = plan(\"leaf\", leaf/src/lib.rs:L1)\n@p_app = plan(\"app\", app/src/lib.rs:L2)\n@p_bad = plan(\"bad\", app/src/lib.rs:L999)\n").unwrap();
+        let (slices, waves, _) = o.ask_plan();
+        assert_eq!(slices.len(), 2, "P1-1: two lib.rs crates must stay 2 distinct slices, got {:?}", slices);
+        assert!(waves >= 2, "P1-1: app depends on leaf -> expected >=2 waves, got {waves}");
+        assert!(!slices.iter().any(|s| s.nodes.iter().any(|n| n == "p_bad")), "P1-7: UNVERIFIED node must be excluded from plan");
+        let plan_json = o.ask_plan_json();
+        assert!(plan_json.contains("\"outside_boundaries\":"), "P1-5: plan json missing outside_boundaries");
+        assert!(plan_json.contains("\"untested_public_entries\":"), "P1-5: plan json missing untested_public_entries");
+        let _ = fs::remove_dir_all(&td);
+
+        // P1-3 + P1-4 + P1-6 + P1-7 + P2-2 in one fast in-memory fixture
+        let mut src = MemorySourceView::new("mem://v012_p1_all");
+        src.insert("include/sensor.hpp", "class Reading {\n  int secret_ = 0;\npublic:\n  int value = 0;\n  int read() const;\nprivate:\n  void reset_internal();\n};\n");
+        src.insert("pkg/model.py", "from dataclasses import dataclass\nimport util\n@dataclass\nclass Item:\n    name: str\n");
+        src.insert("pkg/util.ts", "export function nope() { return 1; }\n");
+        src.insert("pkg/types.rs", "pub struct Boxed {\n    pub count: usize,\n    inner: usize,\n}\n");
+        src.insert("pkg/cfg.go", "package pkg\ntype Cfg struct {\n    Host string\n    secret string\n}\n");
+        src.insert("tests/test_comment_only.py", "# Reading Item Boxed Cfg mentioned only in comment!\ndef test_noop():\n    assert True\n");
+        src.insert("dir_a/w.rs", "pub fn fa() { let _ = mu.lock(); }\n");
+        src.insert("dir_b/w.rs", "pub fn fb() { let _ = mu.lock(); }\n");
+
+        let mut o2 = Oracle::new();
+        o2.init_from_source(&src).unwrap();
+        // P1-2: C++ `class` `read()` is PUBLIC_ENTRY, `reset_internal()` is NOT.
+        assert!(o2.graph().nodes.values().any(|n| n.id.contains("Reading::read") && n.proof.contains("PUBLIC_ENTRY")));
+        assert!(!o2.graph().nodes.values().any(|n| n.id.contains("reset_internal") && n.proof.contains("PUBLIC_ENTRY")));
+        // P1-6: Python `import util` must NOT link to `pkg/util.ts`!
+        assert!(!o2.graph().edges.iter().any(|e| e.src == "file:pkg/model.py" && e.dst == "file:pkg/util.ts"));
+        // P1-4: Disjoint dirs `dir_a/w.rs` and `dir_b/w.rs` must NOT link via `async_boundary`!
+        assert!(!o2.graph().edges.iter().any(|e| e.rel == "async_boundary" && e.src == "file:dir_a/w.rs" && e.dst == "file:dir_b/w.rs"));
+
+        // P1-7: Range anchor `:L3-L5` matching line 4 reports 0 relocations on unchanged bytes.
+        o2.note_with_source("@r1 = inv(\"item class\", pkg/model.py:L3-L5, \"class Item\")", &src).unwrap();
+        let (reloc, staled) = o2.refresh_anchors(Some(&src));
+        assert_eq!((reloc, staled), (0, 0), "P1-7: unchanged range anchor must have 0 relocations & 0 stale");
+
+        // P2-2: Tiny budget `--budget 1` must obey strict char limit (no 320-byte floor).
+        let tiny_pkt = o2.ask_packet_with_source("pkg/model.py", 1, &src);
+        assert!(tiny_pkt.len() <= 4, "P2-2: budget=1 must not emit 320-byte packet, got len={}", tiny_pkt.len());
+
+        // P1-3: Add PRIVATE fields (must NOT taint) + PUBLIC fields (MUST taint even when tests mention names in comments!).
+        src.insert("include/sensor.hpp", "class Reading {\n  int secret_ = 0;\n  int cached_ = 0;\npublic:\n  int value = 0;\n  int extra_pub = 0;\n  int read() const;\nprivate:\n  void reset_internal();\n};\n");
+        src.insert("pkg/model.py", "from dataclasses import dataclass\nimport util\n@dataclass\nclass Item:\n    name: str\n    weight: int = 0\n");
+        src.insert("pkg/types.rs", "pub struct Boxed {\n    pub count: usize,\n    pub extra: usize,\n    inner: usize,\n    priv_added: usize,\n}\n");
+        src.insert("pkg/cfg.go", "package pkg\ntype Cfg struct {\n    Host string\n    Port int\n    secret string\n    privAdded int\n}\n");
+        let rec = o2.ask_receipt_with_source(None, &src);
+        assert!(rec.taints.iter().any(|t| t == "untested_public_struct_field_added:include/sensor.hpp::Reading.extra_pub"), "taints={:?}", rec.taints);
+        assert!(!rec.taints.iter().any(|t| t.contains("cached_")), "private C++ field must not taint: {:?}", rec.taints);
+        assert!(rec.taints.iter().any(|t| t == "untested_public_struct_field_added:pkg/model.py::Item.weight"), "Python @dataclass field must taint: {:?}", rec.taints);
+        assert!(rec.taints.iter().any(|t| t == "untested_public_struct_field_added:pkg/types.rs::Boxed.extra"), "Rust pub field must taint: {:?}", rec.taints);
+        assert!(!rec.taints.iter().any(|t| t.contains("priv_added")), "Rust private field must not taint: {:?}", rec.taints);
+        assert!(rec.taints.iter().any(|t| t == "untested_public_struct_field_added:pkg/cfg.go::Cfg.Port"), "Go exported field must taint: {:?}", rec.taints);
+        assert!(!rec.taints.iter().any(|t| t.contains("privAdded")), "Go unexported field must not taint: {:?}", rec.taints);
     }
 }
