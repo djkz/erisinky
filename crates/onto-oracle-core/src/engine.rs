@@ -1885,14 +1885,28 @@ fn ingest_code_entries(
                             if !exact.is_empty() {
                                 (exact, true)
                             } else {
-                                // Same-file Rust `Type::new(...)` / method call where `impl Type` isn't encoded in the symbol ID:
-                                let same_file: Vec<&String> = targets
-                                    .iter()
-                                    .copied()
-                                    .filter(|nid| g.nodes.get(nid.as_str()).is_some_and(|dn| dn.anchor.starts_with(&file_prefix)))
-                                    .collect();
-                                if ext == "rs" && same_file.len() == 1 {
+                                // Same-file Rust `Type::new(...)` / method call ONLY when `q` is actually a type/symbol
+                                // declared in that same file (so `Arc::new` / `Vec::new` NEVER falsely credit `AstEditTool::new`!).
+                                let same_file_defines_q = ext == "rs"
+                                    && g.nodes.values().any(|dn| {
+                                        dn.kind == "symbol"
+                                            && dn.anchor.starts_with(&file_prefix)
+                                            && dn.id.ends_with(&format!("::{q}"))
+                                    });
+                                let same_file: Vec<&String> = if same_file_defines_q {
+                                    targets
+                                        .iter()
+                                        .copied()
+                                        .filter(|nid| g.nodes.get(nid.as_str()).is_some_and(|dn| dn.anchor.starts_with(&file_prefix)))
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                if same_file.len() == 1 {
                                     (same_file, true)
+                                } else if matches!(lookup_ident.as_str(), "new" | "open" | "default") {
+                                    // Never fall back to unrelated `fn new()` defs for `Vec::new()` / `Arc::new()`!
+                                    (Vec::new(), false)
                                 } else {
                                     (targets, false)
                                 }
@@ -2102,6 +2116,20 @@ fn ingest_code_entries(
                 for j in (i + 1)..files_vec.len() {
                     let fa = files_vec[i];
                     let fb = files_vec[j];
+                    // Never emit a peer-to-peer `shared:{res}` edge when BOTH files only send (or both only recv) (Dogfood P2).
+                    let fa_tags: Vec<&str> = sites.iter().filter(|(f, _, _)| f == fa).map(|(_, t, _)| t.as_str()).collect();
+                    let fb_tags: Vec<&str> = sites.iter().filter(|(f, _, _)| f == fb).map(|(_, t, _)| t.as_str()).collect();
+                    let both_send_only = !fa_tags.is_empty()
+                        && !fb_tags.is_empty()
+                        && fa_tags.iter().all(|t| *t == "CHAN_SEND")
+                        && fb_tags.iter().all(|t| *t == "CHAN_SEND");
+                    let both_recv_only = !fa_tags.is_empty()
+                        && !fb_tags.is_empty()
+                        && fa_tags.iter().all(|t| *t == "CHAN_RECV")
+                        && fb_tags.iter().all(|t| *t == "CHAN_RECV");
+                    if both_send_only || both_recv_only {
+                        continue;
+                    }
                     let related = connected_files.contains(&(fa.to_string(), fb.to_string()))
                         || Path::new(fa).parent() == Path::new(fb).parent();
                     if !related {
@@ -3899,7 +3927,8 @@ pub fn compute_receipt_with_source(
     let mut accounted_paths: BTreeSet<String> = BTreeSet::new();
     for n in g.nodes.values().filter(|n| matches!(n.kind.as_str(), "edit" | "bug" | "constraint" | "invariant" | "fact")) {
         let (base, _) = parse_line_anchor(&n.anchor);
-        if !base.is_empty() { accounted_paths.insert(base); }
+        let norm = crate::native_graph::normalize_anchor_path(&base);
+        if !norm.is_empty() { accounted_paths.insert(norm); }
     }
     let mut unaccounted: Vec<String> = Vec::new();
     let mut unaccounted_set: BTreeSet<String> = BTreeSet::new();
@@ -3946,7 +3975,15 @@ pub fn compute_receipt_with_source(
                         {
                             continue;
                         }
-                        let covered = accounted_paths.iter().any(|ap| path.ends_with(ap) || ap.ends_with(path));
+                        // Exact normalized repo-relative identity (strip scope_prefix if indexed on subdir), NEVER suffix match (N16)!
+                        let rel_norm = if let Some(ref sp) = scope_prefix {
+                            path.strip_prefix(sp).unwrap_or(path).trim_start_matches('/')
+                        } else {
+                            path
+                        };
+                        let norm_path = crate::native_graph::normalize_anchor_path(rel_norm);
+                        let covered = accounted_paths.contains(&norm_path)
+                            || accounted_paths.contains(&crate::native_graph::normalize_anchor_path(path));
                         if !covered && unaccounted_set.insert(path.to_string()) {
                             unaccounted.push(path.to_string());
                         }
@@ -3965,7 +4002,8 @@ pub fn compute_receipt_with_source(
     }
     for nf in &rdiff.new_files {
         if !is_test_path(nf) {
-            let covered = accounted_paths.iter().any(|ap| nf.ends_with(ap) || ap.ends_with(nf));
+            let norm_nf = crate::native_graph::normalize_anchor_path(nf);
+            let covered = accounted_paths.contains(&norm_nf);
             if !covered && unaccounted_set.insert(nf.clone()) {
                 unaccounted.push(nf.clone());
             }
@@ -4998,6 +5036,11 @@ pub fn format_boundary_cut_bounded(g: &OntologyGraph, targets: &[String], max_by
             meta_cap.saturating_sub(buf.len().saturating_sub(meta_start))
         }
     };
+    // Put UNMATCHED_TARGETS FIRST so verbose diagnostics never starve unmatched-target alerts!
+    if !unmatched.is_empty() {
+        let cap = meta_rem(&out);
+        push_capped_line(&mut out, &format!("  UNMATCHED_TARGETS: {unmatched:?}\n"), cap);
+    }
     if !diag.is_empty() {
         let cap = meta_rem(&out);
         push_capped_line(&mut out, &format!("  ADAPTER_DIAGNOSTICS: {diag}\n"), cap);
@@ -5009,10 +5052,6 @@ pub fn format_boundary_cut_bounded(g: &OntologyGraph, targets: &[String], max_by
     if !pruned.is_empty() {
         let cap = meta_rem(&out);
         push_capped_line(&mut out, &format!("  PRUNED_DELETED: {pruned}\n"), cap);
-    }
-    if !unmatched.is_empty() {
-        let cap = meta_rem(&out);
-        push_capped_line(&mut out, &format!("  UNMATCHED_TARGETS: {unmatched:?}\n"), cap);
     }
     let core_budget = meta_rem(&out);
     if max_bytes == usize::MAX {
@@ -5051,6 +5090,9 @@ pub fn format_boundary_cut_bounded(g: &OntologyGraph, targets: &[String], max_by
         let mut used = 0usize;
         let mut shown = 0usize;
         for line in items {
+            if shown >= 25 {
+                break;
+            }
             let fits_cap = max_bytes == usize::MAX || (used + line.len() <= eff_cap) || (shown == 0 && line.len() <= cap_bytes);
             let fits_total = max_bytes == usize::MAX || out.len() + line.len() <= max_bytes;
             if !fits_cap || !fits_total {
@@ -5072,7 +5114,6 @@ pub fn format_boundary_cut_bounded(g: &OntologyGraph, targets: &[String], max_by
     let outside_lines: Vec<String> = cut
         .outside_boundaries
         .iter()
-        .take(25)
         .map(|(f, cnt, why)| format!("  OUTSIDE_EDGE  [{cnt}e | {why}] {f}\n"))
         .collect();
     append_section(outside_lines, cut.outside_boundaries.len(), outside_budget, "OUTSIDE_EDGE");
@@ -5080,7 +5121,6 @@ pub fn format_boundary_cut_bounded(g: &OntologyGraph, targets: &[String], max_by
     let untested_lines: Vec<String> = cut
         .untested_public_entries
         .iter()
-        .take(25)
         .map(|pe| format!("  UNTESTED_PUB  {pe}\n"))
         .collect();
     append_section(untested_lines, cut.untested_public_entries.len(), untested_budget, "UNTESTED_PUB");
@@ -5088,7 +5128,6 @@ pub fn format_boundary_cut_bounded(g: &OntologyGraph, targets: &[String], max_by
     let async_lines: Vec<String> = cut
         .async_boundaries
         .iter()
-        .take(25)
         .map(|ae| format!("  ASYNC_EDGE    {ae}\n"))
         .collect();
     append_section(async_lines, cut.async_boundaries.len(), async_budget, "ASYNC_EDGE");

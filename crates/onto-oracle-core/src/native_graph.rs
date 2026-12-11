@@ -1529,8 +1529,10 @@ pub fn merge_toolchain_facts(g: &mut OntologyGraph, facts: &ToolchainFacts) -> (
     for (src, rel, dst, anchor, note) in &facts.extra_edges {
         let key = (src.clone(), rel.clone(), dst.clone());
         if let Some(&idx) = existing_edge_idx.get(&key) {
-            // If Pass 2 scanner emitted an `inferred:` edge and native AST proved it exact, upgrade the edge!
-            if g.edges[idx].note.starts_with("inferred:") && !note.starts_with("inferred:") {
+            // If Pass 2 scanner emitted an `inferred:` or `ambiguous(...)` edge and native AST proved it exact, upgrade the edge!
+            if (g.edges[idx].note.starts_with("inferred:") || g.edges[idx].note.starts_with("ambiguous("))
+                && !note.starts_with("inferred:")
+            {
                 g.edges[idx].note = note.clone();
                 g.edges[idx].anchor = anchor.clone();
             }

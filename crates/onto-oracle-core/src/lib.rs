@@ -402,6 +402,20 @@ impl Oracle {
         self.graph.meta.get("skipped_non_code").map(String::as_str)
     }
 
+    /// Full matching skip diagnostics from `skipped_non_code_all` (even past the 16-item summary cap, P2-18).
+    pub fn skipped_non_code_matching(&self, pats: &[String]) -> Vec<String> {
+        let Some(all) = self.graph.meta.get("skipped_non_code_all") else {
+            return Vec::new();
+        };
+        all.lines()
+            .filter(|l| {
+                let low = l.to_ascii_lowercase();
+                pats.is_empty() || pats.iter().any(|p| low.contains(p.as_str()))
+            })
+            .map(str::to_string)
+            .collect()
+    }
+
     /// Diagnostics for previously-anchored files pruned because they were deleted from the workspace.
     pub fn pruned_deleted_anchors(&self) -> Option<&str> {
         self.graph.meta.get("pruned_deleted_anchors").map(String::as_str)
@@ -1719,13 +1733,53 @@ mod tests {
             let _ = fs::remove_dir_all(&base);
         }
 
-        // 7. Dogfood P2: `has_rust_rwlock` is NOT a sync_site, and sender-only `inbox.send` does NOT link two plugins!
+        // 7. Dogfood P2: `has_rust_rwlock` is NOT a sync_site, and sender-only `inbox.send` does NOT link two plugins
+        //    even when a 3rd file (`kernel.rs`) has `inbox.recv()`!
         let mut mem_df = MemorySourceView::new("mem://df2");
         mem_df.insert("src/a.rs", "pub fn f(has_rust_rwlock: bool) { let _ = has_rust_rwlock; self.inbox.send(1); }\n");
         mem_df.insert("src/b.rs", "pub fn g() { self.inbox.send(2); }\n");
+        mem_df.insert("src/kernel.rs", "pub fn k() { let _ = self.inbox.recv(); }\n");
         let mut o_df = Oracle::new();
         o_df.init_from_source(&mem_df).unwrap();
         assert!(!o_df.graph().nodes.values().any(|n| n.kind == "sync_site"), "has_rust_rwlock must not create sync_site");
-        assert!(!o_df.graph().edges.iter().any(|e| e.rel == "async_boundary"), "sender-only inbox must not link two senders");
+        assert!(
+            !o_df.graph().edges.iter().any(|e| e.rel == "async_boundary" && e.src == "file:src/a.rs" && e.dst == "file:src/b.rs"),
+            "sender-only inbox pair a.rs <-> b.rs must NOT get direct shared:inbox edge: {:?}",
+            o_df.graph().edges
+        );
+
+        // 8. N16: Receipt unaccounted-path check uses exact repo-relative identity (anchoring `config.rs` NEVER hides `nested/config.rs`!)
+        let mut mem_n16 = MemorySourceView::new("mem://n16");
+        mem_n16.insert("config.rs", "pub fn c() {}\n");
+        let mut o_n16 = Oracle::new();
+        o_n16.init_from_source(&mem_n16).unwrap();
+        o_n16.note_with_source("@f1 = fact(\"root config\", config.rs:L1)", &mem_n16).unwrap();
+        mem_n16.insert("nested/config.rs", "pub fn nested() {}\n");
+        let rec_n16 = o_n16.ask_receipt_with_source(None, &mem_n16);
+        assert!(
+            rec_n16.unaccounted.contains(&"nested/config.rs".to_string()),
+            "N16: anchoring config.rs MUST NOT suppress nested/config.rs from unaccounted: {:?}",
+            rec_n16.unaccounted
+        );
+
+        // 9. P1-14: Rust `Vec::new()` must NOT credit local `Published::new()`, AND Python `Adapter().ping()` clears Adapter.ping while keeping Published.ping untested!
+        let mut mem_vec = MemorySourceView::new("mem://p14_vec");
+        mem_vec.insert(
+            "src/pub_new.rs",
+            "pub struct Published;\nimpl Published {\n    pub fn new() -> Self { Self }\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t_vec() { let _v: Vec<i32> = Vec::new(); }\n}\n",
+        );
+        let mut o_vec = Oracle::new();
+        o_vec.init_from_source(&mem_vec).unwrap();
+        let cut_vec = o_vec.ask_boundaries(&["src/pub_new.rs".into()]);
+        assert!(
+            cut_vec.untested_public_entries.iter().any(|s| s.contains("pub_new::new")),
+            "P1-14: Vec::new() must NOT falsely mark Published::new() as tested: {:?}",
+            cut_vec.untested_public_entries
+        );
+        assert!(
+            !cut_py.untested_public_entries.iter().any(|s| s.contains("Adapter::ping")),
+            "P1-14: Adapter().ping() MUST mark Adapter::ping as tested (upgrading ambiguous edge): {:?}",
+            cut_py.untested_public_entries
+        );
     }
 }
