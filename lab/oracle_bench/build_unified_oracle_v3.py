@@ -172,6 +172,73 @@ def validate_tool_call_strict(tc: dict[str, Any], allowed_tools: frozenset[str],
     return errs
 
 
+def normalize_repo_path(raw_path: str) -> str:
+    p = raw_path.strip()
+    for pfx in ("/app/", "/workspace/", "./"):
+        if p.startswith(pfx):
+            p = p[len(pfx) :]
+    return p.lstrip("/") if raw_path.strip().startswith(("/app/", "/workspace/")) else p
+
+
+READ_FILE_ERROR_RE = re.compile(
+    r"^\s*(?:error\b|failed\b|not found\b|no such file\b|permission denied\b|cannot read\b|unable to read\b)",
+    re.I,
+)
+READ_FILE_HDR_RE = re.compile(r"^\[FILE\s+([^:]+):\s+lines\s+(\d+)-(\d+)\s+of\s+(\d+)\]")
+
+
+def parse_successful_read_file(tout: str) -> tuple[str, str, int, int, int, set[int], str] | None:
+    """Parse a valid, non-error `read_file` tool response. Rejects errors, empty/inverted ranges, and headerless text."""
+    if not tout or not tout.strip() or READ_FILE_ERROR_RE.match(tout):
+        return None
+    first_line = tout.splitlines()[0]
+    m = READ_FILE_HDR_RE.match(first_line)
+    if not m:
+        return None
+    raw_path = m.group(1).strip()
+    s1, e1, total = int(m.group(2)), int(m.group(3)), int(m.group(4))
+    if not (1 <= s1 <= e1 <= total):
+        return None
+    shown_lines = {int(lm.group(1)) for lm in re.finditer(r"(?m)^\s*(\d+):\s", tout)}
+    if not shown_lines:
+        return None
+    rel_path = normalize_repo_path(raw_path)
+    return raw_path, rel_path, s1, e1, total, shown_lines, tout
+
+
+def parse_show_episode(tout: str) -> tuple[str, dict[int, str]] | None:
+    """Parse an `onto-oracle` `SHOW [<ep> | ...]:` output into `(ep_id, {line_no: line_body})`."""
+    sm_hdr = re.match(r"^SHOW\s+\[([A-Za-z0-9_.-]+)\b", tout or "")
+    if not sm_hdr:
+        return None
+    ep_id = sm_hdr.group(1)
+    line_map: dict[int, str] = {}
+    for ln in tout.splitlines()[1:]:
+        lm = re.match(r"^\s*L(\d+):\s*(.*)$", ln)
+        if lm:
+            line_map[int(lm.group(1))] = lm.group(2).strip()
+    return ep_id, line_map
+
+
+def parse_mem_note_nodes(dsl: str) -> tuple[list[tuple[str, str, str, int]], list[str]]:
+    """Parse every `@id = kind("quote", ep:L#)` line from a memory `note` DSL block."""
+    nodes: list[tuple[str, str, str, int]] = []
+    perrs: list[str] = []
+    for raw_ln in dsl.splitlines():
+        ln = raw_ln.strip()
+        if not ln or not re.match(r"^@[A-Za-z0-9_]+\s*=", ln):
+            continue
+        m = re.match(
+            r'^(@[A-Za-z0-9_]+)\s*=\s*[a-z_]+\(\s*"([^"\r\n]*)"\s*,\s*([A-Za-z0-9_.-]+):L(\d+)\s*\)\s*$',
+            ln,
+        )
+        if not m:
+            perrs.append(f"memory_oracle_note_malformed_node:{ln[:60]}")
+            continue
+        nodes.append((m.group(1), m.group(2), m.group(3), int(m.group(4))))
+    return nodes, perrs
+
+
 def compile_record(
     raw: dict[str, Any],
     swe_tools_json: str,
@@ -240,23 +307,36 @@ def compile_record(
     assistant_turns = 0
     total_tool_calls = 0
     final_content = ""
+    last_thinking = ""
     think_chars = 0
-    # Track visible context + pending verbs so memory trajectories NEVER call `show <ep>` on an unseen ID
-    # and NEVER teach raw CLI `NODE ...` output instead of live plugin `RECORDED OK` receipts!
+    # Strictly enforce temporal ordering, exact read ranges, verbatim memory quotes, and terminal receipts!
     visible_so_far: list[str] = [user_prompt]
-    pending_verbs: list[str] = []
-    shown_episode_texts: dict[str, str] = {}
+    pending_calls: list[tuple[str, dict[str, Any]]] = []
+    pending_oracle_verbs: list[tuple[str, str]] = []
+    note_calls_issued = 0
+    note_receipts_verified = 0
+    empty_absent_responses = 0
+    shown_episode_lines: dict[str, dict[int, str]] = {}
+    successful_reads: dict[str, list[tuple[int, int, int, set[int], str]]] = {}
+    reads_at_final_content: dict[str, list[tuple[int, int, int, set[int], str]]] = {}
     tool_outputs_all: list[str] = []
-    recorded_mem_dsl: list[str] = []
 
     for mi, m in enumerate(msgs):
         role = m.get("role")
         if role == "assistant":
+            if pending_calls:
+                errs.append(f"unanswered_tool_calls_before_turn_{mi}:{len(pending_calls)}")
+                pending_calls.clear()
+            if pending_oracle_verbs:
+                errs.append(f"unanswered_oracle_verbs_before_turn_{mi}:{[v for v, _ in pending_oracle_verbs]}")
+                pending_oracle_verbs.clear()
+
             assistant_turns += 1
             thinking = str(m.get("thinking", "")).strip()
             if not thinking:
                 errs.append(f"empty_thinking_turn_{mi}")
             think_chars += len(thinking)
+            last_thinking = thinking
             segments.append({
                 "role": "assistant_thinking",
                 "text": f"{v2.MESSAGE_MODEL}{v2.CONTENT_THINKING}{thinking}{v2.END_MESSAGE}",
@@ -271,17 +351,42 @@ def compile_record(
                     tc_errs = validate_tool_call_strict(tc, allowed_tools, mode)
                     errs.extend(tc_errs)
                     if not tc_errs:
-                        if mode == "memory_oracle" and tc["name"] == "onto_oracle":
-                            verb = tc["arguments"].get("verb", "")
-                            pending_verbs.append(verb)
-                            if verb == "ask":
-                                a_str = str(tc["arguments"].get("args") or "").strip()
-                                sm = re.match(r"^show\s+([A-Za-z0-9_.-]+)\b", a_str)
-                                if sm and sm.group(1) not in prior_ctx:
-                                    errs.append(f"memory_oracle_unseen_show_episode:{sm.group(1)}")
-                            elif verb == "note":
-                                dsl_arg = str(tc["arguments"].get("dsl") or tc["arguments"].get("args") or "")
-                                recorded_mem_dsl.append(dsl_arg)
+                        pending_calls.append((tc["name"], tc["arguments"]))
+                        if tc["name"] == "onto_oracle":
+                            verb = str(tc["arguments"].get("verb") or "")
+                            a_str = str(tc["arguments"].get("args") or "").strip()
+                            pending_oracle_verbs.append((verb, a_str))
+                            if verb == "note":
+                                note_calls_issued += 1
+                            if mode == "memory_oracle":
+                                if verb == "ask":
+                                    sm = re.match(r"^show\s+([A-Za-z0-9_.-]+)\b", a_str)
+                                    if sm and sm.group(1) not in prior_ctx:
+                                        errs.append(f"memory_oracle_unseen_show_episode:{sm.group(1)}")
+                                elif verb == "note":
+                                    dsl_arg = str(tc["arguments"].get("dsl") or tc["arguments"].get("args") or "")
+                                    # TEMPORAL & VERBATIM GATE: verify RIGHT NOW against ALREADY-SHOWN episodes!
+                                    parsed_nodes, perrs = parse_mem_note_nodes(dsl_arg)
+                                    errs.extend(perrs)
+                                    if not parsed_nodes and not perrs:
+                                        errs.append("memory_oracle_note_no_grounded_nodes")
+                                    for _nid, quote_txt, ep_id, lno in parsed_nodes:
+                                        ep_lines = shown_episode_lines.get(ep_id)
+                                        if ep_lines is None:
+                                            errs.append(f"memory_oracle_note_before_show_episode:{ep_id}")
+                                        elif lno not in ep_lines:
+                                            errs.append(f"memory_oracle_note_before_show_line:{ep_id}:L{lno}")
+                                        else:
+                                            shown_body = ep_lines[lno]
+                                            q_strip = quote_txt.strip()
+                                            if not q_strip or (len(q_strip) < 8 and q_strip != shown_body.strip()):
+                                                errs.append(f"memory_oracle_note_quote_too_short:{ep_id}:L{lno}")
+                                            elif quote_txt not in shown_body:
+                                                errs.append(f"memory_oracle_note_non_verbatim_claim:{ep_id}:L{lno}")
+                                            if arch == "lme_single-session-assistant" and not re.match(
+                                                r"^(?:\[[^\]]+\]\s*)?assistant:", shown_body, re.I
+                                            ):
+                                                errs.append(f"memory_oracle_assistant_q_cited_non_assistant:{ep_id}:L{lno}")
                         tool_counts[tc["name"]] += 1
                         total_tool_calls += 1
                         payload = json.dumps(
@@ -306,6 +411,7 @@ def compile_record(
                     "train": True,
                 })
                 final_content = content
+                reads_at_final_content = {k: list(v) for k, v in successful_reads.items()}
             elif not tcs:
                 errs.append(f"empty_assistant_turn_{mi}")
         elif role == "tool":
@@ -315,24 +421,53 @@ def compile_record(
                 errs.append("forbidden_tool_bash")
             elif tname not in allowed_tools:
                 errs.append(f"disallowed_tool_response:{tname}")
-            if mode == "memory_oracle" and tname == "onto_oracle":
-                if "_abs" in tout or re.search(r"\banswer_[0-9a-f]+", tout):
-                    errs.append("memory_oracle_session_id_label_leak_in_tool")
-                sm_hdr = re.match(r"^SHOW\s+\[([A-Za-z0-9_.-]+)\b", tout)
-                if sm_hdr:
-                    shown_episode_texts[sm_hdr.group(1)] = tout
-                if pending_verbs:
-                    pverb = pending_verbs.pop(0)
+            if pending_calls:
+                pending_calls.pop(0)
+            else:
+                errs.append(f"orphan_tool_response_turn_{mi}:{tname}")
+
+            if tname == "read_file":
+                if READ_FILE_ERROR_RE.match(tout or ""):
+                    if mode in ("spec_plan", "spec_plan_repair"):
+                        errs.append("spec_plan_failed_read_file_output")
+                else:
+                    parsed_rf = parse_successful_read_file(tout)
+                    if parsed_rf is None:
+                        if mode in ("spec_plan", "spec_plan_repair"):
+                            errs.append("spec_plan_invalid_read_file_output")
+                    else:
+                        raw_p, rel_p, s1, e1, tot, slines, body = parsed_rf
+                        entry = (s1, e1, tot, slines, body)
+                        successful_reads.setdefault(rel_p, []).append(entry)
+                        if raw_p != rel_p:
+                            successful_reads.setdefault(raw_p, []).append(entry)
+
+            if tname == "onto_oracle":
+                if pending_oracle_verbs:
+                    pverb, pargs = pending_oracle_verbs.pop(0)
                     if pverb == "note":
                         if not tout.startswith("RECORDED OK\n"):
-                            errs.append("memory_oracle_note_output_not_plugin_format")
+                            errs.append("onto_oracle_note_output_not_plugin_format")
                         else:
                             try:
                                 rcpt_obj = json.loads(tout.split("\n", 1)[1])
                                 if not isinstance(rcpt_obj, dict) or "verdict" not in rcpt_obj:
-                                    errs.append("memory_oracle_note_receipt_invalid_json_schema")
+                                    errs.append("onto_oracle_note_receipt_invalid_json_schema")
+                                else:
+                                    note_receipts_verified += 1
                             except json.JSONDecodeError:
-                                errs.append("memory_oracle_note_receipt_not_json")
+                                errs.append("onto_oracle_note_receipt_not_json")
+                    elif mode == "memory_oracle" and pverb == "ask" and pargs == "absent":
+                        if "- SEARCH " not in tout and "ZERO_HITS:" not in tout:
+                            empty_absent_responses += 1
+                if mode == "memory_oracle":
+                    if "_abs" in tout or re.search(r"\banswer_[0-9a-f]+", tout):
+                        errs.append("memory_oracle_session_id_label_leak_in_tool")
+                    parsed_show = parse_show_episode(tout)
+                    if parsed_show is not None:
+                        ep_id, lmap = parsed_show
+                        shown_episode_lines.setdefault(ep_id, {}).update(lmap)
+
             visible_so_far.append(tout)
             tool_outputs_all.append(tout)
             segments.append({
@@ -343,6 +478,14 @@ def compile_record(
         else:
             errs.append(f"unknown_role:{role!r}")
 
+    # Terminal tool-response & receipt gates (NO unsatisfied pending calls or notes allowed!)
+    if pending_calls:
+        errs.append(f"unsatisfied_pending_tool_calls:{len(pending_calls)}")
+    if pending_oracle_verbs:
+        errs.append(f"unsatisfied_pending_oracle_verbs:{[v for v, _ in pending_oracle_verbs]}")
+    if note_calls_issued != note_receipts_verified:
+        errs.append(f"missing_note_receipts:issued={note_calls_issued},verified={note_receipts_verified}")
+
     # Mode-specific discipline & real grounding gates (NEVER trust `oracle_verified=True` blindly!)
     all_tool_blob = "\n".join(tool_outputs_all)
     if mode in ("spec_plan", "spec_plan_repair"):
@@ -351,21 +494,49 @@ def compile_record(
         dsl_nodes = re.findall(r"(?m)^@[A-Za-z0-9_]+\s*=", final_content)
         if len(dsl_nodes) < 3:
             errs.append("spec_plan_insufficient_dsl")
-        if total_tool_calls == 0 or len(all_tool_blob.strip()) < 80:
+        if total_tool_calls == 0 or len(all_tool_blob.strip()) < 80 or not reads_at_final_content:
             errs.append("spec_plan_missing_real_tool_evidence")
-        # Every declared `@node = kind("...", <file:L#|file::sym>)` anchor path MUST have been observed in tool outputs!
+        # Every declared `@node = kind("...", <file:L#|file::sym>)` MUST be covered by a PRIOR successful `read_file`
+        # of that EXACT file path whose read range & visible lines cover `L#` (NO failed reads, NO basename substring match!).
         anchor_matches = re.findall(
-            r'(?m)^@[A-Za-z0-9_]+\s*=\s*[a-z_]+\(\s*"(?:\\.|[^"\\])*"\s*,\s*([^\s,)]+)\s*\)',
+            r'(?m)^@[A-Za-z0-9_]+\s*=\s*[a-z_]+\(\s*"(?:\\.|[^"\\])*"\s*,\s*(.+?)\s*\)\s*$',
             final_content,
         )
         if len(anchor_matches) < len(dsl_nodes):
             errs.append("spec_plan_unanchored_dsl_node")
         for anc in anchor_matches:
-            file_part = anc.split("::", 1)[0].split(":L", 1)[0].strip()
-            if not file_part:
-                errs.append("spec_plan_blank_anchor")
-            elif file_part not in all_tool_blob and Path(file_part).name not in all_tool_blob:
-                errs.append(f"spec_plan_unobserved_anchor_file:{file_part}")
+            anc = anc.strip()
+            if ":L" in anc:
+                file_part, lpart = anc.rsplit(":L", 1)
+                file_part = file_part.strip()
+                if not file_part or not re.fullmatch(r"\d+", lpart.strip()):
+                    errs.append(f"spec_plan_invalid_line_anchor:{anc}")
+                    continue
+                lnum = int(lpart.strip())
+                norm_file = normalize_repo_path(file_part)
+                ranges = reads_at_final_content.get(norm_file) or reads_at_final_content.get(file_part)
+                if not ranges:
+                    errs.append(f"spec_plan_unread_anchor_file:{file_part}")
+                elif not any(
+                    1 <= s1 <= lnum <= e1 <= tot and lnum in slines
+                    for s1, e1, tot, slines, _ in ranges
+                ):
+                    errs.append(f"spec_plan_uncovered_anchor_line:{file_part}:L{lnum}")
+            elif "::" in anc:
+                file_part, sym = anc.split("::", 1)
+                file_part = file_part.strip()
+                sym = sym.strip()
+                if not file_part or not sym:
+                    errs.append(f"spec_plan_invalid_symbol_anchor:{anc}")
+                    continue
+                norm_file = normalize_repo_path(file_part)
+                ranges = reads_at_final_content.get(norm_file) or reads_at_final_content.get(file_part)
+                if not ranges:
+                    errs.append(f"spec_plan_unread_anchor_file:{file_part}")
+                elif not any(sym in body for _, _, _, _, body in ranges):
+                    errs.append(f"spec_plan_unobserved_anchor_symbol:{anc}")
+            else:
+                errs.append(f"spec_plan_unanchored_format:{anc}")
     elif mode == "sheriff_spot2":
         if re.search(r"\bVERDICT:\s*GREEN\b", final_content):
             errs.append("forbidden_verdict_green")
@@ -376,14 +547,12 @@ def compile_record(
             errs.append("memory_oracle_too_few_calls")
         if not final_content:
             errs.append("memory_oracle_empty_answer")
-        # Every `@e_* = kind(..., ep:L#)` recorded in `note` MUST match an actually shown episode & line number!
-        for dsl_blob in recorded_mem_dsl:
-            for ep_id, lno_s in re.findall(r",\s*([A-Za-z0-9_.-]+):L(\d+)\s*\)", dsl_blob):
-                ep_txt = shown_episode_texts.get(ep_id)
-                if ep_txt is None:
-                    errs.append(f"memory_oracle_note_unshown_episode:{ep_id}")
-                elif f"L{lno_s}:" not in ep_txt:
-                    errs.append(f"memory_oracle_note_unseen_line:{ep_id}:L{lno_s}")
+        if empty_absent_responses > 0 and re.search(
+            r"\b(confirmed|verified|proof|certificate)\b",
+            final_content + " " + last_thinking,
+            re.I,
+        ):
+            errs.append("memory_oracle_false_absence_confirmation")
 
     text = "".join(s["text"] for s in segments)
     for bad_tok in v2.FORBIDDEN_FRAMING_TOKENS:

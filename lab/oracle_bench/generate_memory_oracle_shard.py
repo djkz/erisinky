@@ -139,7 +139,7 @@ def write_ink_bank(q: dict[str, Any], bank_dir: Path) -> tuple[dict[str, str], d
     return raw_to_anon, anon_to_iso
 
 
-def run_oracle(state: Path, args: list[str], stdin_text: str | None = None) -> tuple[int, str]:
+def run_oracle(state: Path, args: list[str], stdin_text: str | None = None, max_chars: int = 3500) -> tuple[int, str]:
     p = subprocess.run(
         [ORACLE_BIN, "--state", str(state)] + args,
         input=stdin_text,
@@ -148,65 +148,229 @@ def run_oracle(state: Path, args: list[str], stdin_text: str | None = None) -> t
         timeout=30,
     )
     out = (p.stdout + ("\n" + p.stderr if p.stderr.strip() else "")).strip()
-    if len(out) > 3500:
-        out = out[:3500] + "\n... (truncated)"
+    if len(out) > max_chars:
+        out = out[:max_chars] + "\n... (truncated)"
     return p.returncode, out
 
 
-def clip_show(out: str, max_chars: int = 9500) -> str:
+def clip_show(out: str, max_chars: int = 2400) -> str:
     if len(out) <= max_chars:
         return out
     lines = out.splitlines()
     kept: list[str] = []
     tot = 0
-    for ln in lines:
+    for idx, ln in enumerate(lines):
         if tot + len(ln) + 1 > max_chars:
-            kept.append(f"  ... ({len(lines) - len(kept)} more lines omitted)")
+            rem = max_chars - tot - 1
+            # Never silently drop a long single turn (e.g., an assistant reply) when substantial budget remains
+            if rem >= 450 and re.match(r"^\s*L\d+:\s*", ln):
+                kept.append(ln[: rem - 20].rstrip() + " ... (line clipped)")
+                if idx + 1 < len(lines):
+                    kept.append(f"  ... ({len(lines) - idx - 1} more lines omitted)")
+            else:
+                kept.append(f"  ... ({len(lines) - len(kept)} more lines omitted)")
             break
         kept.append(ln)
         tot += len(ln) + 1
     return "\n".join(kept)
 
 
+def extract_observable_terms(question: str, fallback_keywords: list[str]) -> list[str]:
+    """Extract observable content terms (words, stems, numbers) strictly from the visible question."""
+    terms: list[str] = []
+    seen: set[str] = set()
+    for raw_tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9'/-]*", question):
+        tl = raw_tok.lower().strip("'/-")
+        if not tl or tl in STOPWORDS or tl in seen:
+            continue
+        if len(tl) >= 3 or any(ch.isdigit() for ch in tl):
+            seen.add(tl)
+            terms.append(tl)
+            for suf in ("ing", "ed", "es", "s"):
+                if tl.endswith(suf) and len(tl) - len(suf) >= 4:
+                    stem = tl[: -len(suf)]
+                    if stem not in STOPWORDS and stem not in seen:
+                        seen.add(stem)
+                        terms.append(stem)
+    for k in fallback_keywords:
+        kl = k.lower().strip()
+        if kl and kl not in STOPWORDS and kl not in seen:
+            seen.add(kl)
+            terms.append(kl)
+    return terms
+
+
+def extract_distinct_conjunction_terms(question: str, max_terms: int = 3) -> list[str]:
+    """Pick up to `max_terms` distinct, non-stem-duplicate content words strictly from the question."""
+    words = re.findall(r"[A-Za-z][A-Za-z0-9'-]{2,}", question)
+    out: list[str] = []
+    stems: set[str] = set()
+    for w in words:
+        wl = w.lower().strip("'-")
+        if len(wl) < 3 or wl in STOPWORDS:
+            continue
+        stem = wl[:-1] if (wl.endswith("s") and len(wl) > 4 and not wl.endswith("ss")) else wl
+        if stem in stems:
+            continue
+        stems.add(stem)
+        out.append(wl)
+        if len(out) >= max_terms:
+            break
+    return out
+
+
+def extract_verbatim_snippet(body: str, obs_terms: list[str], max_chars: int = 220) -> str | None:
+    """Extract a quote-free, backslash-free, newline-free EXACT verbatim substring of `body`
+    centered on observable matched question terms (NEVER mutating characters or appending `...`)."""
+    if not body or not body.strip():
+        return None
+    # Split into strictly quote-free / backslash-free / single-line verbatim segments
+    raw_segs = [m.group(0) for m in re.finditer(r'[^"\\\r\n]+', body)]
+    if not raw_segs:
+        return None
+
+    # Prefer segments containing matched observable terms (and avoid purely timestamp/speaker boilerplate)
+    best_seg = None
+    best_seg_score = (-1, -1)
+    for seg in raw_segs:
+        s_strip = seg.strip()
+        if len(s_strip) < 8:
+            continue
+        sl = s_strip.lower()
+        hits = sum(1 for t in obs_terms if t in sl)
+        # Mild preference for longer quote-free spans when hits tie
+        score = (hits, min(len(s_strip), max_chars))
+        if score > best_seg_score:
+            best_seg_score = score
+            best_seg = s_strip
+    if best_seg is None:
+        return None
+
+    # Strip speaker/timestamp prefix ONLY when the full segment is longer than `max_chars`
+    if len(best_seg) <= max_chars:
+        snip = best_seg
+    else:
+        seg_low = best_seg.lower()
+        # Find all match positions of observable terms inside `best_seg`
+        positions: list[tuple[int, int]] = []
+        for t in obs_terms:
+            pos = seg_low.find(t)
+            if pos != -1:
+                positions.append((pos, pos + len(t)))
+        # Avoid centering purely inside `[YYYY/MM/DD ...] user:` prefix if a later match exists
+        pfx_m = re.match(r"^(?:\[[^\]]+\]\s*)?(?:user|assistant):\s*", best_seg, re.I)
+        content_start = pfx_m.end() if pfx_m else 0
+        body_positions = [p for p in positions if p[0] >= content_start]
+        if body_positions:
+            positions = body_positions
+
+        if positions:
+            positions.sort()
+            # Choose the window of width `max_chars` covering the maximum number of matched spans
+            best_span = (positions[0][0], positions[0][1])
+            best_cnt = -1
+            for i, (s_i, _) in enumerate(positions):
+                cnt = 0
+                last_e = positions[i][1]
+                for s_j, e_j in positions[i:]:
+                    if e_j - s_i <= max_chars:
+                        cnt += 1
+                        last_e = e_j
+                    else:
+                        break
+                if cnt > best_cnt:
+                    best_cnt = cnt
+                    best_span = (s_i, last_e)
+            mid = (best_span[0] + best_span[1]) // 2
+            win_start = max(content_start, mid - max_chars // 2)
+            win_end = min(len(best_seg), win_start + max_chars)
+            win_start = max(content_start, win_end - max_chars)
+        else:
+            win_start = content_start
+            win_end = min(len(best_seg), win_start + max_chars)
+
+        # Snap inward to word boundaries so words aren't chopped mid-token (strictly verbatim!)
+        if win_start > 0 and best_seg[win_start - 1] != " ":
+            nxt_sp = best_seg.find(" ", win_start, win_end)
+            if nxt_sp != -1 and win_end - (nxt_sp + 1) >= 24:
+                win_start = nxt_sp + 1
+        if win_end < len(best_seg) and best_seg[win_end] != " ":
+            prv_sp = best_seg.rfind(" ", win_start, win_end)
+            if prv_sp != -1 and prv_sp - win_start >= 24:
+                win_end = prv_sp
+
+        snip = best_seg[win_start:win_end].strip()
+
+    if len(snip) < 8 or snip not in body:
+        return None
+    if '"' in snip or "\\" in snip or "\n" in snip or "\r" in snip:
+        return None
+    return snip
+
+
 def find_evidence_line(
     show_out: str,
-    answer_str: str,
+    question_text: str,
     fallback_keywords: list[str],
-    prefer_assistant: bool = False,
-) -> tuple[int, str]:
-    """Find best verified L# line number inside `show` output for grounding `@e_* = event(..., ep:L#)`."""
-    lines: list[tuple[int, str]] = []
+    require_assistant: bool = False,
+) -> tuple[int, str] | None:
+    """Find best verified L# line number inside `show` output PURELY from observable question terms
+    and speaker role (NEVER peeking at hidden gold answer). Returns `(lno, verbatim_snippet)` or `None`."""
+    lines: list[tuple[int, str, str]] = []  # (lno, role, body)
     for ln in show_out.splitlines():
         m = re.match(r"^\s*L(\d+):\s*(.+)$", ln)
-        if m:
-            lno = int(m.group(1))
-            body = m.group(2).strip()
-            if body.startswith("=== "):
-                continue
-            lines.append((lno, body))
-    if not lines:
-        return 1, "episode mention"
-    ans_toks = [t for t in re.findall(r"[A-Za-z0-9]{3,}", answer_str.lower()) if t not in STOPWORDS]
-    best = (-1, lines[0][0], lines[0][1])
-    for lno, body in lines:
-        bl = body.lower()
-        is_asst = "assistant:" in bl[:40]
-        is_user = "user:" in bl[:40]
-        score = sum(4 for t in ans_toks if t in bl) + sum(1 for k in fallback_keywords if k in bl)
-        if prefer_assistant:
-            if is_asst:
-                score += 3
-            elif is_user:
-                score -= 2
+        if not m:
+            continue
+        lno = int(m.group(1))
+        body = m.group(2).strip()
+        if body.startswith("=== "):
+            continue
+        if re.match(r"^(?:\[[^\]]+\]\s*)?assistant:", body, re.I):
+            role = "assistant"
+        elif re.match(r"^(?:\[[^\]]+\]\s*)?user:", body, re.I):
+            role = "user"
         else:
-            if is_user:
-                score += 2
-        if score > best[0]:
-            best = (score, lno, body)
-    snip = best[2].replace('"', "'")
-    if len(snip) > 95:
-        snip = snip[:92] + "..."
-    return best[1], snip
+            role = "other"
+        lines.append((lno, role, body))
+    if not lines:
+        return None
+
+    obs_terms = extract_observable_terms(question_text, fallback_keywords)
+    wants_numeric = bool(
+        re.search(r"\b(how many|how much|total|distance|cost|price|days|weeks|months|years|\d+(?:st|nd|rd|th))\b", question_text, re.I)
+    )
+    want_role = "assistant" if require_assistant else "user"
+
+    best_score = -10**9
+    best_item: tuple[int, str] | None = None
+    for idx, (lno, role, body) in enumerate(lines):
+        # Strictly enforce speaker grounding: `single-session-assistant` MUST cite an `assistant:` line!
+        if role != want_role:
+            continue
+        bl = body.lower()
+        score = 0
+        for t in obs_terms:
+            if t in bl:
+                score += 4 if len(t) >= 6 else 3
+        # Observable turn-adjacency signal: on assistant answers, boost the reply right after a matching user prompt
+        if require_assistant and idx > 0 and lines[idx - 1][1] == "user":
+            prev_low = lines[idx - 1][2].lower()
+            score += sum(2 for t in obs_terms if t in prev_low)
+        if wants_numeric and re.search(r"\d", body):
+            score += 2
+        if len(body) >= 80:
+            score += 1
+        if score > best_score:
+            best_score = score
+            best_item = (lno, body)
+
+    if best_item is None:
+        return None
+    lno, body = best_item
+    snip = extract_verbatim_snippet(body, obs_terms, max_chars=220)
+    if snip is None:
+        return None
+    return lno, snip
 
 
 def parse_hit_sids(tool_out: str) -> list[str]:
@@ -280,7 +444,7 @@ def build_trajectory(q: dict[str, Any], rng: random.Random) -> dict[str, Any] | 
         messages.append({"role": "tool", "name": "onto_oracle", "content": find_out})
 
         # Optional Turn 1b: driven STRICTLY by observable search hits (NEVER peeking at hidden gold!).
-        if len(seen_sids) < 3 or "ZERO_HITS" in find_out:
+        if len(seen_sids) < 3 or "ZERO_HITS" in find_out or "NOT_FOUND" in find_out:
             broad_terms = extract_broad_question_terms(qtext, set(kws[:4]), max_terms=4)
             if broad_terms:
                 pat2 = "|".join(broad_terms)
@@ -296,112 +460,128 @@ def build_trajectory(q: dict[str, Any], rng: random.Random) -> dict[str, Any] | 
                         if s not in seen_sids:
                             seen_sids.append(s)
 
-        shown_eps: list[tuple[str, str, int, str]] = []  # (sid, iso, lno, snip)
-
-        if is_abs:
-            # Abstention trajectory: inspect top surfaced episodes strictly in observed `seen_sids` order + exact phrase check + `absent`
-            exact_phrase = " ".join(kws[:3]) if len(kws) >= 2 else (kws[0] + " exact")
-            rc_f2, f2_out = run_oracle(state, ["ask", exact_phrase])
-            t2_calls = [{"name": "onto_oracle", "arguments": {"verb": "ask", "args": exact_phrase}}]
-            t2_outs = [f2_out]
-            for s in parse_hit_sids(f2_out):
-                if s not in seen_sids:
-                    seen_sids.append(s)
-
-            for rel_sid in seen_sids[:2]:
-                s_args = f"show {rel_sid}" + (" --user-only" if user_only_show else "")
-                cmd = ["show", rel_sid] + (["--user-only"] if user_only_show else [])
-                rc_s, s_out = run_oracle(state, cmd)
-                if rc_s == 0:
-                    clipped = clip_show(s_out, 2400)
-                    t2_calls.append({"name": "onto_oracle", "arguments": {"verb": "ask", "args": s_args}})
-                    t2_outs.append(clipped)
-                    lno, snip = find_evidence_line(clipped, qtext, kws, prefer_assistant=(not user_only_show))
-                    shown_eps.append((rel_sid, sid_to_iso.get(rel_sid, ""), lno, snip))
-
-            t2_think = (
-                f"Verify with a tighter phrase `{exact_phrase}`"
-                + (
-                    f" and inspect the top surfaced episode(s) ({', '.join(s for s, _, _, _ in shown_eps)})"
-                    if shown_eps
-                    else ""
-                )
-                + " to confirm whether the requested fact actually appears in the chat history."
-            )
-            messages.append({"role": "assistant", "thinking": t2_think, "tool_calls": t2_calls})
-            for out_txt in t2_outs:
-                messages.append({"role": "tool", "name": "onto_oracle", "content": out_txt})
-
-            rc_abs, abs_out = run_oracle(state, ["ask", "absent"])
-            messages.append({
-                "role": "assistant",
-                "thinking": "The keyword searches and inspected episodes do not state the specific fact requested. Check `absent` certificates before concluding.",
-                "tool_calls": [{"name": "onto_oracle", "arguments": {"verb": "ask", "args": "absent"}}],
-            })
-            messages.append({"role": "tool", "name": "onto_oracle", "content": abs_out if rc_abs == 0 else "ABSENT_CERTS (0)"})
-
-            final_think = (
-                "Confirmed via live search and episode inspection: the requested detail is not present in the memory bank. "
-                "Abstain cleanly instead of guessing."
-            )
-            final_ans = (
-                "The chat history does not contain that information. "
-                "(Checked via search"
-                + (f" and inspected {', '.join(s for s, _, _, _ in shown_eps)}" if shown_eps else "")
-                + "; no matching fact exists.)"
-            )
-            messages.append({"role": "assistant", "thinking": final_think, "content": final_ans})
-        else:
-            # HARD HONESTY GATE: inspect STRICTLY top-4 observed `seen_sids` in rank order (NEVER gold-first sorting!).
-            # Only keep trajectories where top-4 observable search hits naturally contain all gold episodes!
-            to_inspect = seen_sids[:4]
+        # UNIFORM INSPECTION PHASE (100% IDENTICAL for answerable & abstention — ZERO `is_abs` branching!):
+        # Inspect STRICTLY top-4 observed `seen_sids` in rank order in batches of 2.
+        to_inspect = seen_sids[:4]
+        if not is_abs:
+            # Quality filter only: keep answerable rows where natural top-4 observable search hits contain all gold episodes.
             top_set = set(to_inspect)
             if not anon_gold_sids or not all(sid in top_set for sid in anon_gold_sids):
                 return None
-            gold_set = set(anon_gold_sids)
 
-            for b_start in range(0, len(to_inspect), 2):
-                batch_sids = to_inspect[b_start : b_start + 2]
-                calls = []
-                outs = []
-                for sid in batch_sids:
-                    cmd = ["show", sid] + (["--user-only"] if user_only_show else [])
-                    arg_s = f"show {sid}" + (" --user-only" if user_only_show else "")
-                    rc_s, s_out = run_oracle(state, cmd)
-                    if rc_s != 0:
-                        continue
-                    clipped = clip_show(s_out, 2400)
-                    if sid in gold_set:
-                        lno, snip = find_evidence_line(clipped, answer_val, kws, prefer_assistant=(not user_only_show))
-                        # Ensure the chosen line actually contains a keyword/answer token inside `clipped`
-                        shown_eps.append((sid, sid_to_iso.get(sid, ""), lno, snip))
-                    calls.append({"name": "onto_oracle", "arguments": {"verb": "ask", "args": arg_s}})
-                    outs.append(clipped)
-                if calls:
-                    speaker_note = (
-                        "full user+assistant transcript (answer may be in assistant reply)"
-                        if not user_only_show
-                        else "`--user-only` turns first"
-                    )
-                    messages.append({
-                        "role": "assistant",
-                        "thinking": f"Inspecting top surfaced candidate episode(s) {', '.join(batch_sids)} ({speaker_note}) to verify exact quotes, dates, and separate true matches from near-miss hits.",
-                        "tool_calls": calls,
-                    })
-                    for otxt in outs:
-                        messages.append({"role": "tool", "name": "onto_oracle", "content": otxt})
+        show_budget = 4800 if not user_only_show else 2400
+        shown_texts: dict[str, str] = {}
+        inspected_sids: list[str] = []
+        for b_start in range(0, len(to_inspect), 2):
+            batch_sids = to_inspect[b_start : b_start + 2]
+            calls = []
+            outs = []
+            for sid in batch_sids:
+                cmd = ["show", sid] + (["--user-only"] if user_only_show else [])
+                arg_s = f"show {sid}" + (" --user-only" if user_only_show else "")
+                rc_s, s_out = run_oracle(state, cmd, max_chars=16000)
+                if rc_s != 0:
+                    continue
+                clipped = clip_show(s_out, show_budget)
+                shown_texts[sid] = clipped
+                inspected_sids.append(sid)
+                calls.append({"name": "onto_oracle", "arguments": {"verb": "ask", "args": arg_s}})
+                outs.append(clipped)
+            if calls:
+                speaker_note = (
+                    "full user+assistant transcript (answer may be in assistant reply)"
+                    if not user_only_show
+                    else "`--user-only` turns first"
+                )
+                messages.append({
+                    "role": "assistant",
+                    "thinking": f"Inspecting top surfaced candidate episode(s) {', '.join(batch_sids)} ({speaker_note}) to verify exact quotes, dates, and separate true matches from near-miss hits.",
+                    "tool_calls": calls,
+                })
+                for otxt in outs:
+                    messages.append({"role": "tool", "name": "onto_oracle", "content": otxt})
+
+        # POST-INSPECTION PHASE (only AFTER reading all surfaced transcripts above):
+        if is_abs:
+            # None of the inspected transcripts state the requested fact -> run a conjunctive all-terms
+            # verification search across the full bank (`find`), and ONLY cite `ask absent` if a real
+            # zero-hit certificate is recorded and returned!
+            conj_terms = extract_distinct_conjunction_terms(qtext, max_terms=3)
+            verify_phrase = " ".join(conj_terms) if len(conj_terms) >= 2 else (conj_terms[0] if conj_terms else search_pat)
+            rc_vf, vf_out = run_oracle(state, ["find", verify_phrase])
+            if rc_vf != 0:
+                return None
+            insp_desc = f" ({', '.join(inspected_sids)})" if inspected_sids else ""
+            messages.append({
+                "role": "assistant",
+                "thinking": (
+                    f"None of the inspected episodes{insp_desc} state the requested detail. "
+                    f"Run a bank-wide conjunctive check `find {verify_phrase}` across all speakers to verify whether any other episode combines these terms."
+                ),
+                "tool_calls": [{"name": "onto_oracle", "arguments": {"verb": "ask", "args": f"find {verify_phrase}"}}],
+            })
+            messages.append({"role": "tool", "name": "onto_oracle", "content": vf_out})
+
+            has_zero_hit = ("NOT_FOUND" in vf_out or "ZERO_HITS" in vf_out)
+            has_cert = False
+            abs_out = ""
+            if has_zero_hit:
+                rc_abs, abs_out = run_oracle(state, ["ask", "absent"])
+                has_cert = (rc_abs == 0 and ("- SEARCH " in abs_out or "ZERO_HITS:" in abs_out))
+
+            if has_cert:
+                messages.append({
+                    "role": "assistant",
+                    "thinking": f"The conjunctive search `{verify_phrase}` returned 0 hits across the bank. Query `absent` to inspect the recorded zero-hit proof before concluding.",
+                    "tool_calls": [{"name": "onto_oracle", "arguments": {"verb": "ask", "args": "absent"}}],
+                })
+                messages.append({"role": "tool", "name": "onto_oracle", "content": abs_out})
+                final_think = (
+                    f"The inspected episodes{insp_desc} do not state the requested detail, and `ask absent` returned a recorded "
+                    f"zero-hit proof for `{verify_phrase}`. Abstain cleanly rather than guessing."
+                )
+                final_ans = (
+                    "The chat history does not contain that information. "
+                    + (f"(Inspected {', '.join(inspected_sids)} and verified 0 hits for `{verify_phrase}` via `ask absent`.)"
+                       if inspected_sids else f"(Verified 0 hits for `{verify_phrase}` via `ask absent`.)")
+                )
+            else:
+                # Honest fallback: NEVER claim an absence certificate when 0 certificates were returned!
+                final_think = (
+                    f"None of the searched and inspected episodes{insp_desc} state the specific detail requested. "
+                    f"Based strictly on the surfaced transcripts, abstain rather than guessing."
+                )
+                final_ans = (
+                    "None of the searched episodes mention that information"
+                    + (f" (inspected {', '.join(inspected_sids)}); " if inspected_sids else "; ")
+                    + "the chat history does not provide enough information to answer."
+                )
+            messages.append({"role": "assistant", "thinking": final_think, "content": final_ans})
+        else:
+            shown_eps: list[tuple[str, str, int, str]] = []  # (sid, iso, lno, verbatim_snip)
+            for sid in anon_gold_sids:
+                clipped = shown_texts.get(sid)
+                if not clipped:
+                    return None
+                # Score lines PURELY from observable question terms + speaker role (ZERO hidden gold answer!)
+                ev = find_evidence_line(clipped, qtext, kws, require_assistant=(not user_only_show))
+                if ev is None:
+                    return None
+                lno, snip = ev
+                shown_eps.append((sid, sid_to_iso.get(sid, ""), lno, snip))
 
             # Chronologically order verified evidence episodes AFTER reading them
             shown_eps.sort(key=lambda item: (item[1], item[0]))
-            if len(shown_eps) != len(gold_set):
+            if len(shown_eps) != len(set(anon_gold_sids)):
                 return None
 
-            # Record grounded `@e_*` nodes and emit exact live `inkarus` plugin `RECORDED OK\n<receipt_json>`!
+            # Record grounded `@e_*` nodes with EXACT verbatim substrings and live `RECORDED OK\n<receipt_json>`!
             dsl_lines: list[str] = []
             for idx, (sid, iso, lno, snip) in enumerate(shown_eps, 1):
                 kind = "fact" if qtype in ("knowledge-update", "single-session-preference") else "event"
-                clean_snip = snip.replace("\n", " ").replace("\\", "").replace('"', "'")
-                dsl_lines.append(f'@e_{idx} = {kind}("{clean_snip}", {sid}:L{lno})')
+                if '"' in snip or "\\" in snip or "\n" in snip or "\r" in snip:
+                    return None
+                dsl_lines.append(f'@e_{idx} = {kind}("{snip}", {sid}:L{lno})')
             if qtype == "knowledge-update" and len(shown_eps) >= 2:
                 for idx in range(2, len(shown_eps) + 1):
                     dsl_lines.append(f"@e_{idx} -supersedes-> @e_{idx - 1}")
@@ -485,6 +665,10 @@ def build_trajectory(q: dict[str, Any], rng: random.Random) -> dict[str, Any] | 
                 "content": f"{answer_val} (verified in {cite_str})",
             })
 
+        # Guard trajectory size so exact GGUF BPE stays cleanly within 11264 tokens
+        if sum(len(json.dumps(m, ensure_ascii=False)) for m in messages) > 36000:
+            return None
+
         return {
             "id": f"lme_v3_{bank_label}",
             "mode": "memory_oracle",
@@ -506,6 +690,40 @@ def build_trajectory(q: dict[str, Any], rng: random.Random) -> dict[str, Any] | 
         }
 
 
+def load_holdout_sets() -> tuple[set[str], set[str], list[dict[str, Any]]]:
+    """Fail-closed holdout loader: refuses to generate if ANY holdout source is missing or empty."""
+    if not HOLDOUT_RERANK.is_file():
+        raise FileNotFoundError(f"missing mandatory holdout manifest: {HOLDOUT_RERANK}")
+    if not HOLDOUT_BANKS_DIR.is_dir():
+        raise FileNotFoundError(f"missing mandatory holdout banks dir: {HOLDOUT_BANKS_DIR}")
+    if not LME_JSON.is_file():
+        raise FileNotFoundError(f"missing mandatory LongMemEval dataset: {LME_JSON}")
+
+    rerank_qids: set[str] = set()
+    for line in HOLDOUT_RERANK.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            obj = json.loads(line)
+            qid = obj.get("question_id") or obj.get("id")
+            if qid:
+                rerank_qids.add(str(qid))
+    if not rerank_qids:
+        raise RuntimeError("rerank holdout_qids set is empty — refusing to generate")
+
+    bank_qids = {p.name for p in HOLDOUT_BANKS_DIR.iterdir() if p.is_dir()}
+    if not bank_qids:
+        raise RuntimeError(f"holdout banks dir contains 0 bank directories: {HOLDOUT_BANKS_DIR}")
+
+    holdout_qids = rerank_qids | bank_qids
+    raw = json.loads(LME_JSON.read_text(encoding="utf-8"))
+    eval_gold_sids: set[str] = set()
+    for q in raw:
+        if q["question_id"] in holdout_qids:
+            eval_gold_sids.update(q.get("answer_session_ids") or [])
+    if not eval_gold_sids:
+        raise RuntimeError("eval_gold_sids set is empty — refusing to generate without holdout guard")
+    return holdout_qids, eval_gold_sids, raw
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Generate live onto-oracle LongMemEval-S training shard for v3.")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
@@ -513,22 +731,8 @@ def main() -> int:
     ap.add_argument("--total", type=int, default=100)
     args = ap.parse_args()
 
-    # Load ALL holdout IDs (50-Q retrieval-rerank + any bank dirs on disk)
-    holdout_qids: set[str] = set()
-    for line in HOLDOUT_RERANK.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            obj = json.loads(line)
-            holdout_qids.add(obj.get("question_id") or obj.get("id"))
-    if HOLDOUT_BANKS_DIR.is_dir():
-        for p in HOLDOUT_BANKS_DIR.iterdir():
-            if p.is_dir():
-                holdout_qids.add(p.name)
-
-    raw = json.loads(LME_JSON.read_text(encoding="utf-8"))
-    eval_gold_sids: set[str] = set()
-    for q in raw:
-        if q["question_id"] in holdout_qids:
-            eval_gold_sids.update(q.get("answer_session_ids") or [])
+    # Fail-closed holdout guard (matches build_unified_oracle_v3.py:66)
+    holdout_qids, eval_gold_sids, raw = load_holdout_sets()
 
     disjoint = [
         q

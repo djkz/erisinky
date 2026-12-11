@@ -5,67 +5,51 @@
     "/Users/tima/erisinky-wt/exp-lab/lab/oracle_bench/unified_oracle_v3/shard_memory_longmemeval.jsonl"
   ],
   "rows_read": 178,
-  "valid": 178,
-  "rejected": 0,
-  "rejection_reasons": {},
+  "valid": 153,
+  "rejected": 25,
+  "rejection_reasons": {
+    "spec_plan_unread_anchor_file": 174
+  },
   "split": {
-    "train": 159,
-    "val": 19,
-    "val_ratio": 0.1067
+    "train": 136,
+    "val": 17,
+    "val_ratio": 0.1111
   },
   "by_mode": {
     "memory_oracle": 86,
     "sheriff_spot2": 32,
-    "spec_plan": 60
+    "spec_plan": 35
   },
   "by_lang": {
     "c": 2,
     "cpp": 12,
-    "go": 18,
-    "javascript": 9,
+    "go": 14,
+    "javascript": 4,
     "memory": 86,
-    "python": 18,
-    "rust": 19,
-    "typescript": 14
+    "python": 12,
+    "rust": 14,
+    "typescript": 9
   },
   "by_verdict": {
     "ABSTAIN": 10,
     "ACTION_REQUIRED": 23,
     "ANSWER": 76,
     "NO_DEVIATIONS_FOUND": 9,
-    "PLAN": 60
+    "PLAN": 35
   },
   "by_archetype": {
-    "abs_module_cache_flags": 1,
-    "abs_stepped_slices": 1,
-    "adaptix_name_mapping_aliases": 1,
     "anko_default_function_arguments": 1,
-    "anko_typed_variable_bindings": 1,
-    "arcane_drift_detection_baselines": 1,
-    "arktype_json_schema_refs_dependencies": 1,
     "async_semaphore_clean_twin": 2,
-    "awilix_async_container_initialization": 1,
-    "bandit_incremental_cache_control": 1,
-    "bandit_interprocedural_taint_checks": 1,
-    "bandit_structured_nosec_directives": 1,
-    "boa_hierarchical_evaluation_cancellation": 1,
-    "cattrs_partial_structuring_recovery": 1,
     "circular_import_async_http_validation": 2,
     "clack_async_autocomplete_options": 1,
-    "claude_code_by_agents_recursive_delegation": 1,
     "cli_config_precedence_clean_twin": 2,
-    "cliffy_config_file_parsing": 1,
     "config_overlay_clean_twin": 2,
     "cross_module_channel_backpressure_drain": 2,
     "cross_module_lock_order_inversion": 2,
-    "csstree_shorthand_expansion_compression": 1,
     "dasel_html_document_format": 1,
     "dataclass_default_field_leak": 2,
-    "dateutil_rfc5545_timezone_interop": 1,
     "disk_spool_eviction_rollback_clean_twin": 2,
-    "dynamodb_toolbox_conditional_attribute_requirements": 1,
     "expr_eval_depth_bound_cancellation": 2,
-    "fd_deterministic_multi_key_sorting": 1,
     "go_bounded_pool_clean_twin": 2,
     "go_chan_pipeline_cancel_race": 2,
     "go_mutex_lock_ordering_deadlock": 2,
@@ -74,7 +58,6 @@
     "go_zero_value_struct_option_leak": 2,
     "js_default_options_mutation_boundary": 2,
     "js_event_bus_clean_twin": 2,
-    "katex_multicolumn_array_spans": 1,
     "lme_knowledge-update": 16,
     "lme_knowledge-update_abs": 2,
     "lme_multi-session": 24,
@@ -86,8 +69,6 @@
     "lme_temporal-reasoning": 18,
     "lme_temporal-reasoning_abs": 2,
     "mutex_work_queue_drain_unwind": 2,
-    "oxvg_structural_selector_preservation": 1,
-    "pest_character_class_coalescing": 1,
     "pipelined_frame_parser_clean_twin": 2,
     "public_struct_field_default_trap": 2,
     "ring_buffer_cap_zero_wraparound": 2,
@@ -97,15 +78,11 @@
     "stacked_ops_concurrent_leases": 2,
     "state_machine_rollback_unwind": 2,
     "streaming_chunked_decoder_partial_frames": 2,
-    "testem_bail_on_test_failure": 1,
-    "testem_per_launcher_reports": 1,
     "tiered_ledger_stacked_writes_dual_invariant": 2,
     "ts_async_di_singleton_race": 2,
     "ts_schema_ref_cycle_recursion": 2,
     "ts_sql_ast_builder_escaping_options": 2,
-    "ts_typed_router_clean_twin": 2,
-    "wasmi_trap_coredumps": 1,
-    "yjs_map_conflict_detection": 1
+    "ts_typed_router_clean_twin": 2
   },
   "by_stratum": {
     "memory_oracle|memory|ABSTAIN": {
@@ -117,8 +94,8 @@
       "val": 8
     },
     "sheriff_spot2|cpp|ACTION_REQUIRED": {
-      "train": 5,
-      "val": 0
+      "train": 4,
+      "val": 1
     },
     "sheriff_spot2|cpp|NO_DEVIATIONS_FOUND": {
       "train": 1,
@@ -133,8 +110,8 @@
       "val": 0
     },
     "sheriff_spot2|go|NO_DEVIATIONS_FOUND": {
-      "train": 1,
-      "val": 0
+      "train": 0,
+      "val": 1
     },
     "sheriff_spot2|javascript|ACTION_REQUIRED": {
       "train": 1,
@@ -145,90 +122,90 @@
       "val": 0
     },
     "sheriff_spot2|python|ACTION_REQUIRED": {
-      "train": 4,
-      "val": 0
+      "train": 3,
+      "val": 1
     },
     "sheriff_spot2|python|NO_DEVIATIONS_FOUND": {
-      "train": 2,
-      "val": 0
+      "train": 1,
+      "val": 1
     },
     "sheriff_spot2|rust|ACTION_REQUIRED": {
-      "train": 4,
-      "val": 1
+      "train": 5,
+      "val": 0
     },
     "sheriff_spot2|rust|NO_DEVIATIONS_FOUND": {
       "train": 2,
       "val": 0
     },
     "sheriff_spot2|typescript|ACTION_REQUIRED": {
-      "train": 1,
-      "val": 2
+      "train": 3,
+      "val": 0
     },
     "sheriff_spot2|typescript|NO_DEVIATIONS_FOUND": {
       "train": 1,
       "val": 0
     },
     "spec_plan|cpp|PLAN": {
-      "train": 6,
-      "val": 0
+      "train": 5,
+      "val": 1
     },
     "spec_plan|c|PLAN": {
       "train": 1,
       "val": 0
     },
     "spec_plan|go|PLAN": {
-      "train": 11,
+      "train": 7,
       "val": 1
     },
     "spec_plan|javascript|PLAN": {
-      "train": 6,
-      "val": 1
+      "train": 2,
+      "val": 0
     },
     "spec_plan|python|PLAN": {
-      "train": 11,
-      "val": 1
+      "train": 4,
+      "val": 2
     },
     "spec_plan|rust|PLAN": {
-      "train": 11,
-      "val": 1
+      "train": 7,
+      "val": 0
     },
     "spec_plan|typescript|PLAN": {
-      "train": 7,
-      "val": 3
+      "train": 5,
+      "val": 0
     }
   },
   "tool_usage": {
     "counts": {
       "ast_grep": 6,
-      "onto_oracle": 797,
-      "read_file": 403
+      "onto_oracle": 761,
+      "read_file": 228
     },
-    "avg_calls_per_traj": 6.78,
+    "avg_calls_per_traj": 6.5,
     "max_calls_per_traj": 10,
-    "avg_assistant_turns": 3.89,
+    "avg_assistant_turns": 4.14,
     "max_assistant_turns": 6
   },
   "token_estimates": {
     "total": {
-      "min": 1603,
-      "p50": 3923,
-      "mean": 4093.9,
+      "min": 1632,
+      "p50": 3995,
+      "mean": 4063.5,
       "p95": 6180,
       "max": 7541
     },
     "supervised_assistant": {
-      "min": 355,
-      "p50": 736,
-      "mean": 946.8,
-      "p95": 2076,
-      "max": 2659
+      "min": 376,
+      "p50": 742,
+      "mean": 810.8,
+      "p95": 1180,
+      "max": 2166
     },
     "thinking": {
       "min": 118,
-      "p50": 220,
-      "mean": 302.8,
-      "p95": 665,
-      "max": 786
+      "p50": 217,
+      "mean": 251.6,
+      "p95": 400,
+      "max": 665
     }
   },
   "verification": {
@@ -244,43 +221,43 @@
   },
   "assistant_turn_histogram": {
     "2": 14,
-    "3": 78,
-    "4": 13,
-    "5": 60,
-    "6": 13
+    "3": 53,
+    "4": 4,
+    "5": 62,
+    "6": 20
   },
   "swe_archetype_split_overlap": [],
   "exact_bpe_stats": {
     "train": {
-      "rows": 159,
-      "min_bpe_tokens": 1913,
-      "p50_bpe_tokens": 4672,
+      "rows": 136,
+      "min_bpe_tokens": 1933,
+      "p50_bpe_tokens": 4770,
       "max_bpe_tokens": 10496,
-      "max_supervised_bpe_tokens": 2925,
-      "eos_verified_rows": 159,
-      "final_text_supervised_rows": 159,
+      "max_supervised_bpe_tokens": 2381,
+      "eos_verified_rows": 136,
+      "final_text_supervised_rows": 136,
       "rows_exceeding_max_bpe": 0,
       "exact_bpe_buckets": {
-        "<4K": 42,
-        "4K-8K": 104,
-        "8K-12K": 13,
+        "<4K": 27,
+        "4K-8K": 101,
+        "8K-12K": 8,
         "12K-16K": 0,
         "16K+": 0
       }
     },
     "val": {
-      "rows": 19,
-      "min_bpe_tokens": 2702,
-      "p50_bpe_tokens": 4910,
-      "max_bpe_tokens": 7359,
-      "max_supervised_bpe_tokens": 2381,
-      "eos_verified_rows": 19,
-      "final_text_supervised_rows": 19,
+      "rows": 17,
+      "min_bpe_tokens": 2148,
+      "p50_bpe_tokens": 4640,
+      "max_bpe_tokens": 8440,
+      "max_supervised_bpe_tokens": 1512,
+      "eos_verified_rows": 17,
+      "final_text_supervised_rows": 17,
       "rows_exceeding_max_bpe": 0,
       "exact_bpe_buckets": {
-        "<4K": 5,
-        "4K-8K": 14,
-        "8K-12K": 0,
+        "<4K": 6,
+        "4K-8K": 10,
+        "8K-12K": 1,
         "12K-16K": 0,
         "16K+": 0
       }

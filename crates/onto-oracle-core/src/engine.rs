@@ -742,6 +742,13 @@ pub fn ingest_bank_to_string(g: &mut OntologyGraph, dir: &Path) -> Result<String
     let switching_vault = g.meta.get("vault_kind").map(String::as_str) != Some("memory_bank")
         || g.meta.get("bank_root").map(String::as_str) != Some(canon_root_s.as_str())
         || g.meta.get("bank_fingerprint").map(String::as_str) != Some(fp.as_str());
+    let mut loaded_slabs: Vec<(String, PathBuf, String)> = Vec::with_capacity(files.len());
+    for (name, canon) in files {
+        let txt = fs::read_to_string(&canon)
+            .map_err(|e| format!("failed to read bank slab {}: {e}", canon.display()))?;
+        loaded_slabs.push((name, canon, txt));
+    }
+
     if switching_vault {
         g.nodes.clear();
         g.edges.clear();
@@ -758,8 +765,7 @@ pub fn ingest_bank_to_string(g: &mut OntologyGraph, dir: &Path) -> Result<String
     let mut min_d = String::new();
     let mut max_d = String::new();
     let mut cnt = 0usize;
-    for (name, canon) in files {
-        let Ok(txt) = fs::read_to_string(&canon) else { continue; };
+    for (name, canon, txt) in loaded_slabs {
         let abs_s = canon.to_string_lossy().to_string();
         let stem = Path::new(&name).file_stem().and_then(|s| s.to_str()).unwrap_or("ep");
         let lines: Vec<&str> = txt.lines().collect();
@@ -4398,8 +4404,8 @@ pub fn compute_receipt_with_source(
     let mut unaccounted_set: BTreeSet<String> = BTreeSet::new();
     let is_memory_bank = g.meta.get("vault_kind").map(String::as_str) == Some("memory_bank")
         || g.meta.contains_key("bank_root");
-    let allow_host_git = explicit_repo.is_some()
-        || (!is_memory_bank && source.map(|v| v.host_root().is_some()).unwrap_or(true));
+    let allow_host_git = !is_memory_bank
+        && (explicit_repo.is_some() || source.map(|v| v.host_root().is_some()).unwrap_or(true));
     if allow_host_git {
     if let Some(repo_dir) = infer_repo_dir(g, explicit_repo) {
         let scope_prefix: Option<String> = g.meta.get("baseline_root").and_then(|br| {

@@ -110,6 +110,7 @@ def main():
     ap.add_argument("--rank", type=int, default=8)
     ap.add_argument("--alpha", type=float, default=16.0)
     ap.add_argument("--no-ctrl-lora", action="store_true")
+    ap.add_argument("--no-core-on-gpu", action="store_true", help="Stream core MoE weights from RAM (2.7 GiB static VRAM; needed for >8K rows on 16GB GPU)")
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--lr", type=float, default=2e-4)
@@ -137,7 +138,7 @@ def main():
         lora_alpha=a.alpha,
         train_ctrl_lora=(not a.no_ctrl_lora),
         device="cuda",
-        core_on_gpu=True,
+        core_on_gpu=(not a.no_core_on_gpu),
     )
     params = model.lora_parameters()
     n_trainable = sum(p.numel() for p in params)
