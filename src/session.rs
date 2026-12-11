@@ -77,7 +77,7 @@ impl<'a> Session<'a> {
         let eng = self.eng;
         let eos = self.tk.eos;
         eng.release_batch();      // the prefill arena is not needed while generating
-        let mut tok = if sampler.greedy() { first } else { sampler.sample(eng.logits()) };
+        let mut tok = if sampler.greedy() { first } else { sampler.sample(&eng.logits()) };
         let mut n = 1usize;
         let mut stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
         if sampler.greedy() {
@@ -120,7 +120,7 @@ impl<'a> Session<'a> {
                 eng.gen_reserve(self.n_past);
                 eng.step(self.n_past, true, false).waitUntilCompleted();
                 self.n_past += 1;
-                tok = sampler.sample_with_softcap(eng.logits(), eng.effective_decode_softcap());
+                tok = sampler.sample_with_softcap(&eng.logits(), eng.effective_decode_softcap());
                 n += 1;
                 stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
             }

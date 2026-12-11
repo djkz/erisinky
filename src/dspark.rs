@@ -2762,7 +2762,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                 r.encode_verify(eng, &e, p0, batch.len());
                 e.end();
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_ok(&cb, "dspark_ride_sam_verify");
                 r.accept(eng);
                 (eng.read_verify_topk(batch.len()), (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3)
             }
@@ -2778,7 +2778,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
         encode_verify_main(eng, &e0, p0, k0 + 1, ride.as_deref_mut());
         e0.end();
         cb0.commit();
-        cb0.waitUntilCompleted();
+        crate::metal::wait_ok(&cb0, "dspark_fused_verify");
         if let Some(r) = ride.as_deref_mut() {
             r.accept(eng);
         }
@@ -4743,7 +4743,7 @@ pub fn prefill_seq_with_bds(
         }
         cur += t;
     }
-    let first = if temp <= 0.0 { eng_r.token_at(total) } else { sample_full_logits(eng_r.logits(), eng_r.softcap, temp, top_p, top_k, rng) };
+    let first = if temp <= 0.0 { eng_r.token_at(total) } else { sample_full_logits(&eng_r.logits(), eng_r.softcap, temp, top_p, top_k, rng) };
     std::mem::swap(&mut eng.seq, st);
     first
 }

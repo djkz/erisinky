@@ -2100,7 +2100,8 @@ impl Engine {
         let (mut plan, mut execs) = (Vec::new(), Vec::new());
         let (mut round, mut room) = (0usize, half_recs);
         let mut order: Vec<usize> = (0..LOOP_START).collect();
-        for pass in 0..N_PASS { for ip in LOOP_START..LOOP_END { order.push(slot_of(pass, ip)); } }
+        let n_pass = self.n_pass_override.get().clamp(1, self.max_passes);
+        for pass in 0..n_pass { for ip in LOOP_START..LOOP_END { order.push(slot_of(pass, ip)); } }
         order.extend(LOOP_END..N_PHYS);
         for (exec, &slot) in order.iter().enumerate() {
             let (swa, i) = self.slot_kind[slot];
@@ -2458,7 +2459,7 @@ impl Engine {
     /// Copy loop-pass KV cache (Full positions `0..n_toks` + full SWA ring) and conv state `cs`
     /// from `src_pass` into `dst_pass` for `ip in LOOP_START..LOOP_END`. GPU must be idle.
     pub fn copy_loop_pass_state(&self, src_pass: usize, dst_pass: usize, n_toks: usize) {
-        assert!(src_pass < N_PASS && dst_pass < N_PASS && src_pass != dst_pass);
+        assert!(src_pass < self.max_passes && dst_pass < self.max_passes && src_pass != dst_pass);
         assert!(!self.tier_on(), "copy_loop_pass_state requires in-memory KV");
         self.invalidate_far_kpack();
         let kvb = self.kvb;
@@ -2571,8 +2572,10 @@ impl Engine {
         true
     }
     pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
-    pub fn logits(&self) -> &[f32] {
-        unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }
+    pub fn logits(&self) -> std::cell::Ref<'_, [f32]> {
+        std::cell::Ref::map(self.act.borrow(), |buf| unsafe {
+            std::slice::from_raw_parts((buf.contents().as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab)
+        })
     }
 
     /// micro-benchmark a Q4_K matvec variant over the gate_up expert weights of every layer (no cache reuse)
@@ -3538,7 +3541,9 @@ impl Engine {
                 std::env::var("INK_VSKIP_CERT").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)
             });
             static VSKIP_RENORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let renorm = *VSKIP_RENORM.get_or_init(|| std::env::var("INK_VSKIP_RENORM").is_ok());
+            let renorm = *VSKIP_RENORM.get_or_init(|| {
+                std::env::var("INK_VSKIP_RENORM").map(|v| v != "0" && !v.is_empty()).unwrap_or(true)
+            });
             let tau = self.vskip_tau.get();
             let (vs_mode, vs_param) = if tau > 0.0 { (if renorm { 4u32 } else { 2u32 }, tau) } else if cert_eps > 0.0 { (3u32, cert_eps) } else { (0u32, 0.0) };
             self.bind_kv(e, l.swa);
@@ -4996,7 +5001,9 @@ impl Engine {
         //    Fixed kps=256 (SWA, max 5 splits) / kps=128 (Full, up to 32 splits) guarantees bit-exact T=1..8 invariance!
         //    Per sequence; its split-K partials start at its first row's place for the most splits (32).
         static VER_VSKIP_RENORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let ver_vskip_renorm = *VER_VSKIP_RENORM.get_or_init(|| std::env::var("INK_VSKIP_RENORM").is_ok());
+        let ver_vskip_renorm = *VER_VSKIP_RENORM.get_or_init(|| {
+            std::env::var("INK_VSKIP_RENORM").map(|v| v != "0" && !v.is_empty()).unwrap_or(true)
+        });
         let ver_vskip_tau = self.vskip_tau.get();
         let use_ver_vskip = |r: &VerRow| !is_swa && ver_vskip_tau > 0.0 && r.p0 > EXT + 1024;
         let attn_args = |r: &VerRow| {

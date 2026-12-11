@@ -12,6 +12,19 @@ pub type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub type Pso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 pub type CmdBuf = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 
+/// Wait for `cb` and verify it completed without a Metal GPU fault (Astra Audit Rank-11 fix).
+pub fn wait_ok(cb: &CmdBuf, ctx: &str) {
+    cb.waitUntilCompleted();
+    let st = cb.status();
+    if st != MTLCommandBufferStatus::Completed {
+        let err = cb
+            .error()
+            .map(|e| e.localizedDescription().to_string())
+            .unwrap_or_else(|| format!("status={st:?}"));
+        panic!("Metal command buffer failed ({ctx}): {err}");
+    }
+}
+
 pub struct Gpu {
     pub dev: Retained<ProtocolObject<dyn MTLDevice>>,
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,

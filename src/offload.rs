@@ -740,7 +740,7 @@ pub struct DiskExpertLoader {
     pool: Arc<WorkerPool>,
     coord_tx: Option<mpsc::Sender<CoordReq>>,
     coord_thread: Option<JoinHandle<()>>,
-    done_slots: Arc<(Mutex<[Option<(u64, Duration)>; 2]>, Condvar)>,
+    done_slots: Arc<(Mutex<[Option<Result<(u64, Duration), String>>; 2]>, Condvar)>,
     in_flight: [bool; 2],
     pub n_threads: usize,
     pub path: PathBuf,
@@ -815,21 +815,25 @@ impl DiskExpertLoader {
                         CoordReq::FullLayer { ip, buf_idx } => {
                             let t0 = Instant::now();
                             let tasks = build_full_layer_tasks(&specs_c[ip], ptrs_c[buf_idx]);
-                            let bytes = pool_c.execute(tasks).expect("async full-layer pread");
-                            let elapsed = t0.elapsed();
+                            let res = pool_c
+                                .execute(tasks)
+                                .map(|bytes| (bytes, t0.elapsed()))
+                                .map_err(|e| format!("async full-layer pread ip={ip}: {e}"));
                             let (ref lock, ref cvar) = *done_c;
                             let mut slots = lock.lock().unwrap();
-                            slots[buf_idx] = Some((bytes, elapsed));
+                            slots[buf_idx] = Some(res);
                             cvar.notify_all();
                         }
                         CoordReq::Sparse { ip, buf_idx, experts } => {
                             let t0 = Instant::now();
                             let tasks = build_sparse_tasks(&specs_c[ip], ptrs_c[buf_idx], &experts);
-                            let bytes = pool_c.execute(tasks).expect("async sparse pread");
-                            let elapsed = t0.elapsed();
+                            let res = pool_c
+                                .execute(tasks)
+                                .map(|bytes| (bytes, t0.elapsed()))
+                                .map_err(|e| format!("async sparse pread ip={ip}: {e}"));
                             let (ref lock, ref cvar) = *done_c;
                             let mut slots = lock.lock().unwrap();
-                            slots[buf_idx] = Some((bytes, elapsed));
+                            slots[buf_idx] = Some(res);
                             cvar.notify_all();
                         }
                         CoordReq::Shutdown => break,
@@ -897,11 +901,12 @@ impl DiskExpertLoader {
             .expect("offload coordinator channel closed");
     }
 
-    /// Wait for an in-flight async prefetch into `stg[buf_idx]` to finish. Returns `(bytes_read, io_elapsed)`.
-    pub fn wait_layer(&mut self, buf_idx: usize) -> (u64, Duration) {
+    /// Wait for an in-flight async prefetch into `stg[buf_idx]` to finish, propagating any I/O error
+    /// instead of deadlocking on a panicked coordinator thread (Astra Audit Rank-9 fix).
+    pub fn try_wait_layer(&mut self, buf_idx: usize) -> Result<(u64, Duration), String> {
         assert!(buf_idx < 2);
         if !self.in_flight[buf_idx] {
-            return (0, Duration::ZERO);
+            return Ok((0, Duration::ZERO));
         }
         let (ref lock, ref cvar) = *self.done_slots;
         let mut slots = lock.lock().unwrap();
@@ -911,6 +916,11 @@ impl DiskExpertLoader {
         let res = slots[buf_idx].take().unwrap();
         self.in_flight[buf_idx] = false;
         res
+    }
+
+    /// Wait for an in-flight async prefetch into `stg[buf_idx]` to finish. Returns `(bytes_read, io_elapsed)`.
+    pub fn wait_layer(&mut self, buf_idx: usize) -> (u64, Duration) {
+        self.try_wait_layer(buf_idx).expect("offload async pread failed")
     }
 
     /// Synchronously load ONLY `active_experts` of layer `ip` via parallel `F_NOCACHE pread` into `stg[buf_idx]`.

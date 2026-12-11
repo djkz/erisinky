@@ -1092,7 +1092,7 @@ impl Inkling {
         }
         b.endEncoding();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "fork_session");
         let copy_ms = t1.elapsed().as_secs_f64() * 1e3;
         let t2 = Instant::now();
         let s = self.sess(from.0).expect("checked above");
@@ -2196,7 +2196,7 @@ impl Inkling {
                 cur = if greedy {
                     eng.token_at(pos)
                 } else {
-                    dspark::sample_full_logits(eng.logits(), eng.softcap, s.temp, s.top_p, s.top_k, &mut self.cur.rng)
+                    dspark::sample_full_logits(&eng.logits(), eng.softcap, s.temp, s.top_p, s.top_k, &mut self.cur.rng)
                 };
                 out.push(cur);
                 if !on_token(cur) || out.len() >= max {
@@ -2272,6 +2272,8 @@ impl Inkling {
         self.cur.whiteboard_swaps = s.whiteboard_swaps;
         self.cur.graceful_finishes = s.graceful_finishes;
         self.cur.hist.truncate(s.fed);
+        // Invalidate any snapshots taken on the abandoned branch past `s.fed` (Astra Audit Rank-10 fix).
+        self.cur.splices.push(s.fed);
         self.rebuild_sam();
         Ok(())
     }
@@ -2554,6 +2556,22 @@ mod tests {
         assert_eq!(stale_by(&splices, 1, 150), None);
         // Taken after both.
         assert_eq!(stale_by(&splices, 2, 9_000), None);
+    }
+
+    #[test]
+    fn restore_invalidates_abandoned_branch_snapshots() {
+        // Snap A at fed=100 (gen=0), advance to 200 and take Snap B (gen=0, fed=200),
+        // then restore to Snap A -> pushes 100 onto splices (len=1).
+        let mut splices: Vec<usize> = Vec::new();
+        let snap_a_gen = splices.len();
+        let snap_b_gen = splices.len();
+        splices.push(100); // restore to A
+        // Snap A (fed=100) stays valid; Snap B (fed=200) on abandoned branch is stale!
+        assert_eq!(stale_by(&splices, snap_a_gen, 100), None);
+        assert_eq!(stale_by(&splices, snap_b_gen, 200), Some(100));
+        // New Snap C on new branch after restore (gen=1, fed=250) stays valid.
+        let snap_c_gen = splices.len();
+        assert_eq!(stale_by(&splices, snap_c_gen, 250), None);
     }
 
     /// A step commits the row of a token emitted before it: the last token is pending, unless an in-flight step fed

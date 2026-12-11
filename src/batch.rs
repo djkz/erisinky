@@ -1302,7 +1302,7 @@ impl<'a> BatchEngine<'a> {
         let next_tok = match sample {
             Some(sc) if !sc.greedy() => {
                 let mut smp = crate::sampler::Sampler::new(sc.temp, sc.top_k, sc.top_p, self.eng.softcap, sc.seed.wrapping_add(slot.id as u64 * 0x9E37_79B9_7F4A_7C15));
-                smp.sample(self.eng.logits())
+                smp.sample(&self.eng.logits())
             }
             _ => self.eng.token_at(p_len),
         };

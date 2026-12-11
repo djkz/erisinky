@@ -1500,6 +1500,24 @@ impl RadixPageTable {
         if remove { self.map.remove(&hash) } else { None }
     }
 
+    /// Decrement refcount for `hash`; returns `true` iff no live sessions still reference it
+    /// (last reference dropped, or hash was already absent) so callers know whether to free `lid`/`spid`
+    /// (Astra Audit Rank-5 fix).
+    pub fn release_is_last(&mut self, hash: u64) -> bool {
+        if let Some(e) = self.map.get_mut(&hash) {
+            e.ref_count = e.ref_count.saturating_sub(1);
+            self.total_refs = self.total_refs.saturating_sub(1);
+            if e.ref_count == 0 {
+                self.map.remove(&hash);
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+    }
+
     pub fn unique_pages(&self) -> usize { self.map.len() }
     pub fn total_refs(&self) -> usize { self.total_refs }
     pub fn dedup_ratio(&self) -> f64 {
@@ -1921,6 +1939,32 @@ impl HotRamLruCache {
         Ok(pid)
     }
 
+    /// Ensure `logical_id` is resident in Hot RAM (fetching from `NvmeColdStore` if it was evicted!)
+    /// before pinning and returning its hot `pid` (Astra Audit Rank-2 fix).
+    pub fn fetch_or_alloc_for_logical(
+        &mut self, logical_id: u64, pin_now: bool, dirty: bool,
+        cold: &mut NvmeColdStore, kv_comp: &Buf, kv_scales: &Buf,
+    ) -> Result<u32, String> {
+        if let Some(pid) = self.lookup_hot(logical_id) {
+            if pin_now { self.pin(pid); }
+            if dirty { self.dirty[pid as usize] = true; }
+            return Ok(pid);
+        }
+        let cold_slot = self.logical_to_cold.get(&logical_id).copied();
+        let pid = self.alloc_for_logical(logical_id, true, dirty, cold, kv_comp, kv_scales)?;
+        if let Some(cslot) = cold_slot {
+            if let Err(e) = cold.fetch_pages_to_gpu(&[(cslot, pid)], kv_comp, kv_scales, self.hot_cap) {
+                self.rollback_unfetched(&[(logical_id, pid)]);
+                return Err(e);
+            }
+            self.misses += 1;
+        }
+        if !pin_now {
+            self.unpin(pid);
+        }
+        Ok(pid)
+    }
+
     fn rollback_unfetched(&mut self, allocated: &[(u64, u32)]) {
         for &(lid, pid) in allocated {
             self.unpin(pid);
@@ -2022,17 +2066,20 @@ impl HotRamLruCache {
 // ----------------------------------------------------------------------------- Wave-Swap Manager (F_NOCACHE + Async Prefetcher)
 struct PrefetchReq {
     seq_id: usize,
+    gen: u64,
     offset: u64,
     bytes: usize,
 }
 
 struct PrefetchDone {
     seq_id: usize,
+    gen: u64,
     data: Vec<u8>,
     elapsed: Duration,
 }
 
 pub struct WaveSwapRecord {
+    pub gen: u64,
     pub offset: u64,
     pub total_bytes: usize,
     pub swa_bytes: usize,
@@ -2045,11 +2092,12 @@ pub struct WaveSwapRecord {
 pub struct WaveSwapManager {
     file: File,
     next_offset: u64,
+    next_gen: u64,
     records: HashMap<usize, WaveSwapRecord>,
     req_tx: Option<mpsc::Sender<PrefetchReq>>,
     done_rx: mpsc::Receiver<PrefetchDone>,
     worker: Option<thread::JoinHandle<()>>,
-    prefetched: HashMap<usize, Vec<u8>>,
+    prefetched: HashMap<usize, (u64, Vec<u8>)>,
     pub max_staging_bytes: usize,
     pub staged_bytes: usize,
     pub bytes_swapped_out: u64,
@@ -2070,7 +2118,7 @@ impl WaveSwapManager {
                 let t0 = Instant::now();
                 let mut data = vec![0u8; req.bytes];
                 if bg_file.read_exact_at(&mut data, req.offset).is_ok() {
-                    let _ = done_tx.send(PrefetchDone { seq_id: req.seq_id, data, elapsed: t0.elapsed() });
+                    let _ = done_tx.send(PrefetchDone { seq_id: req.seq_id, gen: req.gen, data, elapsed: t0.elapsed() });
                 }
             }
         });
@@ -2078,6 +2126,7 @@ impl WaveSwapManager {
         Ok(Self {
             file,
             next_offset: 0,
+            next_gen: 1,
             records: HashMap::new(),
             req_tx: Some(req_tx),
             done_rx,
@@ -2094,10 +2143,15 @@ impl WaveSwapManager {
 
     fn drain_done(&mut self) {
         while let Ok(d) = self.done_rx.try_recv() {
+            // Discard stale completions from superseded swap-out generations (Astra Audit Rank-7 fix).
+            let current = self.records.get(&d.seq_id).is_some_and(|r| r.gen == d.gen);
+            if !current {
+                continue;
+            }
             self.bytes_swapped_in += d.data.len() as u64;
             self.swap_in_time += d.elapsed;
             self.staged_bytes += d.data.len();
-            if let Some(old) = self.prefetched.insert(d.seq_id, d.data) {
+            if let Some((_, old)) = self.prefetched.insert(d.seq_id, (d.gen, d.data)) {
                 self.staged_bytes = self.staged_bytes.saturating_sub(old.len());
             }
         }
@@ -2174,8 +2228,13 @@ impl WaveSwapManager {
         let elapsed = t0.elapsed();
         self.bytes_swapped_out += total_bytes as u64;
         self.swap_out_time += elapsed;
+        let gen = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        if let Some((_, old)) = self.prefetched.remove(&seq_id) {
+            self.staged_bytes = self.staged_bytes.saturating_sub(old.len());
+        }
         self.records.insert(seq_id, WaveSwapRecord {
-            offset, total_bytes, swa_bytes, cs_bytes, sum_bytes,
+            gen, offset, total_bytes, swa_bytes, cs_bytes, sum_bytes,
             n_swa_pages: swa_pages.len(), n_sum_pages: sum_pids.len(),
         });
         Ok(elapsed)
@@ -2184,13 +2243,13 @@ impl WaveSwapManager {
     /// Enqueue async background prefetch for wave `w + 1` (strictly respects `max_staging_bytes`!).
     pub fn request_prefetch(&mut self, seq_id: usize) -> bool {
         self.drain_done();
-        if self.prefetched.contains_key(&seq_id) { return true; }
         let Some(rec) = self.records.get(&seq_id) else { return false; };
+        if self.prefetched.get(&seq_id).is_some_and(|(g, _)| *g == rec.gen) { return true; }
         if self.staged_bytes + rec.total_bytes > self.max_staging_bytes {
             return false; // respect hard RAM cap; will load synchronously when swapped in
         }
         if let Some(tx) = &self.req_tx {
-            let _ = tx.send(PrefetchReq { seq_id, offset: rec.offset, bytes: rec.total_bytes });
+            let _ = tx.send(PrefetchReq { seq_id, gen: rec.gen, offset: rec.offset, bytes: rec.total_bytes });
             true
         } else {
             false
@@ -2208,12 +2267,20 @@ impl WaveSwapManager {
         let t0 = Instant::now();
         self.drain_done();
         let rec = self.records.get(&seq_id).ok_or_else(|| format!("seq {seq_id} not found in wave swap"))?;
+        let gen = rec.gen;
         let offset = rec.offset;
         let total_bytes = rec.total_bytes;
 
-        let blob = if let Some(b) = self.prefetched.remove(&seq_id) {
+        let blob = if let Some((pg, b)) = self.prefetched.remove(&seq_id) {
             self.staged_bytes = self.staged_bytes.saturating_sub(b.len());
-            b
+            if pg == gen {
+                b
+            } else {
+                let mut fresh = vec![0u8; total_bytes];
+                self.file.read_exact_at(&mut fresh, offset).map_err(|e| format!("wave swap_in read: {e}"))?;
+                self.bytes_swapped_in += total_bytes as u64;
+                fresh
+            }
         } else {
             let mut b = vec![0u8; total_bytes];
             self.file.read_exact_at(&mut b, offset).map_err(|e| format!("wave swap_in read: {e}"))?;
@@ -2351,8 +2418,13 @@ impl WaveSwapManager {
         let elapsed = t0.elapsed();
         self.bytes_swapped_out += total_bytes as u64;
         self.swap_out_time += elapsed;
+        let gen = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        if let Some((_, old)) = self.prefetched.remove(&seq_id) {
+            self.staged_bytes = self.staged_bytes.saturating_sub(old.len());
+        }
         self.records.insert(seq_id, WaveSwapRecord {
-            offset, total_bytes, swa_bytes, cs_bytes, sum_bytes,
+            gen, offset, total_bytes, swa_bytes, cs_bytes, sum_bytes,
             n_swa_pages: inner_pages.len() + outer_pages.len(), n_sum_pages: sum_pids.len(),
         });
         Ok(elapsed)
@@ -2370,12 +2442,20 @@ impl WaveSwapManager {
         let t0 = Instant::now();
         self.drain_done();
         let rec = self.records.get(&seq_id).ok_or_else(|| format!("seq {seq_id} not found in wave swap"))?;
+        let gen = rec.gen;
         let offset = rec.offset;
         let total_bytes = rec.total_bytes;
 
-        let blob = if let Some(b) = self.prefetched.remove(&seq_id) {
+        let blob = if let Some((pg, b)) = self.prefetched.remove(&seq_id) {
             self.staged_bytes = self.staged_bytes.saturating_sub(b.len());
-            b
+            if pg == gen {
+                b
+            } else {
+                let mut fresh = vec![0u8; total_bytes];
+                self.file.read_exact_at(&mut fresh, offset).map_err(|e| format!("wave swap_in_tiered read: {e}"))?;
+                self.bytes_swapped_in += total_bytes as u64;
+                fresh
+            }
         } else {
             let mut b = vec![0u8; total_bytes];
             self.file.read_exact_at(&mut b, offset).map_err(|e| format!("wave swap_in_tiered read: {e}"))?;
@@ -3025,7 +3105,7 @@ impl<'a> Kv256kPool<'a> {
             sess.page_hashes.push(None);
         }
         let write_lid = sess.logical_pages[p_idx];
-        let write_pid = self.lru.alloc_for_logical(write_lid, true, true, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+        let write_pid = self.lru.fetch_or_alloc_for_logical(write_lid, true, true, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
         Ok(write_pid)
     }
 
@@ -3280,18 +3360,26 @@ impl<'a> Kv256kPool<'a> {
         for p in sess.swa_outer_pages.drain(..) {
             self.free_swa_outer_page(p);
         }
-        for sp in sess.sum_pages.drain(..) {
-            if sp != u32::MAX {
-                self.free_sum_page(sp);
+        let lids: Vec<u64> = sess.logical_pages.drain(..).collect();
+        let spids: Vec<u32> = sess.sum_pages.drain(..).collect();
+        let hashes: Vec<Option<u64>> = sess.page_hashes.drain(..).collect();
+        let n_pages = lids.len().max(spids.len()).max(hashes.len());
+        // Only free shared radix prefix pages when this session drops the last reference (Astra Audit Rank-5 fix).
+        for i in 0..n_pages {
+            let can_free = match hashes.get(i).copied().flatten() {
+                Some(h) => self.radix.release_is_last(h),
+                None => true,
+            };
+            if can_free {
+                if let Some(&sp) = spids.get(i) {
+                    if sp != u32::MAX {
+                        self.free_sum_page(sp);
+                    }
+                }
+                if let Some(&lid) = lids.get(i) {
+                    self.lru.free_logical(lid, &mut self.cold);
+                }
             }
-        }
-        for h_opt in sess.page_hashes.drain(..) {
-            if let Some(h) = h_opt {
-                let _ = self.radix.release(h);
-            }
-        }
-        for lid in sess.logical_pages.drain(..) {
-            self.lru.free_logical(lid, &mut self.cold);
         }
         sess.pinned_pages.clear();
         sess.pos = 0;
@@ -3652,8 +3740,9 @@ impl<'a> Kv256kPool<'a> {
 
         let mut p0 = 0usize;
         while p0 < toks.len() {
-            // Check Radix Prefix Page Table for exact full-page hits at page boundaries (when pos == 0..prefix)
-            if sess.pos % pt == 0 && p0 + pt <= toks.len() && sess.pos == p0 {
+            // Check Radix Prefix Page Table for exact full-page hits strictly BEFORE the final `EXT` SWA+conv window
+            // so the trailing `>= EXT` tokens always populate `sess.swa_pages` and `cs_slot` (Astra Audit Rank-6 fix).
+            if sess.pos % pt == 0 && p0 + pt + EXT <= toks.len() && sess.pos == p0 {
                 let h = RadixPageTable::rolling_page_hash(sess.last_prefix_hash, &toks[p0..p0 + pt]);
                 if let Some((lid, spid)) = self.radix.acquire_existing(h) {
                     sess.logical_pages.push(lid);
@@ -5597,7 +5686,7 @@ impl<'a> Kv256kPool<'a> {
             let cur_p = s.pos / pt;
             for lp in nfar..=cur_p {
                 if lp < s.logical_pages.len() {
-                    let pid = self.lru.alloc_for_logical(s.logical_pages[lp], true, false, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
+                    let pid = self.lru.fetch_or_alloc_for_logical(s.logical_pages[lp], true, false, &mut self.cold, &self.kv_comp, &self.kv_scales)?;
                     pinned_pids.push(pid);
                 }
             }
@@ -6973,7 +7062,7 @@ pub fn run_bench_256k(
             cb.waitUntilCompleted();
             p0 += t;
         }
-        let first_tok = argmax_256k(eng.logits()) as u32;
+        let first_tok = argmax_256k(&eng.logits()) as u32;
         let snap = eng.snapshot();
         eng.release_batch();
 
@@ -8232,5 +8321,49 @@ mod tests {
         // Next alloc cleanly reaps completed inflight_pids
         let _ = lru.alloc_for_logical(12, false, false, &mut cold, &kv_comp, &kv_scales).unwrap();
         assert!(lru.inflight_pids.is_empty());
+    }
+
+    #[test]
+    fn test_radix_release_is_last_shared_prefix() {
+        let mut rt = RadixPageTable::new();
+        let h = RadixPageTable::rolling_page_hash(0, &[1, 2, 3, 4]);
+        let lid = rt.alloc_logical_id();
+        rt.insert_new(h, lid, 7, 64);
+        // Second session acquires same prefix page -> ref_count == 2
+        assert_eq!(rt.acquire_existing(h), Some((lid, 7)));
+        // First session resets -> MUST NOT free shared lid/spid yet!
+        assert!(!rt.release_is_last(h));
+        assert_eq!(rt.unique_pages(), 1);
+        // Second session resets -> last ref dropped, now safe to free!
+        assert!(rt.release_is_last(h));
+        assert_eq!(rt.unique_pages(), 0);
+        // Unknown hash returns true so private/untracked pages never leak.
+        assert!(rt.release_is_last(0xdeadbeef));
+    }
+
+    #[test]
+    fn test_wave_swap_manager_drops_stale_generation() {
+        let mut wm = WaveSwapManager::new(1 << 20).expect("wave swap manager");
+        // Seed generation 2 record for seq 0
+        wm.records.insert(0, WaveSwapRecord {
+            gen: 2,
+            offset: 0,
+            total_bytes: 16,
+            swa_bytes: 16,
+            cs_bytes: 0,
+            sum_bytes: 0,
+            n_swa_pages: 0,
+            n_sum_pages: 0,
+        });
+        // Simulate an in-flight completion from stale generation 1 arriving via channel
+        let (tx, rx) = mpsc::channel::<PrefetchDone>();
+        tx.send(PrefetchDone { seq_id: 0, gen: 1, data: vec![0xAA; 16], elapsed: Duration::ZERO }).unwrap();
+        tx.send(PrefetchDone { seq_id: 0, gen: 2, data: vec![0xBB; 16], elapsed: Duration::ZERO }).unwrap();
+        wm.done_rx = rx;
+        wm.drain_done();
+        assert_eq!(wm.staged_bytes, 16);
+        let &(g, ref buf) = wm.prefetched.get(&0).expect("gen 2 prefetched");
+        assert_eq!(g, 2);
+        assert_eq!(buf.as_slice(), &[0xBB; 16]);
     }
 }
