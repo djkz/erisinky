@@ -1,0 +1,293 @@
+{
+  "shards": [
+    "/Users/tima/erisinky-wt/exp-lab/lab/oracle_bench/unified_oracle_v2/shard_cpp_rust.jsonl",
+    "/Users/tima/erisinky-wt/exp-lab/lab/oracle_bench/unified_oracle_v2/shard_py_go_ts.jsonl",
+    "/Users/tima/erisinky-wt/exp-lab/lab/oracle_bench/unified_oracle_v3/shard_memory_longmemeval.jsonl",
+    "/Users/tima/erisinky-wt/exp-lab/lab/oracle_bench/unified_oracle_v3/shard_swe_overnight_repairs.jsonl"
+  ],
+  "rows_read": 203,
+  "valid": 203,
+  "rejected": 0,
+  "rejection_reasons": {},
+  "split": {
+    "train": 183,
+    "val": 20,
+    "val_ratio": 0.0985
+  },
+  "by_mode": {
+    "memory_oracle": 100,
+    "sheriff_spot2": 35,
+    "spec_plan": 64,
+    "spec_plan_repair": 4
+  },
+  "by_lang": {
+    "c": 2,
+    "cpp": 14,
+    "go": 20,
+    "javascript": 9,
+    "memory": 100,
+    "python": 20,
+    "rust": 22,
+    "typescript": 16
+  },
+  "by_verdict": {
+    "ABSTAIN": 10,
+    "ACTION_REQUIRED": 25,
+    "ANSWER": 90,
+    "NO_DEVIATIONS_FOUND": 10,
+    "PLAN": 68
+  },
+  "by_archetype": {
+    "abs_module_cache_flags": 1,
+    "abs_stepped_slices": 1,
+    "adaptix_name_mapping_aliases": 1,
+    "anko_default_function_arguments": 1,
+    "anko_typed_variable_bindings": 1,
+    "arcane_drift_detection_baselines": 1,
+    "arktype_json_schema_refs_dependencies": 1,
+    "async_semaphore_clean_twin": 2,
+    "awilix_async_container_initialization": 1,
+    "bandit_incremental_cache_control": 1,
+    "bandit_interprocedural_taint_checks": 1,
+    "bandit_structured_nosec_directives": 1,
+    "blank_line_and_new_file_repair": 1,
+    "boa_hierarchical_evaluation_cancellation": 1,
+    "cattrs_partial_structuring_recovery": 1,
+    "circular_import_async_http_validation": 2,
+    "clack_async_autocomplete_options": 1,
+    "claude_code_by_agents_recursive_delegation": 1,
+    "clean_twin_bounded_scope_verified": 1,
+    "cli_config_precedence_clean_twin": 2,
+    "cliffy_config_file_parsing": 1,
+    "config_overlay_clean_twin": 2,
+    "cross_module_channel_backpressure_drain": 2,
+    "cross_module_lock_order_inversion": 2,
+    "csstree_shorthand_expansion_compression": 1,
+    "dasel_html_document_format": 1,
+    "dataclass_default_field_leak": 2,
+    "dateutil_rfc5545_timezone_interop": 1,
+    "disk_spool_eviction_rollback_clean_twin": 2,
+    "dynamodb_toolbox_conditional_attribute_requirements": 1,
+    "expr_eval_depth_bound_cancellation": 2,
+    "fd_deterministic_multi_key_sorting": 1,
+    "go_bounded_pool_clean_twin": 2,
+    "go_chan_pipeline_cancel_race": 2,
+    "go_mutex_lock_ordering_deadlock": 2,
+    "go_policy_gate_caller_bypass": 2,
+    "go_slice_bounds_window_mutation": 2,
+    "go_zero_value_struct_option_leak": 2,
+    "gratuitous_public_method_over_edit": 1,
+    "gratuitous_public_repr_over_edit": 1,
+    "js_default_options_mutation_boundary": 2,
+    "js_event_bus_clean_twin": 2,
+    "katex_multicolumn_array_spans": 1,
+    "lme_knowledge-update": 16,
+    "lme_knowledge-update_abs": 2,
+    "lme_multi-session": 24,
+    "lme_multi-session_abs": 4,
+    "lme_single-session-assistant": 10,
+    "lme_single-session-preference": 6,
+    "lme_single-session-user": 10,
+    "lme_single-session-user_abs": 2,
+    "lme_temporal-reasoning": 24,
+    "lme_temporal-reasoning_abs": 2,
+    "longctx_cpp_16file_storage_plan": 1,
+    "longctx_go_16file_spill_plan": 1,
+    "longctx_rust_18file_async_plan": 1,
+    "longctx_ts_18file_builder_plan": 1,
+    "mutex_work_queue_drain_unwind": 2,
+    "new_file_and_cycle_repair": 1,
+    "new_file_parent_anchor_repair": 1,
+    "oxvg_structural_selector_preservation": 1,
+    "pest_character_class_coalescing": 1,
+    "pipelined_frame_parser_clean_twin": 2,
+    "public_struct_field_default_trap": 2,
+    "python_new_file_parent_repair": 1,
+    "ring_buffer_cap_zero_wraparound": 2,
+    "router_middleware_invariants_clean_twin": 2,
+    "rust_public_struct_field_default_trap": 2,
+    "rwlock_registry_deadlock_ordering": 2,
+    "stacked_ops_concurrent_leases": 2,
+    "state_machine_rollback_unwind": 2,
+    "streaming_chunked_decoder_partial_frames": 2,
+    "testem_bail_on_test_failure": 1,
+    "testem_per_launcher_reports": 1,
+    "tiered_ledger_stacked_writes_dual_invariant": 2,
+    "ts_async_di_singleton_race": 2,
+    "ts_schema_ref_cycle_recursion": 2,
+    "ts_sql_ast_builder_escaping_options": 2,
+    "ts_typed_router_clean_twin": 2,
+    "wasmi_trap_coredumps": 1,
+    "yjs_map_conflict_detection": 1
+  },
+  "by_stratum": {
+    "memory_oracle|memory|ABSTAIN": {
+      "train": 9,
+      "val": 1
+    },
+    "memory_oracle|memory|ANSWER": {
+      "train": 81,
+      "val": 9
+    },
+    "sheriff_spot2|cpp|ACTION_REQUIRED": {
+      "train": 5,
+      "val": 1
+    },
+    "sheriff_spot2|cpp|NO_DEVIATIONS_FOUND": {
+      "train": 1,
+      "val": 0
+    },
+    "sheriff_spot2|c|NO_DEVIATIONS_FOUND": {
+      "train": 1,
+      "val": 0
+    },
+    "sheriff_spot2|go|ACTION_REQUIRED": {
+      "train": 4,
+      "val": 1
+    },
+    "sheriff_spot2|go|NO_DEVIATIONS_FOUND": {
+      "train": 1,
+      "val": 0
+    },
+    "sheriff_spot2|javascript|ACTION_REQUIRED": {
+      "train": 1,
+      "val": 0
+    },
+    "sheriff_spot2|javascript|NO_DEVIATIONS_FOUND": {
+      "train": 1,
+      "val": 0
+    },
+    "sheriff_spot2|python|ACTION_REQUIRED": {
+      "train": 4,
+      "val": 1
+    },
+    "sheriff_spot2|python|NO_DEVIATIONS_FOUND": {
+      "train": 2,
+      "val": 0
+    },
+    "sheriff_spot2|rust|ACTION_REQUIRED": {
+      "train": 4,
+      "val": 1
+    },
+    "sheriff_spot2|rust|NO_DEVIATIONS_FOUND": {
+      "train": 3,
+      "val": 0
+    },
+    "sheriff_spot2|typescript|ACTION_REQUIRED": {
+      "train": 3,
+      "val": 0
+    },
+    "sheriff_spot2|typescript|NO_DEVIATIONS_FOUND": {
+      "train": 1,
+      "val": 0
+    },
+    "spec_plan_repair|go|PLAN": {
+      "train": 1,
+      "val": 0
+    },
+    "spec_plan_repair|python|PLAN": {
+      "train": 1,
+      "val": 0
+    },
+    "spec_plan_repair|rust|PLAN": {
+      "train": 1,
+      "val": 0
+    },
+    "spec_plan_repair|typescript|PLAN": {
+      "train": 1,
+      "val": 0
+    },
+    "spec_plan|cpp|PLAN": {
+      "train": 6,
+      "val": 1
+    },
+    "spec_plan|c|PLAN": {
+      "train": 1,
+      "val": 0
+    },
+    "spec_plan|go|PLAN": {
+      "train": 12,
+      "val": 1
+    },
+    "spec_plan|javascript|PLAN": {
+      "train": 6,
+      "val": 1
+    },
+    "spec_plan|python|PLAN": {
+      "train": 11,
+      "val": 1
+    },
+    "spec_plan|rust|PLAN": {
+      "train": 12,
+      "val": 1
+    },
+    "spec_plan|typescript|PLAN": {
+      "train": 10,
+      "val": 1
+    }
+  },
+  "tool_usage": {
+    "counts": {
+      "ast_grep": 6,
+      "onto_oracle": 896,
+      "read_file": 426
+    },
+    "avg_calls_per_traj": 6.54,
+    "max_calls_per_traj": 11,
+    "avg_assistant_turns": 3.95,
+    "max_assistant_turns": 7
+  },
+  "token_estimates": {
+    "total": {
+      "min": 1611,
+      "p50": 4821,
+      "mean": 4660.4,
+      "p95": 7276,
+      "max": 11087
+    },
+    "supervised_assistant": {
+      "min": 301,
+      "p50": 818,
+      "mean": 941.6,
+      "p95": 2069,
+      "max": 2659
+    },
+    "thinking": {
+      "min": 83,
+      "p50": 256,
+      "mean": 309.4,
+      "p95": 665,
+      "max": 786
+    }
+  },
+  "verification": {
+    "zero_contamination_gate": true,
+    "unmasked_thinking": true,
+    "eos_token_id": 200006,
+    "gguf_check": {
+      "checked": true,
+      "gguf": "/Users/tima/erisinky/models/TML-d24-varloop-research-Q8_HYBRID.gguf",
+      "eos_token_id": 200006,
+      "verified_tokens": 10
+    }
+  },
+  "token_buckets": {
+    "<4K": 73,
+    "4K-8K": 125,
+    "8K-12K": 5,
+    "12K-16K": 0,
+    "16K+": 0
+  },
+  "assistant_turn_histogram": {
+    "2": 21,
+    "3": 78,
+    "4": 30,
+    "5": 43,
+    "6": 26,
+    "7": 5
+  },
+  "lme_holdout_guard": {
+    "holdout_qids_excluded": 53,
+    "eval_gold_sids_excluded": 103
+  }
+}
