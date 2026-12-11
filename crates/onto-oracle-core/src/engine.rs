@@ -1558,9 +1558,9 @@ fn ingest_code_entries(
                 }
             }
 
-            // Concurrency / sync / ordering / durability sites (production code only — never let test mocks eat the sync cap)
+            // Concurrency / sync / ordering / durability sites (production code only — stripped of strings & comments)
             if !is_test_path(rel) && rust_test_mod_depth.is_none() {
-                if let Some(tag) = detect_sync_tag(line) {
+                if let Some(tag) = detect_sync_tag(st) {
                     if syncs < 450 {
                         let sid = format!("sync:{spref}:L{lno}");
                         g.nodes.insert(
@@ -1894,9 +1894,14 @@ fn ingest_code_entries(
                                 let imported_dst = pass1_imports.contains(&(rel.clone(), dfile.to_string()));
                                 let same_go_pkg = ext == "go"
                                     && Path::new(rel).parent() == Path::new(dfile).parent();
+                                let py_unproven_attr = ext == "py"
+                                    && lookup_qual.is_some()
+                                    && !matched_by_qual_or_local;
                                 let note = if narrowed_len > 1 {
                                     format!("ambiguous({} defs)", narrowed_len)
-                                } else if !same_file_dst && !matched_by_qual_or_local && !imported_dst && !same_go_pkg {
+                                } else if py_unproven_attr
+                                    || (!same_file_dst && !matched_by_qual_or_local && !imported_dst && !same_go_pkg)
+                                {
                                     "inferred:bare_call".to_string()
                                 } else {
                                     String::new()
@@ -3989,6 +3994,16 @@ pub fn compute_receipt_with_source(
             n.id, n.kind, n.status, n.anchor, n.hash, n.value, n.proof
         ));
     }
+    let mut working_edges: Vec<(&str, &str, &str, &str)> = g
+        .edges
+        .iter()
+        .filter(|e| !is_raw_code_edge(e))
+        .map(|e| (e.src.as_str(), e.rel.as_str(), e.dst.as_str(), e.note.as_str()))
+        .collect();
+    working_edges.sort_unstable();
+    for (src, rel, dst, note) in working_edges {
+        digest_in.push_str(&format!("E|{src}|{rel}|{dst}|{note}\n"));
+    }
     for pl in &proof_lines {
         digest_in.push_str(&format!("PR|{pl}\n"));
     }
@@ -4457,37 +4472,82 @@ pub fn compute_plan_slices_with_source(
         }
         t.out
     };
-    // Detect explicit working-node `depends_on`/`requires` cycles BEFORE SCC collapse so standalone
-    // `ask plan --json` ALWAYS flags `cycle_broken = true` even when the explicit cycle sits inside an import SCC!
+    // Detect explicit working-node `depends_on`/`requires` cycles BEFORE SCC collapse in O(V+E) via Tarjan SCC,
+    // so standalone `ask plan --json` ALWAYS flags `cycle_broken = true` even inside an import SCC!
     let explicit_cycle_nodes: HashSet<String> = {
-        let mut nadj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut nadj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut self_loops: HashSet<String> = HashSet::new();
         for e in &g.edges {
             if matches!(e.rel.as_str(), "depends_on" | "requires") {
-                nadj.entry(e.src.as_str()).or_default().push(e.dst.as_str());
+                if e.src == e.dst {
+                    self_loops.insert(e.src.clone());
+                }
+                nadj.entry(e.src.clone()).or_default().insert(e.dst.clone());
+                nadj.entry(e.dst.clone()).or_default();
             }
         }
-        // Any node participating in an explicit depends_on/requires SCC of size >= 2 or a self-loop is cyclic.
-        let mut cyc = HashSet::new();
-        for (u, nbrs) in &nadj {
-            if nbrs.iter().any(|v| v == u) {
-                cyc.insert((*u).to_string());
-            }
-            // BFS reachability back to `u`
-            let mut vis: HashSet<&str> = HashSet::new();
-            let mut stack: Vec<&str> = nbrs.clone();
-            while let Some(cur) = stack.pop() {
-                if cur == *u {
-                    cyc.insert((*u).to_string());
-                    break;
+        struct NodeTarjan<'a> {
+            adj: &'a BTreeMap<String, BTreeSet<String>>,
+            idx: usize,
+            index: HashMap<String, usize>,
+            lowlink: HashMap<String, usize>,
+            stack: Vec<String>,
+            on_stack: HashSet<String>,
+            cyc: HashSet<String>,
+        }
+        impl<'a> NodeTarjan<'a> {
+            fn visit(&mut self, v: &str) {
+                let vi = self.idx;
+                self.idx += 1;
+                self.index.insert(v.to_string(), vi);
+                self.lowlink.insert(v.to_string(), vi);
+                self.stack.push(v.to_string());
+                self.on_stack.insert(v.to_string());
+                if let Some(nbrs) = self.adj.get(v) {
+                    for w in nbrs {
+                        if !self.index.contains_key(w.as_str()) {
+                            self.visit(w);
+                            let wl = self.lowlink[w.as_str()];
+                            let vl = self.lowlink.get_mut(v).unwrap();
+                            if wl < *vl { *vl = wl; }
+                        } else if self.on_stack.contains(w.as_str()) {
+                            let wi = self.index[w.as_str()];
+                            let vl = self.lowlink.get_mut(v).unwrap();
+                            if wi < *vl { *vl = wi; }
+                        }
+                    }
                 }
-                if vis.insert(cur) {
-                    if let Some(nxts) = nadj.get(cur) {
-                        stack.extend(nxts.iter().copied());
+                if self.lowlink[v] == self.index[v] {
+                    let mut comp = Vec::new();
+                    while let Some(w) = self.stack.pop() {
+                        self.on_stack.remove(&w);
+                        let done = w == v;
+                        comp.push(w);
+                        if done { break; }
+                    }
+                    if comp.len() >= 2 {
+                        for n in comp {
+                            self.cyc.insert(n);
+                        }
                     }
                 }
             }
         }
-        cyc
+        let mut nt = NodeTarjan {
+            adj: &nadj,
+            idx: 0,
+            index: HashMap::new(),
+            lowlink: HashMap::new(),
+            stack: Vec::new(),
+            on_stack: HashSet::new(),
+            cyc: self_loops,
+        };
+        for k in nadj.keys() {
+            if !nt.index.contains_key(k.as_str()) {
+                nt.visit(k);
+            }
+        }
+        nt.cyc
     };
     if sccs.iter().any(|c| c.len() >= 2) {
         let mut merged_slices: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -4534,7 +4594,9 @@ pub fn compute_plan_slices_with_source(
     let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut ro_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut slice_evidence_nodes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut linked_evidence_files: BTreeSet<String> = BTreeSet::new();
+    // Track assigned evidence obligations BY NODE ID (never by file!) so linking one obligation on
+    // a shared evidence file NEVER drops sibling obligations anchored to that same file.
+    let mut assigned_evidence_nodes: BTreeSet<String> = BTreeSet::new();
     for sk in slice_files.keys() {
         deps.insert(sk.clone(), BTreeSet::new());
         ro_deps.insert(sk.clone(), BTreeSet::new());
@@ -4570,7 +4632,7 @@ pub fn compute_plan_slices_with_source(
                         if evidence_only_files.contains(&dst_a.id) {
                             ro_deps.entry(src_sk.clone()).or_default().insert(dst_a.id.clone());
                             slice_evidence_nodes.entry(src_sk.clone()).or_default().insert(dn.id.clone());
-                            linked_evidence_files.insert(dst_a.id.clone());
+                            assigned_evidence_nodes.insert(dn.id.clone());
                         }
                     }
                     // Also handle reverse-linked evidence edges (e.g. `@bug_in_evidence -causes-> @inv_or_plan_in_slice`).
@@ -4578,21 +4640,22 @@ pub fn compute_plan_slices_with_source(
                         if evidence_only_files.contains(&src_a.id) {
                             ro_deps.entry(dst_sk.clone()).or_default().insert(src_a.id.clone());
                             slice_evidence_nodes.entry(dst_sk.clone()).or_default().insert(sn.id.clone());
-                            linked_evidence_files.insert(src_a.id.clone());
+                            assigned_evidence_nodes.insert(sn.id.clone());
                         }
                     }
                 }
             }
         }
     }
-    // Preserve any unlinked evidence-only files/obligations on the first slice's read-only context so zero obligations vanish.
+    // Preserve EVERY unassigned evidence obligation (even when a sibling obligation on the same file was linked!).
     if let Some(first_sk) = slice_files.keys().next().cloned() {
         for ef in &evidence_only_files {
-            if !linked_evidence_files.contains(ef) {
-                ro_deps.entry(first_sk.clone()).or_default().insert(ef.clone());
-                if let Some(ns) = file_nodes.get(ef) {
-                    for n in ns {
+            if let Some(ns) = file_nodes.get(ef) {
+                for n in ns {
+                    if !assigned_evidence_nodes.contains(&n.id) {
+                        ro_deps.entry(first_sk.clone()).or_default().insert(ef.clone());
                         slice_evidence_nodes.entry(first_sk.clone()).or_default().insert(n.id.clone());
+                        assigned_evidence_nodes.insert(n.id.clone());
                     }
                 }
             }
@@ -4633,13 +4696,44 @@ pub fn compute_plan_slices_with_source(
         while c < tot && c < 131_072 { c *= 2; }
         c
     };
+    // Build collision-free public slice names BEFORE emitting `PlanSlice` so stripping `zzz_test_`
+    // can NEVER make a test slice collide with an SCC/production slice of the same base name!
+    let mut public_names: HashMap<String, String> = HashMap::new();
+    let mut used_public: HashSet<String> = HashSet::new();
+    for sk in slice_files.keys() {
+        if !sk.starts_with("zzz_test_") {
+            public_names.insert(sk.clone(), sk.clone());
+            used_public.insert(sk.clone());
+        }
+    }
+    for sk in slice_files.keys() {
+        if let Some(stripped) = sk.strip_prefix("zzz_test_") {
+            let mut cand = if used_public.contains(stripped) {
+                format!("test:{stripped}")
+            } else {
+                stripped.to_string()
+            };
+            let mut seq = 2usize;
+            while used_public.contains(&cand) {
+                cand = format!("test:{stripped}#{seq}");
+                seq += 1;
+            }
+            used_public.insert(cand.clone());
+            public_names.insert(sk.clone(), cand);
+        }
+    }
+
     let mut slices = Vec::with_capacity(ordered.len());
     for (idx, (sk, wave, cycle_broken)) in ordered.into_iter().enumerate() {
         let flist = slice_files[&sk].clone();
         let ros: Vec<String> = ro_deps.get(&sk).map(|s| s.iter().cloned().collect()).unwrap_or_default();
         let dep_names: Vec<String> = deps
             .get(&sk)
-            .map(|s| s.iter().map(|d| d.trim_start_matches("zzz_test_").to_string()).collect())
+            .map(|s| {
+                s.iter()
+                    .map(|d| public_names.get(d).cloned().unwrap_or_else(|| d.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
         let ed_toks: usize = flist.iter().map(|f| file_toks(f)).sum();
         let ro_toks: usize = ros.iter().map(|f| file_toks(f)).sum();
@@ -4671,7 +4765,7 @@ pub fn compute_plan_slices_with_source(
         let est_gen = (2 * ed_toks + 700 * (bugs + invs).max(1) + 500 * sync_n).max(2048);
         let rec_ctx = next_ctx(est_prompt + est_gen + 1024);
         let is_hotspot = flist.iter().any(|f| auto_lock_hotspots.contains(f));
-        let clean_name = sk.trim_start_matches("zzz_test_").to_string();
+        let clean_name = public_names.get(&sk).cloned().unwrap_or_else(|| sk.clone());
         let slice_set: BTreeSet<String> = flist.iter().cloned().collect();
         let cut = crate::native_graph::compute_boundary_cut(g, &slice_set, is_test_path);
         let outside_boundaries: Vec<String> = cut
@@ -4730,16 +4824,18 @@ pub fn format_plan_json(slices: &[PlanSlice]) -> String {
     out
 }
 
-pub fn compute_boundary_cut_for_targets(
+fn compute_boundary_cut_and_unmatched(
     g: &OntologyGraph,
     targets: &[String],
-) -> crate::native_graph::BoundaryCutReport {
+) -> (crate::native_graph::BoundaryCutReport, Vec<String>) {
     let mut core_set: BTreeSet<String> = BTreeSet::new();
+    let mut unmatched: Vec<String> = Vec::new();
     for raw in targets {
         if raw.starts_with('-') {
             continue;
         }
         let norm = crate::native_graph::normalize_anchor_path(raw);
+        let before = core_set.len();
         if let Some(a) = resolve_anchor(g, &norm) {
             core_set.insert(a.id.clone());
         } else {
@@ -4748,6 +4844,9 @@ pub fn compute_boundary_cut_for_targets(
                     core_set.insert(k.clone());
                 }
             }
+        }
+        if core_set.len() == before && !core_set.contains(&norm) {
+            unmatched.push(raw.clone());
         }
     }
     if core_set.is_empty() && targets.iter().all(|t| t.starts_with('-')) {
@@ -4758,64 +4857,128 @@ pub fn compute_boundary_cut_for_targets(
             }
         }
     }
-    crate::native_graph::compute_boundary_cut(g, &core_set, is_test_path)
+    (crate::native_graph::compute_boundary_cut(g, &core_set, is_test_path), unmatched)
+}
+
+pub fn compute_boundary_cut_for_targets(
+    g: &OntologyGraph,
+    targets: &[String],
+) -> crate::native_graph::BoundaryCutReport {
+    compute_boundary_cut_and_unmatched(g, targets).0
 }
 
 pub fn format_boundary_cut(g: &OntologyGraph, targets: &[String]) -> String {
     format_boundary_cut_bounded(g, targets, usize::MAX)
 }
 
-/// Budget-aware boundary cut formatter: caps `CORE_FILES` and allocates space fairly across
-/// `OUTSIDE_EDGE`, `UNTESTED_PUB`, and `ASYNC_EDGE` with explicit omitted counts so large dirty sets
-/// never crowd out actionable boundary findings.
+/// Budget-aware boundary cut formatter: strictly enforces `out.len() <= max_bytes`, caps `CORE_FILES`
+/// and diagnostics to `<= 25%` of `max_bytes`, and allocates the remaining `>= 75%` fairly across
+/// `OUTSIDE_EDGE`, `UNTESTED_PUB`, and `ASYNC_EDGE` with explicit omitted counts and `UNMATCHED_TARGETS`.
 pub fn format_boundary_cut_bounded(g: &OntologyGraph, targets: &[String], max_bytes: usize) -> String {
-    let cut = compute_boundary_cut_for_targets(g, targets);
+    let (cut, unmatched) = compute_boundary_cut_and_unmatched(g, targets);
     let tc = g.meta.get("native_toolchains").map(String::as_str).unwrap_or("scanner-only");
     let diag = g.meta.get("adapter_diagnostics").map(String::as_str).unwrap_or("");
     let skipped = g.meta.get("skipped_non_code").map(String::as_str).unwrap_or("");
     let pruned = g.meta.get("pruned_deleted_anchors").map(String::as_str).unwrap_or("");
     let mut out = String::new();
-    out.push_str(&format!(
+    let header = format!(
         "=== GRAPH BOUNDARY CUT (core={} files | outside={} files | untested_public={} | async={} | toolchains={}) ===\n",
         cut.core_files.len(),
         cut.outside_boundaries.len(),
         cut.untested_public_entries.len(),
         cut.async_boundaries.len(),
         tc
-    ));
+    );
+    out.push_str(&header);
+
+    let push_capped_line = |buf: &mut String, line: &str, cap: usize| {
+        if max_bytes == usize::MAX {
+            buf.push_str(line);
+            return;
+        }
+        let avail = cap.min(max_bytes.saturating_sub(buf.len()));
+        if avail <= 6 {
+            return;
+        }
+        if line.len() <= avail {
+            buf.push_str(line);
+        } else {
+            let mut end = avail.saturating_sub(5);
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            buf.push_str(&line[..end]);
+            buf.push_str("...\n");
+        }
+    };
+
+    // Reserve at most 25% of `max_bytes` (or unlimited if usize::MAX) for diagnostics + CORE_FILES
+    // so findings (`OUTSIDE_EDGE`, `UNTESTED_PUB`, `ASYNC_EDGE`) ALWAYS receive >= 75% of the budget!
+    let meta_cap = if max_bytes == usize::MAX { usize::MAX } else { (max_bytes / 4).max(160) };
+    let meta_start = out.len();
+    let meta_rem = |buf: &String| {
+        if max_bytes == usize::MAX {
+            usize::MAX
+        } else {
+            meta_cap.saturating_sub(buf.len().saturating_sub(meta_start))
+        }
+    };
     if !diag.is_empty() {
-        out.push_str(&format!("  ADAPTER_DIAGNOSTICS: {diag}\n"));
+        let cap = meta_rem(&out);
+        push_capped_line(&mut out, &format!("  ADAPTER_DIAGNOSTICS: {diag}\n"), cap);
     }
     if !skipped.is_empty() {
-        out.push_str(&format!("  SKIPPED_NON_CODE: {skipped}\n"));
+        let cap = meta_rem(&out);
+        push_capped_line(&mut out, &format!("  SKIPPED_NON_CODE: {skipped}\n"), cap);
     }
     if !pruned.is_empty() {
-        out.push_str(&format!("  PRUNED_DELETED: {pruned}\n"));
+        let cap = meta_rem(&out);
+        push_capped_line(&mut out, &format!("  PRUNED_DELETED: {pruned}\n"), cap);
     }
-    let max_core_show = if max_bytes < 8_000 { 8 } else { cut.core_files.len() };
-    if cut.core_files.len() <= max_core_show {
+    if !unmatched.is_empty() {
+        let cap = meta_rem(&out);
+        push_capped_line(&mut out, &format!("  UNMATCHED_TARGETS: {unmatched:?}\n"), cap);
+    }
+    let core_budget = meta_rem(&out);
+    if max_bytes == usize::MAX {
         out.push_str(&format!("  CORE_FILES: {:?}\n", cut.core_files));
     } else {
-        out.push_str(&format!(
-            "  CORE_FILES ({} total, showing {max_core_show}): {:?} (+{} more)\n",
-            cut.core_files.len(),
-            &cut.core_files[..max_core_show],
-            cut.core_files.len() - max_core_show
-        ));
+        let mut shown_core: Vec<&str> = Vec::new();
+        let mut bytes_used = 48usize;
+        for f in &cut.core_files {
+            if shown_core.len() >= 8 || (bytes_used + f.len() + 4 > core_budget && !shown_core.is_empty()) {
+                break;
+            }
+            shown_core.push(f.as_str());
+            bytes_used += f.len() + 4;
+        }
+        let line = if shown_core.len() == cut.core_files.len() {
+            format!("  CORE_FILES: {shown_core:?}\n")
+        } else {
+            format!(
+                "  CORE_FILES ({} total, showing {}): {shown_core:?} (+{} more)\n",
+                cut.core_files.len(),
+                shown_core.len(),
+                cut.core_files.len() - shown_core.len()
+            )
+        };
+        push_capped_line(&mut out, &line, core_budget.max(80));
     }
+
     let rem = max_bytes.saturating_sub(out.len());
     let outside_budget = if max_bytes == usize::MAX { usize::MAX } else { (rem * 45) / 100 };
     let untested_budget = if max_bytes == usize::MAX { usize::MAX } else { (rem * 30) / 100 };
     let async_budget = if max_bytes == usize::MAX { usize::MAX } else { rem.saturating_sub(outside_budget + untested_budget) };
 
     let mut append_section = |items: Vec<String>, total: usize, cap_bytes: usize, label: &str| {
+        let note_reserve = if max_bytes == usize::MAX { 0 } else { 44 };
+        let eff_cap = cap_bytes.saturating_sub(note_reserve);
         let mut used = 0usize;
         let mut shown = 0usize;
         for line in items {
-            if used + line.len() > cap_bytes && shown > 0 {
-                break;
-            }
-            if out.len() + line.len() > max_bytes && max_bytes != usize::MAX {
+            let fits_cap = max_bytes == usize::MAX || (used + line.len() <= eff_cap) || (shown == 0 && line.len() <= cap_bytes);
+            let fits_total = max_bytes == usize::MAX || out.len() + line.len() <= max_bytes;
+            if !fits_cap || !fits_total {
                 break;
             }
             out.push_str(&line);
@@ -5053,6 +5216,12 @@ fn cmd_query_with_source(
             }
             if matched.len() > 100 {
                 println!("  ... ({} more files omitted)", matched.len() - 100);
+            }
+            if let Some(skipped) = g.meta.get("skipped_non_code") {
+                println!("SKIPPED_NON_CODE: {skipped}");
+            }
+            if let Some(pruned) = g.meta.get("pruned_deleted_anchors") {
+                println!("PRUNED_DELETED: {pruned}");
             }
             false
         }
@@ -5898,6 +6067,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     let mut state_path = std::env::var("ONTO_STATE")
         .ok()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("ONTO_VAULT").ok().filter(|s| !s.trim().is_empty()))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("graph.onto"));
     let mut research_mode = args.first().map(|s| s.to_lowercase().contains("research")).unwrap_or(false)

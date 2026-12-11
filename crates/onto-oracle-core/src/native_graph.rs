@@ -6,7 +6,7 @@
 //! stdlib `ast` for Python, and refuses to execute untrusted JS compilers from inside audited repos.
 
 use crate::store::{Edge, Node, OntologyGraph};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -261,10 +261,35 @@ pub fn extract_async_interactions(ext: &str, txt: &str) -> Vec<(String, String, 
     let mut out = Vec::new();
     let has_rust_rwlock = ext == "rs" && txt.contains("RwLock");
     let has_rust_mutex = ext == "rs" && txt.contains("Mutex");
+    let mut rs_brace_depth: i32 = 0;
+    let mut rs_pending_cfg_test = false;
+    let mut rs_test_mod_depth: Option<i32> = None;
 
     for (idx, line) in txt.lines().enumerate() {
         let stripped = strip_code_literals_and_comments(line, ext);
         let t = stripped.trim();
+        let opens = if ext == "rs" { t.chars().filter(|&c| c == '{').count() as i32 } else { 0 };
+        let closes = if ext == "rs" { t.chars().filter(|&c| c == '}').count() as i32 } else { 0 };
+        if ext == "rs" {
+            if t.starts_with("#[cfg(test)]") {
+                rs_pending_cfg_test = true;
+            } else if rs_pending_cfg_test && t.contains("mod ") && opens > 0 {
+                rs_test_mod_depth = Some(rs_brace_depth);
+                rs_pending_cfg_test = false;
+            } else if !t.is_empty() && !t.starts_with('#') {
+                rs_pending_cfg_test = false;
+            }
+            if rs_test_mod_depth.is_some() {
+                rs_brace_depth = (rs_brace_depth + opens - closes).max(0);
+                if let Some(td) = rs_test_mod_depth {
+                    if rs_brace_depth <= td {
+                        rs_test_mod_depth = None;
+                    }
+                }
+                continue;
+            }
+            rs_brace_depth = (rs_brace_depth + opens - closes).max(0);
+        }
         if t.is_empty() || t.starts_with('*') || t.starts_with("/*") {
             continue;
         }
@@ -1071,19 +1096,76 @@ for rel in rels:
                         file_imports[rel].add(d2)
                         print(f"I\t{rel}\t{d2}\t{rel}:L{node.lineno}\tpy_ast")
 
-# Pass 2: exact AST call edges (prefer same-class self.m(), same-file, imported-file, else unique bare target)
+# Pass 2: exact AST call edges (require receiver/alias/class proof for attribute calls so importing
+# an unrelated constant from a module NEVER turns `dummy.ping()` into exact test coverage!)
+file_imported_names = {}
+for rel, spref, tree in parsed:
+    inames = {}  # local_name -> (dst_file, orig_name_or_None)
+    rel_dir = os.path.dirname(rel)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                dst = py_mod.get(a.name)
+                if dst and dst != rel:
+                    local = a.asname or a.name.split('.')[0]
+                    inames[local] = (dst, None)
+        elif isinstance(node, ast.ImportFrom):
+            dst = None
+            if node.level and node.level > 0:
+                base_parts = rel_dir.split('/') if rel_dir else []
+                up = max(0, len(base_parts) - (node.level - 1))
+                prefix = '.'.join(base_parts[:up])
+                full_mod = (prefix + '.' + node.module) if (prefix and node.module) else (node.module or prefix)
+                dst = py_mod.get(full_mod)
+            elif node.module:
+                dst = py_mod.get(node.module)
+            if dst and dst != rel:
+                for a in node.names:
+                    local = a.asname or a.name
+                    inames[local] = (dst, a.name)
+    file_imported_names[rel] = inames
+
 seen_calls = set()
 def emit_calls(rel, src_sid, fn_node, cls_name, spref):
     imps = file_imports.get(rel, set())
+    inames = file_imported_names.get(rel, {})
+    # Track local variable -> class name bindings (`c = Calc()`, `c: Calc = ...`, `def f(c: Calc)`)
+    var_cls = {}
+    for arg in getattr(fn_node.args, 'args', []):
+        if isinstance(arg.annotation, ast.Name):
+            var_cls[arg.arg] = arg.annotation.id
+    for sub in ast.walk(fn_node):
+        if isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Call):
+            cname = None
+            if isinstance(sub.value.func, ast.Name):
+                cname = sub.value.func.id
+            elif isinstance(sub.value.func, ast.Attribute):
+                cname = sub.value.func.attr
+            if cname:
+                for tgt in sub.targets:
+                    if isinstance(tgt, ast.Name):
+                        var_cls[tgt.id] = cname
+        elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name):
+            if isinstance(sub.annotation, ast.Name):
+                var_cls[sub.target.id] = sub.annotation.id
+
     for sub in ast.walk(fn_node):
         if not isinstance(sub, ast.Call): continue
         callee = None
         is_self = False
+        recv_name = None
         if isinstance(sub.func, ast.Name):
             callee = sub.func.id
         elif isinstance(sub.func, ast.Attribute):
             callee = sub.func.attr
-            is_self = isinstance(sub.func.value, ast.Name) and sub.func.value.id == 'self'
+            if isinstance(sub.func.value, ast.Name):
+                recv_name = sub.func.value.id
+                is_self = recv_name in ('self', 'cls')
+            elif isinstance(sub.func.value, ast.Call):
+                if isinstance(sub.func.value.func, ast.Name):
+                    recv_name = sub.func.value.func.id
+                elif isinstance(sub.func.value.func, ast.Attribute):
+                    recv_name = sub.func.value.func.attr
         if not callee or callee not in bare_syms: continue
         cands = bare_syms[callee]
         chosen = None
@@ -1093,18 +1175,53 @@ def emit_calls(rel, src_sid, fn_node, cls_name, spref):
             for r, sid in cands:
                 if sid == want:
                     chosen = [sid]; break
-        if chosen is None:
+        elif recv_name is not None:
+            # Attribute call: require class/module proof (`Class().m()`, `c = Class(); c.m()`, `mod.fn()`)
+            bound_cls = var_cls.get(recv_name, recv_name)
+            # Check imported module or imported class match
+            imp_info = inames.get(bound_cls) or inames.get(recv_name)
+            matched = []
+            if imp_info:
+                dst_f, orig_n = imp_info
+                for r, sid in cands:
+                    if r != dst_f: continue
+                    if orig_n is None or f"::{orig_n}::{callee}" in sid or sid.endswith(f"::{callee}"):
+                        matched.append(sid)
+            else:
+                for r, sid in cands:
+                    if (r == rel or r in imps) and f"::{bound_cls}::{callee}" in sid:
+                        matched.append(sid)
+            if len(matched) == 1:
+                chosen = matched
+            else:
+                # Unknown/unrelated receiver (e.g. `dummy.ping()` even if file imported a constant from dst)
+                imp_hits = [sid for r, sid in cands if r in imps]
+                if len(imp_hits) == 1:
+                    chosen = imp_hits
+                    conf = "inferred"
+                elif len(cands) == 1:
+                    chosen = [cands[0][1]]
+                    conf = "inferred"
+        else:
+            # Direct function call `foo(...)`: exact if same-file or explicitly imported by name/module
             same = [sid for r, sid in cands if r == rel]
             if len(same) == 1:
                 chosen = same
             else:
-                imp_hits = [sid for r, sid in cands if r in imps]
-                if len(imp_hits) == 1:
-                    chosen = imp_hits
-                elif len(cands) == 1:
-                    # Global unique-name fallback without receiver/import proof is inferred only (must not clear UNTESTED_PUB).
-                    chosen = [cands[0][1]]
-                    conf = "inferred"
+                imp_info = inames.get(callee)
+                if imp_info:
+                    dst_f, orig_n = imp_info
+                    hits = [sid for r, sid in cands if r == dst_f and (orig_n is None or sid.endswith(f"::{orig_n}"))]
+                    if len(hits) == 1:
+                        chosen = hits
+                if chosen is None:
+                    imp_hits = [sid for r, sid in cands if r in imps]
+                    if len(imp_hits) == 1:
+                        chosen = imp_hits
+                        conf = "inferred"
+                    elif len(cands) == 1:
+                        chosen = [cands[0][1]]
+                        conf = "inferred"
         if chosen:
             for dst_sid in chosen:
                 if dst_sid != src_sid and (src_sid, dst_sid) not in seen_calls:
@@ -1381,37 +1498,48 @@ pub fn merge_toolchain_facts(g: &mut OntologyGraph, facts: &ToolchainFacts) -> (
             entry.value = format!("{rel}:L{lno} ({sig})");
         }
     }
-    let mut existing_edges: HashSet<(String, String, String)> = g
+    let mut existing_edge_idx: std::collections::HashMap<(String, String, String), usize> = g
         .edges
         .iter()
-        .map(|e| (e.src.clone(), e.rel.clone(), e.dst.clone()))
+        .enumerate()
+        .map(|(idx, e)| ((e.src.clone(), e.rel.clone(), e.dst.clone()), idx))
         .collect();
     for (sf, df, anchor, note) in &facts.import_edges {
         let key = (format!("file:{sf}"), "imports".into(), format!("file:{df}"));
-        if existing_edges.insert(key.clone()) {
+        if !existing_edge_idx.contains_key(&key) {
+            let idx = g.edges.len();
             g.edges.push(Edge {
-                src: key.0,
-                rel: key.1,
-                dst: key.2,
+                src: key.0.clone(),
+                rel: key.1.clone(),
+                dst: key.2.clone(),
                 anchor: anchor.clone(),
                 note: note.clone(),
             });
+            existing_edge_idx.insert(key, idx);
             merged_imports += 1;
         }
     }
     for (src, rel, dst, anchor, note) in &facts.extra_edges {
         let key = (src.clone(), rel.clone(), dst.clone());
-        if existing_edges.insert(key.clone()) {
+        if let Some(&idx) = existing_edge_idx.get(&key) {
+            // If Pass 2 scanner emitted an `inferred:` edge and native AST proved it exact, upgrade the edge!
+            if g.edges[idx].note.starts_with("inferred:") && !note.starts_with("inferred:") {
+                g.edges[idx].note = note.clone();
+                g.edges[idx].anchor = anchor.clone();
+            }
+        } else {
             if key.1 == "calls" {
                 merged_calls += 1;
             }
+            let idx = g.edges.len();
             g.edges.push(Edge {
-                src: key.0,
-                rel: key.1,
-                dst: key.2,
+                src: key.0.clone(),
+                rel: key.1.clone(),
+                dst: key.2.clone(),
                 anchor: anchor.clone(),
                 note: note.clone(),
             });
+            existing_edge_idx.insert(key, idx);
         }
     }
     (merged_syms, merged_imports, merged_calls)

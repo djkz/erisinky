@@ -1464,4 +1464,109 @@ mod tests {
             o_big.skipped_non_code()
         );
     }
+
+    #[test]
+    fn v0121_astra_dogfood_regressions_shared_evidence_edge_hash_test_scc_py_const_and_long_paths() {
+        // 1. P1-12 & P1-15: Linking ONE obligation on a shared evidence file preserves sibling obligation `@two`
+        //    AND changes `receipt_hash`!
+        let mut mem = MemorySourceView::new("mem://dogfood_ev");
+        mem.insert("src/engine.rs", "pub fn run() -> i32 { 1 }\n");
+        mem.insert("src/native_graph.rs", "pub fn helper_a() {}\npub fn helper_b() {}\n");
+        let mut o = Oracle::new();
+        o.init_from_source(&mem).unwrap();
+        o.note_with_source(
+            "@p = plan(\"update engine\", src/engine.rs:L1)\n\
+             @one = invariant(\"inv one\", src/native_graph.rs:L1)\n\
+             @two = invariant(\"inv two\", src/native_graph.rs:L2)",
+            &mem,
+        )
+        .unwrap();
+        let h_before = o.ask_receipt_with_source(None, &mem).receipt_hash;
+        o.note_with_source("@p -guards-> @one", &mem).unwrap();
+        let h_after = o.ask_receipt_with_source(None, &mem).receipt_hash;
+        assert_ne!(h_before, h_after, "P1-15: adding edge MUST change receipt_hash");
+        let (slices, _, _) = o.ask_plan_with_source(&mem);
+        let all_nodes: std::collections::BTreeSet<String> =
+            slices.iter().flat_map(|s| s.nodes.iter().cloned()).collect();
+        assert!(all_nodes.contains("one") && all_nodes.contains("two"), "P1-12: sibling evidence node dropped: {slices:?}");
+
+        // 2. P1-13: Test slice `tests/a+b.rs` colliding with merged SCC `a+b` gets distinct public name `test:a+b`.
+        let mut mem_scc = MemorySourceView::new("mem://dogfood_scc");
+        mem_scc.insert("src/a.py", "from src.b import fb\ndef fa():\n    return fb()\n");
+        mem_scc.insert("src/b.py", "from src.a import fa\ndef fb():\n    return fa()\n");
+        mem_scc.insert("tests/a+b.rs", "fn test_ab() {}\n");
+        let mut o_scc = Oracle::new();
+        o_scc.init_from_source(&mem_scc).unwrap();
+        o_scc
+            .note_with_source(
+                "@pa = plan(\"a\", src/a.py:L2)\n\
+                 @pb = plan(\"b\", src/b.py:L2)\n\
+                 @pt = plan(\"t\", tests/a+b.rs:L1)\n\
+                 @pt -depends_on-> @pa",
+                &mem_scc,
+            )
+            .unwrap();
+        let (scc_slices, _, _) = o_scc.ask_plan_with_source(&mem_scc);
+        let names: std::collections::BTreeSet<&str> = scc_slices.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names.len(), scc_slices.len(), "P1-13: duplicate public slice names: {scc_slices:?}");
+        let test_slice = scc_slices.iter().find(|s| s.editable.contains(&"tests/a+b.rs".to_string())).unwrap();
+        assert_ne!(test_slice.name, "a+b", "test slice must be disambiguated from SCC `a+b`");
+        assert!(test_slice.depends_on.contains(&"a+b".to_string()));
+
+        // 3. P1-14: Importing ONLY a constant from `pkg/service.py` + calling `dummy.ping()` keeps Service.ping UNTESTED!
+        let td = std::env::temp_dir().join(format!("onto_dogfood_py_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(td.join("pkg")).unwrap();
+        fs::create_dir_all(td.join("tests")).unwrap();
+        fs::write(td.join("pkg/service.py"), "CONST = 1\nclass Service:\n    def ping(self):\n        return CONST\n").unwrap();
+        fs::write(td.join("tests/test_other.py"), "from pkg.service import CONST\ndef test_const(dummy):\n    assert CONST == 1\n    dummy.ping()\n").unwrap();
+        let mut o_py = Oracle::new();
+        o_py.init(&td).unwrap();
+        let cut_py = o_py.ask_boundaries(&["pkg/service.py".into()]);
+        assert!(
+            cut_py.untested_public_entries.iter().any(|s| s.contains("ping")),
+            "P1-14: unrelated receiver `dummy.ping()` with constant-only import must NOT clear Service.ping: {:?}",
+            cut_py.untested_public_entries
+        );
+        let _ = fs::remove_dir_all(&td);
+
+        // 4. P1-16 & Dogfood: 8 very long CORE_FILES paths still stay strictly <= 2400B and keep UNTESTED_PUB + UNMATCHED_TARGETS!
+        let mut mem_long = MemorySourceView::new("mem://dogfood_long");
+        let mut long_targets = Vec::new();
+        for i in 0..8 {
+            let f = format!(
+                "crates/deeply/nested/workspace/module/subdirectory_number_{i:02}/very_long_component_implementation_file_{i:02}.rs"
+            );
+            mem_long.insert(&f, format!("pub fn exported_entry_{i:02}() -> i32 {{ {i} }}\n"));
+            long_targets.push(f);
+        }
+        long_targets.push("Cargo.lock".into());
+        let mut o_long = Oracle::new();
+        o_long.init_from_source(&mem_long).unwrap();
+        let bounded = o_long.format_boundaries_bounded(&long_targets, 2400);
+        assert!(bounded.len() <= 2400, "P1-16: bounded cut overflowed 2400B: {}", bounded.len());
+        assert!(bounded.contains("UNTESTED_PUB"), "P1-16: long CORE_FILES starved UNTESTED_PUB:\n{bounded}");
+        assert!(bounded.contains("UNMATCHED_TARGETS: [\"Cargo.lock\"]"), "missing UNMATCHED_TARGETS:\n{bounded}");
+
+        // 5. Dogfood P2: `txt.contains("RwLock")` produces 0 sync_sites, and `#[cfg(test)]` channels produce 0 async_boundary!
+        let mut mem_rs = MemorySourceView::new("mem://dogfood_rs_noise");
+        mem_rs.insert(
+            "src/a.rs",
+            "pub fn scan(txt: &str) -> bool { txt.contains(\"RwLock\") }\n#[cfg(test)]\nmod tests {\n    fn t() { let (in_tx, ev_rx) = std::sync::mpsc::channel::<i32>(); let _ = in_tx.send(1); let _ = ev_rx.recv(); }\n}\n",
+        );
+        mem_rs.insert(
+            "src/b.rs",
+            "pub fn other() {}\n#[cfg(test)]\nmod tests {\n    fn t2() { let (in_tx, ev_rx) = std::sync::mpsc::channel::<i32>(); let _ = in_tx.send(2); let _ = ev_rx.recv(); }\n}\n",
+        );
+        let mut o_rs = Oracle::new();
+        o_rs.init_from_source(&mem_rs).unwrap();
+        assert!(
+            !o_rs.graph().nodes.values().any(|n| n.kind == "sync_site"),
+            "quoted \"RwLock\" literal must NOT create sync_site"
+        );
+        assert!(
+            !o_rs.graph().edges.iter().any(|e| e.rel == "async_boundary"),
+            "#[cfg(test)] local channels must NOT create production async_boundary edges"
+        );
+    }
 }
