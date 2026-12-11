@@ -1,0 +1,1773 @@
+{
+  "scale300_txt_sha256": "f5557e093e6d756700078e37d258d8a7cc05dbea171aeeea54815e62cd7efefe",
+  "counts": {
+    "code_swe": 110,
+    "EXCLUDE_LCB": 26,
+    "math": 80,
+    "EXCLUDE_HE": 34,
+    "EXCLUDE_LB": 20,
+    "general": 30
+  },
+  "kept": [
+    {
+      "idx": 0,
+      "shard": "b0_shard_00000.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "630a48593626763c",
+      "prefix": "Review this code from `erisinky/src/sampler.rs` as a strict Sheriff reviewer: identify any"
+    },
+    {
+      "idx": 1,
+      "shard": "b0_shard_00001.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "661525a4343c9f23",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`red_green_qa`): Red-Green Discriminating "
+    },
+    {
+      "idx": 3,
+      "shard": "b0_shard_00003.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "e01c7e8d012f9581",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Simpl"
+    },
+    {
+      "idx": 6,
+      "shard": "b0_shard_00006.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "2a3ec7c34a204852",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `i"
+    },
+    {
+      "idx": 7,
+      "shard": "b0_shard_00007.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "30139ac10f6fed7f",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 8,
+      "shard": "b0_shard_00008.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "8d9cd68d461643c8",
+      "prefix": "Review this code from `erisinky/src/webui.rs` as a strict Sheriff reviewer: identify any h"
+    },
+    {
+      "idx": 9,
+      "shard": "b0_shard_00009.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "be42220a13401c8e",
+      "prefix": "Review this code from `inkarus/crates/threads/src/lib.rs` as a strict Sheriff reviewer: id"
+    },
+    {
+      "idx": 11,
+      "shard": "b0_shard_00011.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "b89afc53f0121347",
+      "prefix": "Audit this excerpt from `inkarus/crates/ask/src/main.rs` for subtle edge cases, integer ov"
+    },
+    {
+      "idx": 14,
+      "shard": "b0_shard_00014.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "daa7324c092fcd9a",
+      "prefix": "Audit this excerpt from `inkarus/crates/swe-cmd/src/lib.rs` for subtle edge cases, integer"
+    },
+    {
+      "idx": 15,
+      "shard": "b0_shard_00015.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "3d5c114315d4ced3",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`red_green_qa`): Red-Green Discriminating "
+    },
+    {
+      "idx": 18,
+      "shard": "b0_shard_00018.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "90e2e95e6392f61e",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. In ho"
+    },
+    {
+      "idx": 19,
+      "shard": "b0_shard_00019.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "e3dc999e065824ff",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `i"
+    },
+    {
+      "idx": 21,
+      "shard": "b0_shard_00021.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "caea49fad27499ce",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`state_ordering`): State, Concurrency & Or"
+    },
+    {
+      "idx": 24,
+      "shard": "b0_shard_00024.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "7d20daaaeed6d2ae",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`state_ordering`): State, Concurrency & Or"
+    },
+    {
+      "idx": 25,
+      "shard": "b0_shard_00025.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "9a253a5ff58b78f5",
+      "prefix": "Audit this excerpt from `erisinky/src/dspark.rs` for subtle edge cases, integer overflow, "
+    },
+    {
+      "idx": 26,
+      "shard": "b0_shard_00026.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "00ebd1f3cf81b75e",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `e"
+    },
+    {
+      "idx": 28,
+      "shard": "b0_shard_00028.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "5b1cf8bcabe22611",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`minimal_diff`): Minimal-Diff & Anti-Overe"
+    },
+    {
+      "idx": 29,
+      "shard": "b0_shard_00029.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "059714962a1d5dd4",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`api_regression`): API & Backward-Compatib"
+    },
+    {
+      "idx": 31,
+      "shard": "b0_shard_00031.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "a7eb17f281ebaa77",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. If $m"
+    },
+    {
+      "idx": 36,
+      "shard": "b0_shard_00036.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "8951f00ed4afb374",
+      "prefix": "Audit this excerpt from `erisinky/src/prefill.metal` for subtle edge cases, integer overfl"
+    },
+    {
+      "idx": 38,
+      "shard": "b0_shard_00038.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "ed5ae58568c888ee",
+      "prefix": "Audit this excerpt from `erisinky/src/bench_kernels.metal` for subtle edge cases, integer "
+    },
+    {
+      "idx": 39,
+      "shard": "b0_shard_00039.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "b30155e7a348bdc8",
+      "prefix": "Write a Python function merge_intervals(intervals) that takes a list of [start, end] pairs"
+    },
+    {
+      "idx": 40,
+      "shard": "b0_shard_00040.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "553621ffcbadaba3",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. If th"
+    },
+    {
+      "idx": 41,
+      "shard": "b0_shard_00041.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "7d296309e83f7ead",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Evalu"
+    },
+    {
+      "idx": 42,
+      "shard": "b0_shard_00042.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "f06f65f35d8e012e",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. If $f"
+    },
+    {
+      "idx": 43,
+      "shard": "b0_shard_00043.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "489449bd2aedf5d3",
+      "prefix": "Review this code from `inkarus/crates/kernel/src/format.rs` as a strict Sheriff reviewer: "
+    },
+    {
+      "idx": 44,
+      "shard": "b0_shard_00044.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "4d6832fd031ece85",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`red_green_qa`): Red-Green Discriminating "
+    },
+    {
+      "idx": 45,
+      "shard": "b0_shard_00045.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "1bedd4b775a3c599",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Solve"
+    },
+    {
+      "idx": 46,
+      "shard": "b0_shard_00046.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "4bf8694bc5ca0943",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `e"
+    },
+    {
+      "idx": 47,
+      "shard": "b0_shard_00047.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "e6a0a68a32457522",
+      "prefix": "Translate this technical release note into Spanish and Japanese with crisp developer tone:"
+    },
+    {
+      "idx": 48,
+      "shard": "b0_shard_00048.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "51684e055c6efec5",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Let \\"
+    },
+    {
+      "idx": 49,
+      "shard": "b0_shard_00049.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "9b7dd951f89311aa",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Find "
+    },
+    {
+      "idx": 50,
+      "shard": "b1_shard_00000.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "46b83d0993492b85",
+      "prefix": "Review this code from `erisinky/src/kv_share.metal` as a strict Sheriff reviewer: identify"
+    },
+    {
+      "idx": 51,
+      "shard": "b1_shard_00001.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "65e2b6087bfa2dc5",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`minimal_diff`): Minimal-Diff & Anti-Overe"
+    },
+    {
+      "idx": 53,
+      "shard": "b1_shard_00003.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "cff0e51ab21628ae",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. What "
+    },
+    {
+      "idx": 55,
+      "shard": "b1_shard_00005.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "297e6ea98ce0cfb1",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`api_regression`): API & Backward-Compatib"
+    },
+    {
+      "idx": 56,
+      "shard": "b1_shard_00006.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "db07f68e15bc49c2",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Compu"
+    },
+    {
+      "idx": 57,
+      "shard": "b1_shard_00007.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "e4e8dfd96ae2c848",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 58,
+      "shard": "b1_shard_00008.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "ddc580c93e7e1d33",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 59,
+      "shard": "b1_shard_00009.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "6b5f2be00a0ac0a4",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `e"
+    },
+    {
+      "idx": 60,
+      "shard": "b1_shard_00010.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "c9a26c785fe1038a",
+      "prefix": "Audit this excerpt from `inkarus/crates/kernel/src/mounts.rs` for subtle edge cases, integ"
+    },
+    {
+      "idx": 64,
+      "shard": "b1_shard_00014.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "37f2e9bd233cb30a",
+      "prefix": "Write a clear guide explaining when to use `std::sync::RwLock`, `parking_lot::Mutex`, lock"
+    },
+    {
+      "idx": 65,
+      "shard": "b1_shard_00015.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "a5a1db73da70dd35",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Let $"
+    },
+    {
+      "idx": 67,
+      "shard": "b1_shard_00017.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "0cb0b23a9d7c4af7",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Alice"
+    },
+    {
+      "idx": 70,
+      "shard": "b1_shard_00020.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "c7723eb816e7f9a1",
+      "prefix": "Contrast cosine annealing with warmup, linear decay, and WSD (warmup-stable-decay) learnin"
+    },
+    {
+      "idx": 71,
+      "shard": "b1_shard_00021.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "d32988c9a1cc0c8b",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. In $\\"
+    },
+    {
+      "idx": 72,
+      "shard": "b1_shard_00022.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "d52b11c9d75dabed",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. What "
+    },
+    {
+      "idx": 73,
+      "shard": "b1_shard_00023.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "cdbec11a809eaceb",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `i"
+    },
+    {
+      "idx": 74,
+      "shard": "b1_shard_00024.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "43072ad80729031f",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. If th"
+    },
+    {
+      "idx": 76,
+      "shard": "b1_shard_00026.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "dbb2bd8cd0a21709",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 77,
+      "shard": "b1_shard_00027.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "6e9e4261c2a0f0c8",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `e"
+    },
+    {
+      "idx": 78,
+      "shard": "b1_shard_00028.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "92e3a7a9ef54a55d",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Let $"
+    },
+    {
+      "idx": 79,
+      "shard": "b1_shard_00029.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "a49c4441c16b1da4",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. What "
+    },
+    {
+      "idx": 80,
+      "shard": "b1_shard_00030.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "c811a5bb74014045",
+      "prefix": "Audit this excerpt from `inkarus/crates/session/src/presets.rs` for subtle edge cases, int"
+    },
+    {
+      "idx": 81,
+      "shard": "b1_shard_00031.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "a60cee633fa2e3b0",
+      "prefix": "Compare MVCC snapshot isolation versus serializable snapshot isolation (SSI) in PostgreSQL"
+    },
+    {
+      "idx": 83,
+      "shard": "b1_shard_00033.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "550a7253518fe330",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 85,
+      "shard": "b1_shard_00035.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "b218512d4cec651b",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. What "
+    },
+    {
+      "idx": 87,
+      "shard": "b1_shard_00037.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "39da3d4987bba35f",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Find "
+    },
+    {
+      "idx": 89,
+      "shard": "b1_shard_00039.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "49b323787d52606d",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 90,
+      "shard": "b1_shard_00040.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "540ef9fc96306df5",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. The s"
+    },
+    {
+      "idx": 91,
+      "shard": "b1_shard_00041.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "7a0205a7eef259e5",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Find "
+    },
+    {
+      "idx": 92,
+      "shard": "b1_shard_00042.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "44e25654cbc9696a",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Find "
+    },
+    {
+      "idx": 93,
+      "shard": "b1_shard_00043.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "9975ab673980b43d",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Let $"
+    },
+    {
+      "idx": 94,
+      "shard": "b1_shard_00044.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "015486203a793e9e",
+      "prefix": "Audit this excerpt from `inkarus/crates/kernel/src/registry.rs` for subtle edge cases, int"
+    },
+    {
+      "idx": 95,
+      "shard": "b1_shard_00045.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "0fd05bf2e9dba359",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `e"
+    },
+    {
+      "idx": 96,
+      "shard": "b1_shard_00046.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "672afc3c1006226d",
+      "prefix": "Explain to a new engineer how a B-tree index speeds up a SQL query with a WHERE clause on "
+    },
+    {
+      "idx": 97,
+      "shard": "b1_shard_00047.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "82b9f94611623d42",
+      "prefix": "You are given two short facts from separate notes: (Note 1) The `prod-eu` cluster upgraded"
+    },
+    {
+      "idx": 98,
+      "shard": "b1_shard_00048.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "68481f11e5e4bc1f",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Let $"
+    },
+    {
+      "idx": 99,
+      "shard": "b1_shard_00049.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "0cb05db9b037c633",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Let $"
+    },
+    {
+      "idx": 100,
+      "shard": "b2_shard_00000.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "17455ca00b87ac83",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`minimal_diff`): Minimal-Diff & Anti-Overe"
+    },
+    {
+      "idx": 101,
+      "shard": "b2_shard_00001.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "ae974ef9fa832802",
+      "prefix": "Explain the difference between symmetric and asymmetric block quantization (e.g., Q8_0 vs "
+    },
+    {
+      "idx": 102,
+      "shard": "b2_shard_00002.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "cc05f0f95949de83",
+      "prefix": "Review this code from `inkarus/crates/threads/src/main.rs` as a strict Sheriff reviewer: i"
+    },
+    {
+      "idx": 104,
+      "shard": "b2_shard_00004.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "2149b712897f56e5",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Let $"
+    },
+    {
+      "idx": 105,
+      "shard": "b2_shard_00005.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "d45c3bfdb91ffd04",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. The e"
+    },
+    {
+      "idx": 106,
+      "shard": "b2_shard_00006.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "4b6b9b171b77f856",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Suzan"
+    },
+    {
+      "idx": 108,
+      "shard": "b2_shard_00008.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "cf4f0841f615aed0",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Compu"
+    },
+    {
+      "idx": 109,
+      "shard": "b2_shard_00009.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "6d1682cb9d98698f",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `e"
+    },
+    {
+      "idx": 110,
+      "shard": "b2_shard_00010.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "1ba52c69bc1f8f72",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Remmy"
+    },
+    {
+      "idx": 111,
+      "shard": "b2_shard_00011.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "bd078466dbf364a9",
+      "prefix": "Given two log excerpts: (Log A, 14:02) 'Feature flag `fast_verify_v2` enabled for 100% of "
+    },
+    {
+      "idx": 112,
+      "shard": "b2_shard_00012.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "132289dd32e4fdc5",
+      "prefix": "Audit this excerpt from `erisinky/src/persona.rs` for subtle edge cases, integer overflow,"
+    },
+    {
+      "idx": 113,
+      "shard": "b2_shard_00013.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "b55ce2023021ce1b",
+      "prefix": "Audit this excerpt from `erisinky/src/dspark.metal` for subtle edge cases, integer overflo"
+    },
+    {
+      "idx": 114,
+      "shard": "b2_shard_00014.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "6ed727e4b0916032",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. In th"
+    },
+    {
+      "idx": 115,
+      "shard": "b2_shard_00015.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "86da5e4c033f6d1f",
+      "prefix": "Compare SQLite WAL mode versus rollback journal mode: explain reader/writer concurrency, c"
+    },
+    {
+      "idx": 116,
+      "shard": "b2_shard_00016.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "740c06ed4957226c",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Find "
+    },
+    {
+      "idx": 118,
+      "shard": "b2_shard_00018.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "bb9b2738b0ea6bab",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`red_green_qa`): Red-Green Discriminating "
+    },
+    {
+      "idx": 119,
+      "shard": "b2_shard_00019.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "ebf8ff3ef9ef7125",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`state_ordering`): State, Concurrency & Or"
+    },
+    {
+      "idx": 120,
+      "shard": "b2_shard_00020.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "074be09636a9c89d",
+      "prefix": "Write a concise post-mortem template and fill it out for a fictional 18-minute production "
+    },
+    {
+      "idx": 121,
+      "shard": "b2_shard_00021.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "a6fcce919a90f874",
+      "prefix": "Write a short descriptive passage, about two paragraphs, set in a fishing village at dawn "
+    },
+    {
+      "idx": 124,
+      "shard": "b2_shard_00024.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "20a0b5745736fd42",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. If Ro"
+    },
+    {
+      "idx": 125,
+      "shard": "b2_shard_00025.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "18861f0d6e819920",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `i"
+    },
+    {
+      "idx": 126,
+      "shard": "b2_shard_00026.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "fd09541ba1cc65c1",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. What "
+    },
+    {
+      "idx": 127,
+      "shard": "b2_shard_00027.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "eee750f444f6b4e0",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Deter"
+    },
+    {
+      "idx": 128,
+      "shard": "b2_shard_00028.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "a39e657736a23b00",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`api_regression`): API & Backward-Compatib"
+    },
+    {
+      "idx": 129,
+      "shard": "b2_shard_00029.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "8e6a7389a08eff18",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 130,
+      "shard": "b2_shard_00030.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "a87fd3526a6ad9a3",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Let $"
+    },
+    {
+      "idx": 131,
+      "shard": "b2_shard_00031.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "02b1fcd93182ea3c",
+      "prefix": "Write a short, vivid two-paragraph scene set in a mountain train station at midnight durin"
+    },
+    {
+      "idx": 132,
+      "shard": "b2_shard_00032.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "d91b9650513f08f3",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. The c"
+    },
+    {
+      "idx": 133,
+      "shard": "b2_shard_00033.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "2aa6229d84721d34",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. The s"
+    },
+    {
+      "idx": 134,
+      "shard": "b2_shard_00034.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "b7f6f7bf2af6c61e",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 136,
+      "shard": "b2_shard_00036.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "5a23f632f1464280",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Given"
+    },
+    {
+      "idx": 137,
+      "shard": "b2_shard_00037.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "bfeef839db45f8cb",
+      "prefix": "Review this code from `erisinky/src/kv_share.rs` as a strict Sheriff reviewer: identify an"
+    },
+    {
+      "idx": 138,
+      "shard": "b2_shard_00038.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "557090dc394bc097",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 139,
+      "shard": "b2_shard_00039.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "53ca7ae4de194fe6",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 140,
+      "shard": "b2_shard_00040.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "3bb039eeb6e6a450",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. The s"
+    },
+    {
+      "idx": 141,
+      "shard": "b2_shard_00041.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "becdf894cc0cceed",
+      "prefix": "Audit this excerpt from `inkarus/crates/threads/src/connector.rs` for subtle edge cases, i"
+    },
+    {
+      "idx": 142,
+      "shard": "b2_shard_00042.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "b31e6bc48c3830cd",
+      "prefix": "Explain the difference between TCP congestion control algorithms CUBIC and BBR in clear en"
+    },
+    {
+      "idx": 145,
+      "shard": "b2_shard_00045.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "f22db963a30d20a6",
+      "prefix": "Compare `mmap`-backed weight loading versus explicit `read()` into heap buffers on macOS f"
+    },
+    {
+      "idx": 147,
+      "shard": "b2_shard_00047.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "e73639459539640d",
+      "prefix": "Review this code from `inkarus/docs/porting.md` as a strict Sheriff reviewer: identify any"
+    },
+    {
+      "idx": 148,
+      "shard": "b2_shard_00048.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "0f0715d0a823912f",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`minimal_diff`): Minimal-Diff & Anti-Overe"
+    },
+    {
+      "idx": 149,
+      "shard": "b2_shard_00049.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "c6e913e7a0f5eb82",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. In qu"
+    },
+    {
+      "idx": 150,
+      "shard": "b3_shard_00000.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "c3437624d63498f8",
+      "prefix": "Review this code from `erisinky/src/ws_calib.rs` as a strict Sheriff reviewer: identify an"
+    },
+    {
+      "idx": 151,
+      "shard": "b3_shard_00001.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "a12b46b4570af5b5",
+      "prefix": "Write a short executive summary comparing three caching strategies (write-through, write-b"
+    },
+    {
+      "idx": 153,
+      "shard": "b3_shard_00003.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "8c6a193ec30fd048",
+      "prefix": "Audit this excerpt from `erisinky/src/mechinterp.rs` for subtle edge cases, integer overfl"
+    },
+    {
+      "idx": 155,
+      "shard": "b3_shard_00005.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "319658587b79d39c",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`edge_boundary`): Boundary & Degenerate-In"
+    },
+    {
+      "idx": 156,
+      "shard": "b3_shard_00006.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "9a138032121e34c1",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. In ho"
+    },
+    {
+      "idx": 157,
+      "shard": "b3_shard_00007.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "642d8a41b65eb3ca",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. The p"
+    },
+    {
+      "idx": 158,
+      "shard": "b3_shard_00008.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "4d8aa23a2901269b",
+      "prefix": "Review this code from `inkarus/crates/engine-inkling/src/lib.rs` as a strict Sheriff revie"
+    },
+    {
+      "idx": 161,
+      "shard": "b3_shard_00011.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "7248997634964402",
+      "prefix": "Audit this excerpt from `inkarus/crates/proto/src/lib.rs` for subtle edge cases, integer o"
+    },
+    {
+      "idx": 162,
+      "shard": "b3_shard_00012.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "728f8638bea3c6bb",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`state_ordering`): State, Concurrency & Or"
+    },
+    {
+      "idx": 163,
+      "shard": "b3_shard_00013.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "0a9ec0997c45f9df",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `i"
+    },
+    {
+      "idx": 164,
+      "shard": "b3_shard_00014.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "33052bc16bf9cbbb",
+      "prefix": "Explain the mechanics of speculative decoding (draft-then-verify with rejection sampling) "
+    },
+    {
+      "idx": 166,
+      "shard": "b3_shard_00016.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "7d3daac5f78aba4f",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. The e"
+    },
+    {
+      "idx": 167,
+      "shard": "b3_shard_00017.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "3558df08a8b9e595",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. What "
+    },
+    {
+      "idx": 168,
+      "shard": "b3_shard_00018.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "59956aab278bbe31",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Let $"
+    },
+    {
+      "idx": 169,
+      "shard": "b3_shard_00019.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "603fd838f76ce75e",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `i"
+    },
+    {
+      "idx": 172,
+      "shard": "b3_shard_00022.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "d5290fbcc319f40a",
+      "prefix": "Audit this excerpt from `erisinky/src/engine.rs` for subtle edge cases, integer overflow, "
+    },
+    {
+      "idx": 173,
+      "shard": "b3_shard_00023.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "7d5533241d027c8e",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `e"
+    },
+    {
+      "idx": 175,
+      "shard": "b3_shard_00025.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "d7bf77b3d3d6b927",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`state_ordering`): State, Concurrency & Or"
+    },
+    {
+      "idx": 176,
+      "shard": "b3_shard_00026.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "dde2405f3279ce5b",
+      "prefix": "Explain how rotary position embeddings (RoPE) encode relative distance versus NoPE (no pos"
+    },
+    {
+      "idx": 177,
+      "shard": "b3_shard_00027.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "01910f642c388d0d",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`red_green_qa`): Red-Green Discriminating "
+    },
+    {
+      "idx": 178,
+      "shard": "b3_shard_00028.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "21316439d7b5613a",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `i"
+    },
+    {
+      "idx": 179,
+      "shard": "b3_shard_00029.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "55461a0d098946ed",
+      "prefix": "Review this code from `erisinky/src/multistream.metal` as a strict Sheriff reviewer: ident"
+    },
+    {
+      "idx": 183,
+      "shard": "b3_shard_00033.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "b3936082ad8e5ef8",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `i"
+    },
+    {
+      "idx": 184,
+      "shard": "b3_shard_00034.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "9eafb5a4ed317ae7",
+      "prefix": "Write a clear explanation of how SSH agent forwarding works, why it can be risky on untrus"
+    },
+    {
+      "idx": 185,
+      "shard": "b3_shard_00035.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "e060978928041627",
+      "prefix": "Write a Rust function fn parse_duration(s: &str) -> Result<std::time::Duration, String> th"
+    },
+    {
+      "idx": 186,
+      "shard": "b3_shard_00036.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "e882b58a82e481c2",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. A reg"
+    },
+    {
+      "idx": 187,
+      "shard": "b3_shard_00037.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "4992f9d7d5212abb",
+      "prefix": "Audit this excerpt from `inkarus/crates/tui/src/app.rs` for subtle edge cases, integer ove"
+    },
+    {
+      "idx": 188,
+      "shard": "b3_shard_00038.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "4356996cbcae2ca0",
+      "prefix": "Review this code from `inkarus/crates/headless/src/run.rs` as a strict Sheriff reviewer: i"
+    },
+    {
+      "idx": 189,
+      "shard": "b3_shard_00039.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "5caa96bb17d151e4",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Find "
+    },
+    {
+      "idx": 191,
+      "shard": "b3_shard_00041.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "065da89f67d2f14d",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`state_ordering`): State, Concurrency & Or"
+    },
+    {
+      "idx": 193,
+      "shard": "b3_shard_00043.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "b0ad64fbf870528f",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. If $t"
+    },
+    {
+      "idx": 194,
+      "shard": "b3_shard_00044.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "74da40813d3b097a",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`state_ordering`): State, Concurrency & Or"
+    },
+    {
+      "idx": 198,
+      "shard": "b3_shard_00048.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "b9b13038837d4d02",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 201,
+      "shard": "b4_shard_00001.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "cf5a6f3a1db882f5",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `e"
+    },
+    {
+      "idx": 202,
+      "shard": "b4_shard_00002.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "6afe174555fee627",
+      "prefix": "Audit this excerpt from `inkarus/docs/design.md` for subtle edge cases, integer overflow, "
+    },
+    {
+      "idx": 203,
+      "shard": "b4_shard_00003.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "0eec2f632656ff28",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 205,
+      "shard": "b4_shard_00005.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "47ccb0c53dc8aa61",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. A str"
+    },
+    {
+      "idx": 206,
+      "shard": "b4_shard_00006.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "53107a3fb8f4d924",
+      "prefix": "Review this code from `erisinky/src/session.rs` as a strict Sheriff reviewer: identify any"
+    },
+    {
+      "idx": 208,
+      "shard": "b4_shard_00008.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "1beb0a6999a314c8",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Find "
+    },
+    {
+      "idx": 211,
+      "shard": "b4_shard_00011.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "3272208b13d49291",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. In re"
+    },
+    {
+      "idx": 213,
+      "shard": "b4_shard_00013.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "7eeed42aa7d648c7",
+      "prefix": "Review this code from `inkarus/crates/engine-inkling/src/zrk_dir.rs` as a strict Sheriff r"
+    },
+    {
+      "idx": 215,
+      "shard": "b4_shard_00015.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "4f08b08cb7ebcd22",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. A mat"
+    },
+    {
+      "idx": 216,
+      "shard": "b4_shard_00016.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "180ac8b51962764b",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `i"
+    },
+    {
+      "idx": 217,
+      "shard": "b4_shard_00017.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "cbc0f7bc7182e5db",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. When "
+    },
+    {
+      "idx": 218,
+      "shard": "b4_shard_00018.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "ba4508b1cac7c579",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Deter"
+    },
+    {
+      "idx": 220,
+      "shard": "b4_shard_00020.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "c25ecedb355e3f0f",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `e"
+    },
+    {
+      "idx": 222,
+      "shard": "b4_shard_00022.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "00acd75ed1660f37",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Consi"
+    },
+    {
+      "idx": 223,
+      "shard": "b4_shard_00023.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "29623d1106cfd129",
+      "prefix": "Summarize three classic causes of catastrophic forgetting during continual fine-tuning of "
+    },
+    {
+      "idx": 224,
+      "shard": "b4_shard_00024.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "a0abe4f71b62fc64",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Deter"
+    },
+    {
+      "idx": 225,
+      "shard": "b4_shard_00025.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "283efaf7939c2a89",
+      "prefix": "Audit this excerpt from `erisinky/src/batch_opt.metal` for subtle edge cases, integer over"
+    },
+    {
+      "idx": 226,
+      "shard": "b4_shard_00026.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "2d9f2f81cdf272e8",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. In th"
+    },
+    {
+      "idx": 227,
+      "shard": "b4_shard_00027.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "7dd75d9b014a39b2",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. There"
+    },
+    {
+      "idx": 231,
+      "shard": "b4_shard_00031.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "cad60cbff6fea228",
+      "prefix": "A train leaves city A at 9:00 at 80 km/h and a second train leaves city B, 340 km away, at"
+    },
+    {
+      "idx": 232,
+      "shard": "b4_shard_00032.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "9f2645f43654946a",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. How m"
+    },
+    {
+      "idx": 233,
+      "shard": "b4_shard_00033.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "c242920e18912f45",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. An eq"
+    },
+    {
+      "idx": 235,
+      "shard": "b4_shard_00035.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "11a125e8aaa266fd",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `i"
+    },
+    {
+      "idx": 236,
+      "shard": "b4_shard_00036.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "5ad161de2e031a09",
+      "prefix": "Explain how Raft leader election prevents split-brain networks during a symmetric network "
+    },
+    {
+      "idx": 237,
+      "shard": "b4_shard_00037.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "a92c3f58214aa64c",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 238,
+      "shard": "b4_shard_00038.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "7b1ee5cc5877f79f",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 239,
+      "shard": "b4_shard_00039.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "9fca31bef6e8d851",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `i"
+    },
+    {
+      "idx": 240,
+      "shard": "b4_shard_00040.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "a08a6b9bb50be2de",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Find "
+    },
+    {
+      "idx": 241,
+      "shard": "b4_shard_00041.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "ff359caaf2b8332b",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Find "
+    },
+    {
+      "idx": 242,
+      "shard": "b4_shard_00042.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "e9a3c2a9833b2b7a",
+      "prefix": "Explain why B-tree write amplification happens on SSDs and how LSM-trees trade read amplif"
+    },
+    {
+      "idx": 243,
+      "shard": "b4_shard_00043.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "492d6b714c1c064d",
+      "prefix": "Review this code from `inkarus/crates/session/src/lib.rs` as a strict Sheriff reviewer: id"
+    },
+    {
+      "idx": 244,
+      "shard": "b4_shard_00044.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "137ec9884c66c8e3",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Ten t"
+    },
+    {
+      "idx": 246,
+      "shard": "b4_shard_00046.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "f5d6446694ebe0f5",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 247,
+      "shard": "b4_shard_00047.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "b94ae8d46eb4b092",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. A bic"
+    },
+    {
+      "idx": 248,
+      "shard": "b4_shard_00048.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "67a96039ee3d421e",
+      "prefix": "Review this code from `inkarus/crates/kernel/src/perms.rs` as a strict Sheriff reviewer: i"
+    },
+    {
+      "idx": 249,
+      "shard": "b4_shard_00049.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "4a171329641d1e29",
+      "prefix": "Review this code from `erisinky/src/api.rs` as a strict Sheriff reviewer: identify any hid"
+    },
+    {
+      "idx": 250,
+      "shard": "b5_shard_00000.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "dd6b1897f57196cc",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. A $90"
+    },
+    {
+      "idx": 251,
+      "shard": "b5_shard_00001.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "406a9297a1e3440d",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. If $a"
+    },
+    {
+      "idx": 252,
+      "shard": "b5_shard_00002.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "2bb0267794ed0138",
+      "prefix": "Audit this excerpt from `inkarus/crates/tui/src/md.rs` for subtle edge cases, integer over"
+    },
+    {
+      "idx": 253,
+      "shard": "b5_shard_00003.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "9536178ecd323449",
+      "prefix": "Explain how UTF-8 variable-length encoding preserves ASCII compatibility and self-synchron"
+    },
+    {
+      "idx": 254,
+      "shard": "b5_shard_00004.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "2a866bca5c1c3b80",
+      "prefix": "Audit this excerpt from `erisinky/src/batch.rs` for subtle edge cases, integer overflow, b"
+    },
+    {
+      "idx": 255,
+      "shard": "b5_shard_00005.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "89a943444efa3d90",
+      "prefix": "Audit this excerpt from `erisinky/src/models.rs` for subtle edge cases, integer overflow, "
+    },
+    {
+      "idx": 256,
+      "shard": "b5_shard_00006.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "29e21179208654d2",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. If $n"
+    },
+    {
+      "idx": 257,
+      "shard": "b5_shard_00007.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "11f4e97ea17f53df",
+      "prefix": "Review this code from `inkarus/crates/tui/src/ui.rs` as a strict Sheriff reviewer: identif"
+    },
+    {
+      "idx": 258,
+      "shard": "b5_shard_00008.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "6888be77659c0c0b",
+      "prefix": "Summarize the causes of the 1929 stock market crash and the policy mistakes that deepened "
+    },
+    {
+      "idx": 259,
+      "shard": "b5_shard_00009.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "29dbf41c28bd5bbb",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Let $"
+    },
+    {
+      "idx": 260,
+      "shard": "b5_shard_00010.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "fbc2a889812d9c59",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`edge_boundary`): Boundary & Degenerate-In"
+    },
+    {
+      "idx": 261,
+      "shard": "b5_shard_00011.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "9c08f691f4ff45aa",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Compu"
+    },
+    {
+      "idx": 262,
+      "shard": "b5_shard_00012.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "cac26d06d7393759",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Suppo"
+    },
+    {
+      "idx": 263,
+      "shard": "b5_shard_00013.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "afd3c4089b7af2d5",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 265,
+      "shard": "b5_shard_00015.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "cc2cc7c0a2edce7b",
+      "prefix": "Write a concise troubleshooting checklist for diagnosing high memory bandwidth saturation "
+    },
+    {
+      "idx": 267,
+      "shard": "b5_shard_00017.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "fc4c01df35d91a55",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 268,
+      "shard": "b5_shard_00018.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "58f47b439a8e955a",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 269,
+      "shard": "b5_shard_00019.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "107474ad9d731493",
+      "prefix": "Review this code from `erisinky/src/kernels.metal` as a strict Sheriff reviewer: identify "
+    },
+    {
+      "idx": 271,
+      "shard": "b5_shard_00021.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "7b5f2cc4d5a3b51e",
+      "prefix": "Audit this excerpt from `inkarus/crates/engine-inkling/src/adapters.rs` for subtle edge ca"
+    },
+    {
+      "idx": 272,
+      "shard": "b5_shard_00022.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "33758d02c9865389",
+      "prefix": "Summarize the key differences between Apple Silicon unified memory architecture and discre"
+    },
+    {
+      "idx": 273,
+      "shard": "b5_shard_00023.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "5cd6da8e48b829f8",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Conve"
+    },
+    {
+      "idx": 274,
+      "shard": "b5_shard_00024.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "f2fc109b1a75c2ed",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Simpl"
+    },
+    {
+      "idx": 275,
+      "shard": "b5_shard_00025.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "1087bda315e44ef6",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 277,
+      "shard": "b5_shard_00027.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "e04dd876c825e32a",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`edge_boundary`): Boundary & Degenerate-In"
+    },
+    {
+      "idx": 278,
+      "shard": "b5_shard_00028.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "f626b49b6ce9986f",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`api_regression`): API & Backward-Compatib"
+    },
+    {
+      "idx": 279,
+      "shard": "b5_shard_00029.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "01d6d3330352bcc7",
+      "prefix": "Review this code from `inkarus/crates/kernel/src/context.rs` as a strict Sheriff reviewer:"
+    },
+    {
+      "idx": 280,
+      "shard": "b5_shard_00030.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "c15507705eade6c3",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Two n"
+    },
+    {
+      "idx": 282,
+      "shard": "b5_shard_00032.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "10c663a994646e16",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 283,
+      "shard": "b5_shard_00033.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "09155e3cf76dc57e",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Find "
+    },
+    {
+      "idx": 284,
+      "shard": "b5_shard_00034.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "e683ac9ed83034e9",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Solve"
+    },
+    {
+      "idx": 285,
+      "shard": "b5_shard_00035.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "533e8d3f165b0b66",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. A pol"
+    },
+    {
+      "idx": 286,
+      "shard": "b5_shard_00036.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "92c38bfa42261baa",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `e"
+    },
+    {
+      "idx": 287,
+      "shard": "b5_shard_00037.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "4d4eace109d85c48",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Find "
+    },
+    {
+      "idx": 289,
+      "shard": "b5_shard_00039.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "83f34f4df1dfb04b",
+      "prefix": "Given two separate notes: (Note A) 'The nightly backup script runs at 02:00 UTC and locks "
+    },
+    {
+      "idx": 290,
+      "shard": "b5_shard_00040.pt",
+      "regime": "general",
+      "regime_id": 3,
+      "prompt_sha256": "1170f5002f3428d5",
+      "prefix": "Explain how a Bloom filter works, derive the approximate false-positive probability formul"
+    },
+    {
+      "idx": 291,
+      "shard": "b5_shard_00041.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "d3dfea43bc7d8595",
+      "prefix": "Audit this excerpt from `inkarus/crates/tui/src/session.rs` for subtle edge cases, integer"
+    },
+    {
+      "idx": 293,
+      "shard": "b5_shard_00043.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "5cee646fa7f1c567",
+      "prefix": "You are an Adversarial Red-Green Code Reviewer (`red_green_qa`): Red-Green Discriminating "
+    },
+    {
+      "idx": 295,
+      "shard": "b5_shard_00045.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "0237a1ccb372719e",
+      "prefix": "Review this code from `inkarus/crates/tui/src/tree.rs` as a strict Sheriff reviewer: ident"
+    },
+    {
+      "idx": 296,
+      "shard": "b5_shard_00046.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "1dc9ee8406b73957",
+      "prefix": "Explain the data layout, memory access pattern, and key invariants in this excerpt from `i"
+    },
+    {
+      "idx": 297,
+      "shard": "b5_shard_00047.pt",
+      "regime": "code_swe",
+      "regime_id": 1,
+      "prompt_sha256": "4d9229007704abd3",
+      "prefix": "Write a concise architectural summary and a clean Rust/Python test harness covering the ma"
+    },
+    {
+      "idx": 298,
+      "shard": "b5_shard_00048.pt",
+      "regime": "math",
+      "regime_id": 0,
+      "prompt_sha256": "4b84b20dfd8cbc12",
+      "prefix": "Solve the following math problem step by step and put your final answer in \\boxed{}. Find "
+    }
+  ]
+}
