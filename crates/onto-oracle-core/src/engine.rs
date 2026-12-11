@@ -6513,18 +6513,45 @@ pub fn cmd_dsl_with_source(
                     }
                     .to_string();
                     let inside = rhs[lp + 1..rp].trim();
-                    // Split `"value"[, anchor[, "match"]]`
+                    // Split `"value"[, anchor[, "match"]]` using an escape-aware quote scanner so `\"` inside descriptions never breaks anchors!
                     let (val, anc, msub) = if let Some(s) = inside.strip_prefix('"') {
-                        if let Some(endq) = s.find('"') {
-                            let v = s[..endq].to_string();
-                            let after = s[endq + 1..].trim().trim_start_matches(',').trim();
-                            if let Some((a_part, m_part)) = after.split_once(',') {
-                                (v, a_part.trim().to_string(), m_part.trim().trim_matches('"').to_string())
+                        let mut escaped = false;
+                        let mut endq = None;
+                        let mut unescaped = String::new();
+                        for (idx, ch) in s.char_indices() {
+                            if escaped {
+                                match ch {
+                                    '"' | '\\' => unescaped.push(ch),
+                                    'n' => unescaped.push('\n'),
+                                    't' => unescaped.push('\t'),
+                                    other => {
+                                        unescaped.push('\\');
+                                        unescaped.push(other);
+                                    }
+                                }
+                                escaped = false;
+                            } else if ch == '\\' {
+                                escaped = true;
+                            } else if ch == '"' {
+                                endq = Some(idx);
+                                break;
                             } else {
-                                (v, after.to_string(), String::new())
+                                unescaped.push(ch);
+                            }
+                        }
+                        if let Some(endq) = endq {
+                            let after = s[endq + 1..].trim();
+                            if !after.is_empty() && !after.starts_with(',') {
+                                return Err(format!("could not parse DSL statement (expected ',' after quoted value): {t}"));
+                            }
+                            let after = after.trim_start_matches(',').trim();
+                            if let Some((a_part, m_part)) = after.split_once(',') {
+                                (unescaped, a_part.trim().to_string(), m_part.trim().trim_matches('"').to_string())
+                            } else {
+                                (unescaped, after.to_string(), String::new())
                             }
                         } else {
-                            (inside.trim_matches('"').to_string(), String::new(), String::new())
+                            return Err(format!("could not parse DSL statement (unterminated string): {t}"));
                         }
                     } else if let Some((v, a)) = inside.rsplit_once(',') {
                         (v.trim().to_string(), a.trim().to_string(), String::new())
