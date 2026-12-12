@@ -101,18 +101,7 @@ impl Date {
     }
 }
 
-pub fn is_leap(y: i32) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
-}
-
-pub fn days_in_month(y: i32, m: u32) -> u32 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => if is_leap(y) { 29 } else { 28 },
-        _ => 30,
-    }
-}
+pub use crate::scalars::{days_in_month, is_leap_year as is_leap};
 
 fn parse_weekday(s: &str) -> Option<u32> {
     let l = s.to_lowercase();

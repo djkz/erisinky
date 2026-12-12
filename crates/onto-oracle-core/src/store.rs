@@ -206,29 +206,69 @@ impl OntologyGraph {
     /// Fail-closed vault loader (P0-10): genuine `NotFound` returns an empty graph; any I/O failure or malformed
     /// record returns an explicit `Err` with line number so partial/corrupted state is never silently overwritten.
     pub fn load_strict(path: &Path) -> Result<Self, String> {
-        let mut g = Self::default();
         let txt = match fs::read_to_string(path) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(g),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(format!("read vault {}: {e}", path.display())),
         };
+        Self::parse(path, &txt)
+    }
+
+    fn checked_body<'a>(path: &Path, txt: &'a str) -> Result<&'a str, String> {
+        let malformed = |reason: &str| format!("malformed vault {}: {reason}", path.display());
+        if txt.trim().is_empty() {
+            return Err(malformed("empty file"));
+        }
+        // A checksum detects truncation and accidental edits, never authenticates a writer.
+        // Unversioned vaults remain readable, with the same strict record and trust checks.
+        let txt = if let Some(rest) = txt.strip_prefix("V1\t") {
+            let (sum, body) = rest.split_once('\n').ok_or_else(|| malformed("missing checksum"))?;
+            if !body.ends_with('\n') && !body.is_empty() || sum != crate::engine::fingerprint(body) {
+                return Err(malformed("checksum mismatch"));
+            }
+            body
+        } else {
+            txt
+        };
+        Ok(txt)
+    }
+
+    /// A long-lived mounted Oracle may still have a good in-memory copy after disk damage.
+    /// Recheck the current file under the writer lock before replacing it. A V1 body needs
+    /// just a checksum pass. Legacy records have no checksum, so validate them individually.
+    pub(crate) fn check_before_replace(path: &Path) -> Result<(), String> {
+        match fs::read_to_string(path) {
+            Ok(txt) if txt.starts_with("V1\t") => Self::checked_body(path, &txt).map(|_| ()),
+            Ok(txt) => Self::parse(path, &txt).map(|_| ()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("inspect vault {}: {e}", path.display())),
+        }
+    }
+
+    pub(crate) fn parse(path: &Path, txt: &str) -> Result<Self, String> {
+        let mut g = Self::default();
+        let malformed = |reason: &str| format!("malformed vault {}: {reason}", path.display());
+        let txt = Self::checked_body(path, txt)?;
         for (idx, line) in txt.lines().enumerate() {
             let line_no = idx + 1;
             if line.trim().is_empty() {
                 continue;
             }
             let parts: Vec<&str> = line.split('\t').collect();
+            let bad = |why: &str| malformed(&format!("line {line_no}: {why}"));
             match parts.first().copied() {
-                Some("A") if parts.len() >= 5 => {
+                Some("A") if parts.len() == 5 => {
                     let a = Anchor {
                         id: unesc(parts[1]),
                         raw_date: unesc(parts[2]),
                         iso_date: unesc(parts[3]),
                         path: unesc(parts[4]),
                     };
-                    g.anchors.insert(a.id.clone(), a);
+                    if g.anchors.insert(a.id.clone(), a).is_some() {
+                        return Err(bad("duplicate anchor"));
+                    }
                 }
-                Some("N") if parts.len() >= 8 => {
+                Some("N") if matches!(parts.len(), 8 | 9) => {
                     let n = Node {
                         id: unesc(parts[1]),
                         kind: unesc(parts[2]),
@@ -239,16 +279,27 @@ impl OntologyGraph {
                         proof: unesc(parts[7]),
                         hash: if parts.len() >= 9 { unesc(parts[8]) } else { String::new() },
                     };
-                    g.nodes.insert(n.id.clone(), n);
+                    // No certificate importer/replay exists. Only the trusted in-process
+                    // caller can supply certified nodes. A serialized label proves nothing.
+                    if n.status == "CERTIFIED" {
+                        return Err(bad("untrusted CERTIFIED status"));
+                    }
+                    if n.status == "ANCHORED_LINE" && (n.hash.is_empty() || n.anchor.is_empty()) {
+                        return Err(bad("line anchor missing fingerprint or location"));
+                    }
+                    if g.nodes.insert(n.id.clone(), n).is_some() {
+                        return Err(bad("duplicate node"));
+                    }
                 }
-                Some("E") if parts.len() >= 6 => {
+                Some("E") if matches!(parts.len(), 6 | 7) => {
                     let src = unesc(parts[1]);
                     let rel = unesc(parts[2]);
                     let dst = unesc(parts[3]);
                     let raw_code = match parts.get(6).copied() {
                         Some("1") => true,
                         Some("0") => false,
-                        _ => {
+                        Some(_) => return Err(bad("invalid edge origin")),
+                        None => {
                             matches!(rel.as_str(), "calls" | "imports" | "async_boundary")
                                 && (src.starts_with("sym:") || src.starts_with("file:"))
                         }
@@ -262,7 +313,7 @@ impl OntologyGraph {
                         raw_code,
                     });
                 }
-                Some("S") if parts.len() >= 3 => {
+                Some("S") if parts.len() == 3 => {
                     let hits = parts[2].parse::<usize>().map_err(|_| {
                         format!("malformed vault {} line {}: invalid search hit count '{}'", path.display(), line_no, parts[2])
                     })?;
@@ -271,8 +322,13 @@ impl OntologyGraph {
                         hits,
                     });
                 }
-                Some("M") if parts.len() >= 3 => {
-                    g.meta.insert(unesc(parts[1]), unesc(parts[2]));
+                Some("M") if parts.len() == 3 => {
+                    if parts[1] == "workspace_revision" && parts[2].parse::<u64>().is_err() {
+                        return Err(bad("invalid revision"));
+                    }
+                    if g.meta.insert(unesc(parts[1]), unesc(parts[2])).is_some() {
+                        return Err(bad("duplicate metadata"));
+                    }
                 }
                 other => {
                     return Err(format!(
@@ -306,6 +362,9 @@ impl OntologyGraph {
             ));
         }
         for n in self.nodes.values() {
+            if n.status == "CERTIFIED" {
+                return Err("cannot persist CERTIFIED without replayable evidence".into());
+            }
             out.push_str(&format!(
                 "N\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 esc(&n.id),
@@ -335,6 +394,7 @@ impl OntologyGraph {
         for (k, v) in &self.meta {
             out.push_str(&format!("M\t{}\t{}\n", esc(k), esc(v)));
         }
+        let header = format!("V1\t{}\n", crate::engine::fingerprint(&out));
         let pid = std::process::id();
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
@@ -352,7 +412,7 @@ impl OntologyGraph {
             opts.mode(0o600);
         }
         let mut f = opts.open(&tmp).map_err(|e| format!("create tmp {}: {e}", tmp.display()))?;
-        if let Err(e) = f.write_all(out.as_bytes()).and_then(|_| f.sync_all()) {
+        if let Err(e) = f.write_all(header.as_bytes()).and_then(|_| f.write_all(out.as_bytes())).and_then(|_| f.sync_all()) {
             let _ = fs::remove_file(&tmp);
             return Err(format!("write/sync tmp {}: {e}", tmp.display()));
         }

@@ -28,7 +28,7 @@ fn read_anchor_text(a: &Anchor, source: Option<&dyn SourceView>) -> Option<Strin
 
 fn usage() {
     eprintln!(
-        "onto-oracle v0.12.1 — Dual-Profile Semantic-Ontology & Honest Proof Engine\n\n\
+        "onto-oracle v0.12.2 — Dual-Profile Semantic-Ontology & Honest Proof Engine\n\n\
 PROFILES:\n\
   onto-oracle [--state|-s <file>] <cmd> ...            Simple Coding & Memory (lean 4-verb: init/ask/note/check)\n\
   onto-oracle --research [--state|-s <file>] <cmd> ... Advanced Research (or `onto-research`: hardware/kernel axioms, candidates, theorems, refute, dead-kernel surfacing, idle-GPU guard)\n\n\
@@ -37,6 +37,7 @@ LEAN 4-VERB API (default Coding & Memory profile):\n\
   ask <query_or_target> [--budget N] [--word] [--case]\n\
                                    Auto-route: file/symbol -> <600t worker packet + blast; memory -> `--user-only` search; `status` / `plan` / `assumptions` / `diff` / `checklist` / `locks` / `unused` / `research`\n\
   note <dsl_or_stdin>              Record grounded facts/constraints/assumptions/bugs/edits/edges (Research: axiom/candidate/theorem) via inline DSL\n\
+  check --falsify [--json]         Run isolated negative controls (no workspace verdict)\n\
   check [--cmd \"<shell>\"] [--id <name>] [--expect-red] [--refute <node>] [--idle-gpu] [--mutate <file>] [--reprove] [--repo <dir>]\n\
                                    Run/re-run proofs, refute dead candidates, or run boundary mutator; auto-rescan disk and print Verification Receipt\n\n\
 ADVANCED / PLUMBING COMMANDS:\n\
@@ -93,8 +94,12 @@ ADVANCED / PLUMBING COMMANDS:\n\
 }
 
 fn fnv1a_12(s: &str) -> String {
+    fingerprint(s.trim())
+}
+
+pub(crate) fn fingerprint(s: &str) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
-    for b in s.trim().as_bytes() {
+    for b in s.as_bytes() {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
@@ -292,7 +297,7 @@ fn json_esc(s: &str) -> String {
     out
 }
 
-fn json_str_arr(items: &[String]) -> String {
+pub(crate) fn json_str_arr(items: &[String]) -> String {
     let mut out = String::from("[");
     for (i, s) in items.iter().enumerate() {
         if i > 0 { out.push(','); }
@@ -359,7 +364,7 @@ pub fn format_receipt_json(g: &OntologyGraph, r: &ReceiptReport, relocated: usiz
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     format!(
-        "{{\"schema_version\":1,\"oracle_version\":\"0.12.1\",\"receipt_id\":{},\"revision\":{},\"verdict\":{},\"tainted\":{},\"relocated\":{},\"stale\":{},\"taints\":{},\"unknown_surfaces\":{},\"trust_items\":{},\"counts\":{{\"anchors\":{},\"symbols\":{},\"sync_sites\":{},\"working\":{},\"certified\":{},\"tested_dynamic\":{},\"stale\":{},\"open_assumptions\":{},\"open_mutants\":{},\"proofs\":{}}},\"obligations\":{}}}",
+        "{{\"schema_version\":1,\"oracle_version\":\"0.12.2\",\"receipt_id\":{},\"revision\":{},\"verdict\":{},\"tainted\":{},\"relocated\":{},\"stale\":{},\"taints\":{},\"unknown_surfaces\":{},\"trust_items\":{},\"scope\":{},\"tcb\":{},\"counts\":{{\"anchors\":{},\"symbols\":{},\"sync_sites\":{},\"working\":{},\"certified\":{},\"tested_dynamic\":{},\"stale\":{},\"open_assumptions\":{},\"open_mutants\":{},\"proofs\":{}}},\"obligations\":{}}}",
         json_esc(&r.receipt_hash),
         revision,
         json_esc(&r.verdict),
@@ -369,6 +374,8 @@ pub fn format_receipt_json(g: &OntologyGraph, r: &ReceiptReport, relocated: usiz
         json_str_arr(&r.taints),
         json_str_arr(&r.unknowns),
         json_str_arr(&r.trust_items),
+        crate::audit::SCOPE_JSON,
+        crate::audit::TCB_JSON,
         g.anchors.len(),
         syms,
         syncs,
@@ -399,7 +406,7 @@ fn cmd_draft(g: &OntologyGraph, target: Option<&str>) {
         println!("# onto-oracle draft: no matching indexed anchors (run `onto-oracle init <repo>` first)");
         return;
     }
-    println!("# onto-oracle v0.12.1 pre-anchored DSL draft (pipe edited output to `onto-oracle note -`)");
+    println!("# onto-oracle v0.12.2 pre-anchored DSL draft (pipe edited output to `onto-oracle note -`)");
     for a in anchors {
         let stem: String = Path::new(&a.id)
             .file_stem()
@@ -508,7 +515,7 @@ pub fn refresh_working_anchors_with_source(g: &mut OntologyGraph, source: Option
         let Some(anc) = resolve_anchor(g, &base_aid).cloned() else {
             if let Some(n) = g.nodes.get_mut(&nid) {
                 if cur_status != "STALE" && cur_status != "STALE_PROOF" {
-                    n.status = if matches!(cur_status.as_str(), "PROVED" | "TESTED_DYNAMIC" | "CERTIFIED") {
+                    n.status = if matches!(cur_status.as_str(), "PROVED" | "TESTED_DYNAMIC" | "CERTIFIED" | "STALE_PROOF") {
                         "STALE_PROOF".into()
                     } else {
                         "STALE".into()
@@ -520,7 +527,7 @@ pub fn refresh_working_anchors_with_source(g: &mut OntologyGraph, source: Option
         };
         let Some((txt, base_lno)) = read_anchor_slice_with_source(&anc, source) else {
             if let Some(n) = g.nodes.get_mut(&nid) {
-                n.status = if matches!(cur_status.as_str(), "PROVED" | "TESTED_DYNAMIC" | "CERTIFIED") { "STALE_PROOF".into() } else { "STALE".into() };
+                n.status = if matches!(cur_status.as_str(), "PROVED" | "TESTED_DYNAMIC" | "CERTIFIED" | "STALE_PROOF") { "STALE_PROOF".into() } else { "STALE".into() };
                 staled += 1;
             }
             continue;
@@ -529,7 +536,7 @@ pub fn refresh_working_anchors_with_source(g: &mut OntologyGraph, source: Option
         if start_lno < base_lno || end_lno < base_lno || lines.is_empty() {
             if let Some(n) = g.nodes.get_mut(&nid) {
                 if cur_status != "STALE" && cur_status != "STALE_PROOF" {
-                    n.status = if matches!(cur_status.as_str(), "PROVED" | "TESTED_DYNAMIC" | "CERTIFIED") { "STALE_PROOF".into() } else { "STALE".into() };
+                    n.status = if matches!(cur_status.as_str(), "PROVED" | "TESTED_DYNAMIC" | "CERTIFIED" | "STALE_PROOF") { "STALE_PROOF".into() } else { "STALE".into() };
                 }
                 staled += 1;
             }
@@ -554,7 +561,7 @@ pub fn refresh_working_anchors_with_source(g: &mut OntologyGraph, source: Option
         }
         // Search within ±120 lines (strictly within this anchor's slice!): prefer unique 3-line context match, else unique 1-line match; >1 match => AMBIGUOUS_RELOC!
         let lo = idx.saturating_sub(120);
-        let hi = (idx + 120).min(lines.len().saturating_sub(1));
+        let hi = idx.saturating_add(120).min(lines.len().saturating_sub(1));
         let mut exact3_hits = Vec::new();
         let mut line1_hits = Vec::new();
         for j in lo..=hi {
@@ -583,7 +590,7 @@ pub fn refresh_working_anchors_with_source(g: &mut OntologyGraph, source: Option
             }
         } else if let Some(n) = g.nodes.get_mut(&nid) {
             if cur_status != "STALE" && cur_status != "STALE_PROOF" {
-                n.status = if matches!(cur_status.as_str(), "PROVED" | "TESTED_DYNAMIC" | "CERTIFIED") { "STALE_PROOF".into() } else { "STALE".into() };
+                n.status = if matches!(cur_status.as_str(), "PROVED" | "TESTED_DYNAMIC" | "CERTIFIED" | "STALE_PROOF") { "STALE_PROOF".into() } else { "STALE".into() };
             }
             staled += 1;
         }
@@ -1425,10 +1432,12 @@ fn ingest_code_entries(
         let mut cpp_scopes: Vec<(String, bool, i32)> = Vec::new();
         let mut cpp_pending_type: Option<(String, bool)> = None;
 
-        for (li, line) in txt.lines().enumerate() {
+        let masked = (ext == "rs").then(|| crate::native_graph::rust_code(txt));
+        let code = masked.as_deref().unwrap_or(txt);
+        for (li, (line, code_line)) in txt.lines().zip(code.lines()).enumerate() {
             let lno = li + 1;
-            let t = line.trim();
-            let stripped_code = crate::native_graph::strip_code_literals_and_comments(line, ext);
+            let t = code_line.trim();
+            let stripped_code = crate::native_graph::strip_code_literals_and_comments(code_line, ext);
             let st = stripped_code.trim();
             let opens = st.chars().filter(|&c| c == '{').count() as i32;
             let closes = st.chars().filter(|&c| c == '}').count() as i32;
@@ -1705,7 +1714,7 @@ fn ingest_code_entries(
                             Node {
                                 id: sid,
                                 kind: "sync_site".into(),
-                                value: format!("[{tag}] {}", t.chars().take(120).collect::<String>()),
+                                value: format!("[{tag}] {}", line.trim().chars().take(120).collect::<String>()),
                                 anchor: format!("{rel}:L{lno}"),
                                 date: String::new(),
                                 status: "VERIFIED".into(),
@@ -1730,7 +1739,7 @@ fn ingest_code_entries(
             }
 
             let cpp_public_scope = cpp_scopes.last().map(|(_, p, _)| *p).unwrap_or(true);
-            if let Some((mut sym_name, callable)) = extract_symbol(ext, line) {
+            if let Some((mut sym_name, callable)) = extract_symbol(ext, code_line) {
                 if ext == "py" && callable && (line.starts_with("    ") || line.starts_with('\t')) {
                     if let Some(ref cls) = cur_class {
                         sym_name = format!("{cls}::{sym_name}");
@@ -1825,9 +1834,11 @@ fn ingest_code_entries(
         let mut cpp_scopes: Vec<(String, i32)> = Vec::new();
         let mut cpp_pending_type: Option<String> = None;
 
-        for (li, line) in txt.lines().enumerate() {
-            let t = line.trim();
-            let stripped_code = crate::native_graph::strip_code_literals_and_comments(line, ext);
+        let masked = (ext == "rs").then(|| crate::native_graph::rust_code(txt));
+        let code = masked.as_deref().unwrap_or(txt);
+        for (li, (line, code_line)) in txt.lines().zip(code.lines()).enumerate() {
+            let t = code_line.trim();
+            let stripped_code = crate::native_graph::strip_code_literals_and_comments(code_line, ext);
             let st = stripped_code.trim();
             let opens = st.chars().filter(|&c| c == '{').count() as i32;
             let closes = st.chars().filter(|&c| c == '}').count() as i32;
@@ -1848,8 +1859,8 @@ fn ingest_code_entries(
                     cur_class = None;
                 }
             }
-            let mut scan_body_line: Option<&str> = Some(line);
-            if let Some((mut sym_name, callable)) = extract_symbol(ext, line) {
+            let mut scan_body_line: Option<&str> = Some(code_line);
+            if let Some((mut sym_name, callable)) = extract_symbol(ext, code_line) {
                 if callable {
                     if ext == "py" && (line.starts_with("    ") || line.starts_with('\t')) {
                         if let Some(ref cls) = cur_class {
@@ -1862,10 +1873,10 @@ fn ingest_code_entries(
                     }
                     cur_fn = Some(format!("sym:{spref}::{sym_name}"));
                     // Handle single-line bodies like `fn test_x() { app_id(); }` by scanning after `{` (or `=>`).
-                    scan_body_line = line
+                    scan_body_line = code_line
                         .find('{')
-                        .map(|p| &line[p + 1..])
-                        .or_else(|| line.find("=>").map(|p| &line[p + 2..]));
+                        .map(|p| &code_line[p + 1..])
+                        .or_else(|| code_line.find("=>").map(|p| &code_line[p + 2..]));
                 } else if is_c_like {
                     if opens > 0 {
                         cpp_scopes.push((sym_name, brace_depth));
@@ -1877,8 +1888,8 @@ fn ingest_code_entries(
             }
             if let (Some(ref src), Some(body_line)) = (&cur_fn, scan_body_line) {
                 // Rust/host -> GPU shader PSO dispatch edge extraction (`pso("k_...")`, `go(..., "k_...", ...)`)
-                if ext == "rs" {
-                    let code_part = strip_line_comment(body_line);
+                if ext == "rs" && (body_line.contains("pso(") || body_line.contains(".go(") || body_line.contains(".go_rows(")) {
+                    let code_part = strip_line_comment(&line[line.len() - body_line.len()..]);
                     if code_part.contains("pso(\"") || code_part.contains(".go(") || code_part.contains(".go_rows(") {
                         let mut rest = code_part;
                         while let Some(q1) = rest.find('"') {
@@ -1951,7 +1962,9 @@ fn ingest_code_entries(
                         }
                     }
                 }
-                for (qual_opt, ident) in extract_called_sites(body_line) {
+                // Keep literal PSO names above, but never treat a quoted DSL/test example as a call.
+                let code = crate::native_graph::strip_code_literals_and_comments(body_line, ext);
+                for (qual_opt, ident) in extract_called_sites(&code) {
                     // Check Python alias expansion (`_step_a(...)` -> `_stage_a::_run`)
                     let (lookup_qual, lookup_ident): (Option<String>, String) = if let Some(amap) = aliases {
                         if let Some((target_mod, target_sym)) = amap.get(ident) {
@@ -2924,6 +2937,8 @@ pub fn is_invalid_red_failure(timed_out: bool, output: &str) -> bool {
         || low.contains("timed out")
         || low.contains("command not found")
         || low.contains("permission denied")
+        || low.contains("operation not permitted")
+        || low.contains("read-only file system")
         || low.contains("no such file or directory")
 }
 
@@ -3379,6 +3394,8 @@ fn scan_repo_surface_with_source(g: &OntologyGraph, source: Option<&dyn SourceVi
             if !is_test && detect_sync_tag(line).is_some() {
                 sync_n += 1;
             }
+            // Embedded scripts in Rust raw strings are neither Python tests nor imports of the host.
+            if rel.ends_with(".rs") { continue; }
             if let Some(r) = t.strip_prefix("def test_").or_else(|| t.strip_prefix("async def test_")) {
                 if let Some(id) = first_ident(r) { surf.tests.insert(format!("{rel}:test_{id}")); }
             } else if let Some(r) = t.strip_prefix("func Test") {
@@ -4534,14 +4551,12 @@ pub fn compute_receipt_with_source(
     //   TAINTED   -> confirmed violation / failure / stale anchor / ungrounded assumption
     //   UNKNOWN   -> zero confirmed violations, but obligations are dynamic-only / unverified / empty
     //   UNTAINTED -> nonempty obligation inventory with complete certified coverage and zero taints
-    let verdict = if !taints.is_empty() {
-        "TAINTED"
-    } else if !unknowns.is_empty() {
-        "UNKNOWN"
-    } else {
-        "UNTAINTED"
+    let verdict = match crate::scalars::compute_verdict_code(taints.len() as u64, unknowns.len() as u64) {
+        0 => "UNTAINTED",
+        1 => "UNKNOWN",
+        _ => "TAINTED",
     };
-    let mut digest_in = String::new();
+    let mut digest_in = format!("{}\n{}\n", crate::audit::SCOPE_JSON, crate::audit::TCB_JSON);
     digest_in.push_str(&format!(
         "rev={}|verdict={}\n",
         g.meta.get("workspace_revision").map(String::as_str).unwrap_or("0"),
@@ -4553,15 +4568,15 @@ pub fn compute_receipt_with_source(
             n.id, n.kind, n.status, n.anchor, n.hash, n.value, n.proof
         ));
     }
-    let mut working_edges: Vec<(&str, &str, &str, &str)> = g
+    let mut working_edges: Vec<_> = g
         .edges
         .iter()
         .filter(|e| !is_raw_code_edge(e))
-        .map(|e| (e.src.as_str(), e.rel.as_str(), e.dst.as_str(), e.note.as_str()))
+        .map(|e| (e.src.as_str(), e.rel.as_str(), e.dst.as_str(), e.anchor.as_str(), e.note.as_str()))
         .collect();
     working_edges.sort_unstable();
-    for (src, rel, dst, note) in working_edges {
-        digest_in.push_str(&format!("E|{src}|{rel}|{dst}|{note}\n"));
+    for (src, rel, dst, anchor, note) in working_edges {
+        digest_in.push_str(&format!("E|{src}|{rel}|{dst}|{anchor}|{note}\n"));
     }
     for pl in &proof_lines {
         digest_in.push_str(&format!("PR|{pl}\n"));
@@ -6719,6 +6734,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         }
     }
     let cmd_name = args.get(i).map(String::as_str).unwrap_or("");
+    if cmd_name == "check" && args[i + 1..].iter().any(|a| a == "--falsify") {
+        println!("{}", crate::audit::falsify(&args[i + 1..])?);
+        return Ok(());
+    }
     let is_read_only = matches!(cmd_name, "" | "ask" | "query" | "status" | "help" | "-h" | "--help");
     // P0-11: read-only commands (`ask`, `query`, `status`) never acquire write locks or write to disk.
     // P0-09: mutating commands fail closed on lock errors or contention.
@@ -6950,6 +6969,11 @@ pub fn dispatch_with_source(
             }
             Ok(())
         }
+        "check" if args[i..].iter().any(|a| a == "--falsify") => {
+            let report = crate::audit::falsify(&args[i..])?;
+            if !quiet { println!("{report}"); }
+            Ok(())
+        }
         "check" => {
             let mut cmd_str: Option<String> = None;
             let mut mut_file: Option<String> = None;
@@ -7091,9 +7115,7 @@ pub fn dispatch_with_source(
                     if dispatch(g, &["reprove".into(), pid])? { dirty = true; }
                 }
             }
-            let (relocated, staled) = refresh_working_anchors(g);
-            if relocated > 0 || staled > 0 { dirty = true; }
-            let mut r_args = vec!["query".into(), "receipt".into()];
+            let mut r_args: Vec<String> = Vec::new();
             if let Some(ref rd) = explicit_repo {
                 r_args.push("--repo".into());
                 r_args.push(rd.clone());
@@ -7101,7 +7123,7 @@ pub fn dispatch_with_source(
             if json_out {
                 r_args.push("--json".into());
             }
-            let _ = dispatch(g, &r_args)?;
+            dirty |= cmd_query_with_source(g, "receipt", &r_args, source, quiet);
             Ok(())
         }
         "status" => {
@@ -8281,7 +8303,7 @@ mod tests {
         // 2. Structured JSON receipt (P0-14 / P1-A) emits separate `anchor_status` and `evidence_status`.
         let r = compute_receipt(&g, None);
         let js = format_receipt_json(&g, &r, 0, 0);
-        assert!(js.starts_with("{\"schema_version\":1,\"oracle_version\":\"0.12.1\","), "got: {js}");
+        assert!(js.starts_with("{\"schema_version\":1,\"oracle_version\":\"0.12.2\","), "got: {js}");
         assert!(js.contains("\"verdict\":\"UNKNOWN\""), "got: {js}");
         assert!(js.contains("\"anchor_status\":\"ANCHORED_LINE\""), "got: {js}");
         assert!(js.contains("\"evidence_status\":\"UNVERIFIED\""), "got: {js}");

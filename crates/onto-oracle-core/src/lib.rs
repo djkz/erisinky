@@ -4,6 +4,10 @@
 //! Shared identically by the 4-verb `onto-oracle` CLI binary and native Rust library callers
 //! (including `inkarus` plugins).
 
+// Compile the same scalar bodies used in the selected-unit Anneal request.
+#[path = "../../onto-oracle/anneal_proof/lib.rs"]
+mod scalars;
+pub mod audit;
 pub mod calendar;
 pub mod engine;
 pub mod native_graph;
@@ -324,6 +328,7 @@ impl Oracle {
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let _lock = VaultLock::acquire(path)?;
+        OntologyGraph::check_before_replace(path)?;
         self.graph.save(path)
     }
 
@@ -2217,7 +2222,7 @@ mod tests {
             g_bank.searches
         );
         let receipt_json = format_receipt_json(&g_bank, &compute_receipt(&g_bank, None), 0, 0);
-        assert!(receipt_json.starts_with("{\"schema_version\":1,\"oracle_version\":\"0.12.1\","));
+        assert!(receipt_json.starts_with("{\"schema_version\":1,\"oracle_version\":\"0.12.2\","));
         assert!(receipt_json.contains("\"verdict\":\"UNKNOWN\""));
 
         // (c) P0-12: Changing bank contents at the SAME `bank_root` MUST clear old nodes, edges, and searches on re-ingest

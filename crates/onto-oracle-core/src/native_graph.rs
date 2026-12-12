@@ -125,6 +125,58 @@ pub fn strip_block_comments(txt: &str, ext: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| txt.to_string())
 }
 
+/// Blank Rust comments and string bodies while retaining byte offsets into the original
+/// source for PSO dispatch literals. A line-only quote matcher misses continued prompts.
+pub(crate) fn rust_code(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        if b[i..].starts_with(b"//") {
+            i += b[i..].iter().position(|&c| c == b'\n').unwrap_or(b.len() - i);
+        } else if b[i..].starts_with(b"/*") {
+            let mut depth = 1;
+            i += 2;
+            while i < b.len() && depth != 0 {
+                if b[i..].starts_with(b"/*") { depth += 1; i += 2; }
+                else if b[i..].starts_with(b"*/") { depth -= 1; i += 2; }
+                else { i += 1; }
+            }
+        } else if b[i] == b'\'' && b.get(i + 1) == Some(&b'\\') && b.get(i + 3) == Some(&b'\'') {
+            i += 4;
+        } else if b[i] == b'\'' && b.get(i + 2) == Some(&b'\'') {
+            i += 3;
+        } else if b[i] == b'"' {
+            i += 1;
+            while i < b.len() {
+                let c = b[i];
+                i += 1;
+                if c == b'\\' && i < b.len() { i += 1; }
+                else if c == b'"' { break; }
+            }
+        } else if b[i] == b'r' {
+            i += 1;
+            while b.get(i) == Some(&b'#') { i += 1; }
+            if b.get(i) != Some(&b'"') { continue; }
+            let hashes = &b[start + 1..i];
+            i += 1;
+            while i < b.len() {
+                let c = b[i];
+                i += 1;
+                if c == b'"' && b[i..].starts_with(hashes) { i += hashes.len(); break; }
+            }
+        } else {
+            i += 1;
+            continue;
+        }
+        for c in &mut out[start..i] {
+            if !matches!(*c, b'\r' | b'\n') { *c = b' '; }
+        }
+    }
+    String::from_utf8(out).expect("blanked whole literals")
+}
+
 /// Strip double/single-quoted string literals and line comments (`//`, `#`) from code text
 /// before lexical heuristic scanning (prevents string literals like `"thread::spawn"` from triggering edges).
 pub fn strip_code_literals_and_comments(line: &str, ext: &str) -> String {
@@ -1555,6 +1607,11 @@ pub fn merge_toolchain_facts(g: &mut OntologyGraph, facts: &ToolchainFacts) -> (
     (merged_syms, merged_imports, merged_calls)
 }
 
+/// Speculative links aid exploration but are neither call coverage nor priority dependencies.
+pub fn speculative_call(e: &crate::Edge) -> bool {
+    e.rel == "calls" && (e.note.starts_with("ambiguous(") || e.note.starts_with("inferred:"))
+}
+
 /// Compute scale-invariant graph cut around `core_files`:
 /// - `outside_boundaries`: files OUTSIDE `core_files` connected by `imports`, `calls`, or `async_boundary`
 /// - `untested_public_entries`: `PUBLIC_ENTRY` symbols in `core_files` with 0 observed test callers
@@ -1591,7 +1648,7 @@ pub fn compute_boundary_cut(g: &OntologyGraph, core_files: &BTreeSet<String>, is
 
     let mut test_called_syms: BTreeSet<&str> = BTreeSet::new();
     for e in &g.edges {
-        if e.rel == "calls" && !e.note.starts_with("ambiguous(") && !e.note.starts_with("inferred:") {
+        if e.rel == "calls" && !speculative_call(e) {
             let src_is_test = test_syms.contains(e.src.as_str())
                 || is_test_fn(
                     sym_file
@@ -1613,6 +1670,7 @@ pub fn compute_boundary_cut(g: &OntologyGraph, core_files: &BTreeSet<String>, is
 
     let mut outside_reasons: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
     let mut async_seen: BTreeSet<String> = BTreeSet::new();
+    let mut tentative = BTreeMap::<String, usize>::new();
 
     for e in &g.edges {
         if e.rel == "imports" {
@@ -1631,6 +1689,13 @@ pub fn compute_boundary_cut(g: &OntologyGraph, core_files: &BTreeSet<String>, is
             let sf = sym_file.get(e.src.as_str()).map(String::as_str).unwrap_or("");
             let df = sym_file.get(e.dst.as_str()).map(String::as_str).unwrap_or("");
             if !sf.is_empty() && !df.is_empty() && sf != df {
+                if speculative_call(e) {
+                    if core_files.contains(sf) != core_files.contains(df) {
+                        let other = if core_files.contains(sf) { df } else { sf };
+                        *tentative.entry(other.to_string()).or_default() += 1;
+                    }
+                    continue;
+                }
                 if core_files.contains(sf) && !core_files.contains(df) {
                     let entry = outside_reasons.entry(df.to_string()).or_default();
                     entry.0 += 1;
@@ -1671,6 +1736,14 @@ pub fn compute_boundary_cut(g: &OntologyGraph, core_files: &BTreeSet<String>, is
         })
         .collect();
     outside.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // Never let frequency of ambiguous names outrank even a single concrete dependency.
+    let confirmed: BTreeSet<_> = outside.iter().map(|entry| &entry.0).collect();
+    let mut tail: Vec<_> = tentative.into_iter()
+        .filter(|(path, _)| !confirmed.contains(path))
+        .map(|(path, count)| (path, count, "possible_call".into()))
+        .collect();
+    tail.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    outside.extend(tail);
     rep.outside_boundaries = outside;
     rep
 }
