@@ -3972,98 +3972,73 @@ impl ZeroRopeKvCache {
             .map(|d| d.join(format!("{:016x}_s{}_l{}.zrk", key.0, key.1, key.2)))
     }
 
+    // ZRK1 is read-only. Keep existing entries until eviction and publish only ZRK2 on misses.
+    // Preserve the old "notaps" spelling, but never downgrade to ZRK1, even with ERISINKY_ZRK2=0.
     fn write_disk(&self, key: (u64, usize, usize), blk: &CachedZeroRopeKv) {
         let Some(dst) = self.disk_path(key) else { return; };
         if dst.exists() {
             return;
         }
         let zrk2_env = std::env::var("ERISINKY_ZRK2").ok().unwrap_or_default();
-        let use_zrk2 = !zrk2_env.is_empty() && zrk2_env != "0";
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = dst.with_extension(format!("zrk.tmp.{}.{seq}", std::process::id()));
-        if use_zrk2 {
-            let n = blk.toks.len();
-            let pack_loops = key.2.max(1);
-            let total_full = if n > 0 { blk.full_kv.len() / (2 * NKV * n * HD) } else { 0 };
-            let total_swa = if blk.swa_tail_len > 0 { blk.swa_tail_kv.len() / (2 * NKV * blk.swa_tail_len * HD) } else { 0 };
-            let keep_full = (4 + (pack_loops - 1) * 2).min(total_full);
-            let keep_swa = (20 + (pack_loops - 1) * 10).min(total_swa);
-            let omit_taps = zrk2_env == "notaps"
-                || std::env::var("ERISINKY_ZRK2_NOTAPS").is_ok_and(|v| !v.is_empty() && v != "0");
-            let taps_slice: &[u16] = if omit_taps { &[] } else { &blk.dspark_taps };
-            let full_rows = keep_full * 2 * NKV * n;
-            let swa_elems = keep_swa * 2 * NKV * blk.swa_tail_len * HD;
-            let total_bytes = 64 + n * 4 + full_rows * HD + full_rows * 2 + swa_elems * 2 + blk.end_cs.len() + taps_slice.len() * 2;
-            let mut buf: Vec<u8> = Vec::with_capacity(total_bytes);
-            let flags: u32 = 1u32 | if omit_taps { 2u32 } else { 0u32 } | 4u32;
-            buf.extend_from_slice(b"ZRK2");
-            buf.extend_from_slice(&flags.to_le_bytes());
-            buf.extend_from_slice(&(n as u64).to_le_bytes());
-            buf.extend_from_slice(&(keep_full as u64).to_le_bytes());
-            buf.extend_from_slice(&(keep_swa as u64).to_le_bytes());
-            buf.extend_from_slice(&(blk.swa_tail_len as u64).to_le_bytes());
-            buf.extend_from_slice(&(blk.end_cs.len() as u64).to_le_bytes());
-            buf.extend_from_slice(&(taps_slice.len() as u64).to_le_bytes());
-            buf.extend_from_slice(&((full_rows * HD) as u64).to_le_bytes());
-            unsafe {
-                buf.extend_from_slice(std::slice::from_raw_parts(blk.toks.as_ptr() as *const u8, n * 4));
-            }
-            // Quantize NoPE Full KV rows (only the `keep_full` unique pass slots!) to symmetric INT8 + fp16 scale.
-            let q8_start = buf.len();
-            buf.resize(q8_start + full_rows * HD, 0);
-            let mut scales: Vec<u16> = vec![0u16; full_rows];
-            let q8_dst = &mut buf[q8_start..q8_start + full_rows * HD];
-            for row in 0..full_rows {
-                let src = &blk.full_kv[row * HD..(row + 1) * HD];
-                let mut amax = 0f32;
-                let mut tmp_f = [0f32; HD];
-                for c in 0..HD {
-                    let v = crate::bank::h2f(src[c]);
-                    tmp_f[c] = v;
-                    let a = v.abs();
-                    if a > amax { amax = a; }
-                }
-                if amax > 1e-8 {
-                    let sc = amax / 127.0;
-                    let inv = 127.0 / amax;
-                    scales[row] = f32_to_f16(sc);
-                    let dst_r = &mut q8_dst[row * HD..(row + 1) * HD];
-                    for c in 0..HD {
-                        dst_r[c] = (tmp_f[c] * inv).round().clamp(-127.0, 127.0) as i8 as u8;
-                    }
-                }
-            }
-            unsafe {
-                buf.extend_from_slice(std::slice::from_raw_parts(scales.as_ptr() as *const u8, scales.len() * 2));
-                buf.extend_from_slice(std::slice::from_raw_parts(blk.swa_tail_kv.as_ptr() as *const u8, swa_elems * 2));
-                buf.extend_from_slice(&blk.end_cs);
-                buf.extend_from_slice(std::slice::from_raw_parts(taps_slice.as_ptr() as *const u8, taps_slice.len() * 2));
-            }
-            if write_file_nocache(&tmp, &buf).is_ok() {
-                if std::fs::rename(&tmp, &dst).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            } else {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            return;
-        }
-        let mut buf: Vec<u8> = Vec::with_capacity(64 + blk.bytes_used);
-        buf.extend_from_slice(b"ZRK1");
-        buf.extend_from_slice(&1u32.to_le_bytes());
-        buf.extend_from_slice(&(blk.toks.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&(blk.full_kv.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&(blk.swa_tail_kv.len() as u64).to_le_bytes());
+        let n = blk.toks.len();
+        let pack_loops = key.2.max(1);
+        let total_full = if n > 0 { blk.full_kv.len() / (2 * NKV * n * HD) } else { 0 };
+        let total_swa = if blk.swa_tail_len > 0 { blk.swa_tail_kv.len() / (2 * NKV * blk.swa_tail_len * HD) } else { 0 };
+        let keep_full = (4 + (pack_loops - 1) * 2).min(total_full);
+        let keep_swa = (20 + (pack_loops - 1) * 10).min(total_swa);
+        let omit_taps = zrk2_env == "notaps"
+            || std::env::var("ERISINKY_ZRK2_NOTAPS").is_ok_and(|v| !v.is_empty() && v != "0");
+        let taps_slice: &[u16] = if omit_taps { &[] } else { &blk.dspark_taps };
+        let full_rows = keep_full * 2 * NKV * n;
+        let swa_elems = keep_swa * 2 * NKV * blk.swa_tail_len * HD;
+        let total_bytes = 64 + n * 4 + full_rows * HD + full_rows * 2 + swa_elems * 2 + blk.end_cs.len() + taps_slice.len() * 2;
+        let mut buf: Vec<u8> = Vec::with_capacity(total_bytes);
+        let flags: u32 = 1u32 | if omit_taps { 2u32 } else { 0u32 } | 4u32;
+        buf.extend_from_slice(b"ZRK2");
+        buf.extend_from_slice(&flags.to_le_bytes());
+        buf.extend_from_slice(&(n as u64).to_le_bytes());
+        buf.extend_from_slice(&(keep_full as u64).to_le_bytes());
+        buf.extend_from_slice(&(keep_swa as u64).to_le_bytes());
         buf.extend_from_slice(&(blk.swa_tail_len as u64).to_le_bytes());
         buf.extend_from_slice(&(blk.end_cs.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&(blk.dspark_taps.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(taps_slice.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&((full_rows * HD) as u64).to_le_bytes());
         unsafe {
-            buf.extend_from_slice(std::slice::from_raw_parts(blk.toks.as_ptr() as *const u8, blk.toks.len() * 4));
-            buf.extend_from_slice(std::slice::from_raw_parts(blk.full_kv.as_ptr() as *const u8, blk.full_kv.len() * 2));
-            buf.extend_from_slice(std::slice::from_raw_parts(blk.swa_tail_kv.as_ptr() as *const u8, blk.swa_tail_kv.len() * 2));
+            buf.extend_from_slice(std::slice::from_raw_parts(blk.toks.as_ptr() as *const u8, n * 4));
+        }
+        // Quantize NoPE Full KV rows (only the `keep_full` unique pass slots!) to symmetric INT8 + fp16 scale.
+        let q8_start = buf.len();
+        buf.resize(q8_start + full_rows * HD, 0);
+        let mut scales: Vec<u16> = vec![0u16; full_rows];
+        let q8_dst = &mut buf[q8_start..q8_start + full_rows * HD];
+        for row in 0..full_rows {
+            let src = &blk.full_kv[row * HD..(row + 1) * HD];
+            let mut amax = 0f32;
+            let mut tmp_f = [0f32; HD];
+            for c in 0..HD {
+                let v = crate::bank::h2f(src[c]);
+                tmp_f[c] = v;
+                let a = v.abs();
+                if a > amax { amax = a; }
+            }
+            if amax > 1e-8 {
+                let sc = amax / 127.0;
+                let inv = 127.0 / amax;
+                scales[row] = f32_to_f16(sc);
+                let dst_r = &mut q8_dst[row * HD..(row + 1) * HD];
+                for c in 0..HD {
+                    dst_r[c] = (tmp_f[c] * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+                }
+            }
+        }
+        unsafe {
+            buf.extend_from_slice(std::slice::from_raw_parts(scales.as_ptr() as *const u8, scales.len() * 2));
+            buf.extend_from_slice(std::slice::from_raw_parts(blk.swa_tail_kv.as_ptr() as *const u8, swa_elems * 2));
             buf.extend_from_slice(&blk.end_cs);
-            buf.extend_from_slice(std::slice::from_raw_parts(blk.dspark_taps.as_ptr() as *const u8, blk.dspark_taps.len() * 2));
+            buf.extend_from_slice(std::slice::from_raw_parts(taps_slice.as_ptr() as *const u8, taps_slice.len() * 2));
         }
         if write_file_nocache(&tmp, &buf).is_ok() {
             if std::fs::rename(&tmp, &dst).is_err() {
@@ -4460,6 +4435,21 @@ pub fn prefill_packed(
     nt
 }
 
+// Historical FP16 fixture for compatibility tests only. Never exposed by the cache writer.
+#[cfg(test)]
+pub(crate) fn legacy_zrk_fixture(path: &std::path::Path, blk: &CachedZeroRopeKv) {
+    let mut buf = b"ZRK1".to_vec();
+    buf.extend(1u32.to_le_bytes());
+    for n in [blk.toks.len(), blk.full_kv.len(), blk.swa_tail_kv.len(), blk.swa_tail_len, blk.end_cs.len(), blk.dspark_taps.len()] {
+        buf.extend((n as u64).to_le_bytes());
+    }
+    buf.extend(blk.toks.iter().flat_map(|v| v.to_le_bytes()));
+    buf.extend(blk.full_kv.iter().chain(&blk.swa_tail_kv).flat_map(|v| v.to_le_bytes()));
+    buf.extend(&blk.end_cs);
+    buf.extend(blk.dspark_taps.iter().flat_map(|v| v.to_le_bytes()));
+    std::fs::write(path, buf).unwrap();
+}
+
 #[cfg(test)]
 mod zrk_tests {
     use super::*;
@@ -4491,11 +4481,16 @@ mod zrk_tests {
     }
 
     #[test]
-    fn a_block_from_disk_is_mapped_with_the_sections_it_was_written_with() {
+    fn legacy_block_is_still_readable_and_never_rewritten() {
         let dir = std::env::temp_dir().join(format!("zrk-map-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let key = (42, 72, 1);
-        ZeroRopeKvCache::with_disk_dir(1 << 20, &dir).insert(key, block(100));
+        let mut writer = ZeroRopeKvCache::with_disk_dir(1 << 20, &dir);
+        let path = writer.disk_path(key).unwrap();
+        legacy_zrk_fixture(&path, &block(100));
+        let original = std::fs::read(&path).unwrap();
+        writer.insert(key, block(100));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
         let mut c = ZeroRopeKvCache::with_disk_dir(1 << 20, &dir);
         let (got, want) = (c.get_or_load(key).expect("on disk"), block(100));
         assert_eq!(got.toks, want.toks);
@@ -4508,6 +4503,7 @@ mod zrk_tests {
         // A file cut short is no block.
         let p = c.disk_path(key).unwrap();
         let bytes = std::fs::read(&p).unwrap();
+        drop(c);
         std::fs::write(&p, &bytes[..bytes.len() - 1]).unwrap();
         assert!(ZeroRopeKvCache::with_disk_dir(1 << 20, &dir).get_or_load(key).is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -4736,7 +4732,9 @@ mod zrk_tests {
         let mut maps = Vec::new();
         for (i, (n, tail)) in [(300usize, 80usize), (200, 200)].into_iter().enumerate() {
             let key = (0x5150 + i as u64, kinds.len(), 1);
-            ZeroRopeKvCache::with_disk_dir(1 << 30, &dir).insert(key, block_of(n, tail, nf, ns, &|a, b, c, d, e, f| mix(a + 2 * i, b, c, d, e, f)));
+            // Exercise the all-slot legacy layout at multiple simulated pack depths.
+            let cache = ZeroRopeKvCache::with_disk_dir(1 << 30, &dir);
+            legacy_zrk_fixture(&cache.disk_path(key).unwrap(), &block_of(n, tail, nf, ns, &|a, b, c, d, e, f| mix(a + 2 * i, b, c, d, e, f)));
             maps.push(MappedZrk::open(&dir.join(format!("{:016x}_s{}_l1.zrk", key.0, kinds.len()))).expect("mapped"));
         }
         let lay: Vec<ZrkLayout> = maps.iter().map(|m| m.layout()).collect();
@@ -4874,22 +4872,10 @@ mod zrk_tests {
         let _ = std::fs::create_dir_all(&d1);
         let _ = std::fs::create_dir_all(&d2);
         let key = (0xdeadbeefu64, kinds.len(), 1usize);
-        std::env::set_var("ERISINKY_ZRK2", "0");
-        ZeroRopeKvCache::with_disk_dir(1 << 30, &d1).insert(key, CachedZeroRopeKv {
-            toks: blk.toks.clone(),
-            full_kv: blk.full_kv.clone(),
-            swa_tail_kv: blk.swa_tail_kv.clone(),
-            swa_tail_len: blk.swa_tail_len,
-            end_cs: blk.end_cs.clone(),
-            dspark_taps: blk.dspark_taps.clone(),
-            bytes_used: blk.bytes_used,
-        });
-        std::env::set_var("ERISINKY_ZRK2", "notaps");
-        ZeroRopeKvCache::with_disk_dir(1 << 30, &d2).insert(key, blk);
-        std::env::remove_var("ERISINKY_ZRK2");
-
         let p1 = d1.join(format!("{:016x}_s{}_l1.zrk", key.0, kinds.len()));
         let p2 = d2.join(format!("{:016x}_s{}_l1.zrk", key.0, kinds.len()));
+        legacy_zrk_fixture(&p1, &blk);
+        ZeroRopeKvCache::with_disk_dir(1 << 30, &d2).insert(key, blk);
         let m1 = MappedZrk::open(&p1).expect("open zrk1");
         let m2 = MappedZrk::open(&p2).expect("open zrk2");
         assert!(!m1.is_zrk2());

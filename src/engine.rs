@@ -1556,14 +1556,24 @@ impl Engine {
         self.loopcd.get()
     }
 
+    /// LoopCD selects a reference *among the passes actually executed*. The two-pass
+    /// output bridge takes precedence over LoopCD in both dense encoders.
+    #[inline]
+    fn contrast_reference(cfg: crate::loopcd::LoopCdCfg, start: usize, end: usize, use_bridge: bool) -> Option<usize> {
+        if use_bridge { return None; }
+        cfg.active_ref_pass(end - start).map(|p| start + p)
+    }
+
     /// Effective softcap to pass to downstream samplers / speculative verifiers on decode steps.
     /// Returns `0.0` when `LoopCD-Logits`/`Adaptive` is active (since softcap is already applied
     /// inside `k_loopcd_logits_*` prior to contrasting), preventing double-softcapping.
     #[inline]
     pub fn effective_decode_softcap(&self) -> f32 {
         let cfg = self.loopcd.get();
-        let n_pass = self.n_pass_override.get().clamp(1, self.max_passes);
-        if cfg.is_logits() && cfg.active_ref_pass(n_pass).is_some() {
+        if !cfg.is_logits() { return self.softcap; }
+        let (start, end) = self.loop_pass_range();
+        let use_bridge = start == 0 && end == 2 && self.ws_bridge_active();
+        if Self::contrast_reference(cfg, start, end, use_bridge).is_some() {
             0.0
         } else {
             self.softcap
@@ -2080,6 +2090,7 @@ impl Engine {
     #[inline]
     pub fn compute_loop_pass_range(skip_pass0: bool, n_pass_override: usize, max_passes: usize) -> (usize, usize) {
         if skip_pass0 {
+            assert!(max_passes >= N_PASS, "skip_pass0 requires KV slots for all three passes");
             (1usize, N_PASS)
         } else {
             (0usize, n_pass_override.clamp(1, max_passes))
@@ -2091,10 +2102,20 @@ impl Engine {
         Self::compute_loop_pass_range(self.skip_pass0.get(), self.n_pass_override.get(), self.max_passes)
     }
 
+    /// A two-pass calibration may use physical pass 2 instead of 1. This changes
+    /// required capacity even though the logical number of passes is unchanged.
+    #[inline]
+    fn verify_final_pass(n_pass: usize, remap: bool, max_passes: usize) -> usize {
+        let last = if n_pass == 2 && remap { 2 } else { n_pass - 1 };
+        assert!(last < max_passes, "verify pass exceeds allocated KV slots");
+        last
+    }
+
     /// One decode step, committed: returns the command buffer whose completion means the step is done.
     pub fn step(&self, pos: usize, logits: bool, argmax: bool) -> CmdBuf {
         let cb = self.gpu.cmd();
         if !self.tier_on() { self.encode_step(&cb, pos, logits, argmax); cb.commit(); return cb; }
+        let (start_pass, n_pass) = self.loop_pass_range();
         let t = self.tier.as_ref().unwrap();
         // Rows this step overwrites go to the file first - in fact one split earlier than that (and in batches of 16), so the
         // keys around the hot ring's start are in both places. Rows older than 32 steps are final (2 steps are in flight).
@@ -2121,7 +2142,6 @@ impl Engine {
         let (mut plan, mut execs) = (Vec::new(), Vec::new());
         let (mut round, mut room) = (0usize, half_recs);
         let mut order: Vec<usize> = (0..LOOP_START).collect();
-        let (start_pass, n_pass) = self.loop_pass_range();
         for pass in start_pass..n_pass { for ip in LOOP_START..LOOP_END { order.push(slot_of(pass, ip)); } }
         order.extend(LOOP_END..N_PHYS);
         for (exec, &slot) in order.iter().enumerate() {
@@ -3233,6 +3253,7 @@ impl Engine {
         argmax: bool,
         tap_slot: Option<(&Buf, usize, usize)>,
     ) {
+        let (start_pass, n_pass) = self.loop_pass_range();
         let e = &cx.e;
         self.bind(e);
         let ar = self.ar;
@@ -3260,15 +3281,10 @@ impl Engine {
         let prelude_blocks = blocks.clone();
         let skip_p0 = self.skip_pass0.get();
         let mut bank = (0usize, 0usize);
-        let (start_pass, n_pass) = self.loop_pass_range();
         let use_bridge = !skip_p0 && n_pass == 2 && self.ws_bridge_active();
         let loopcd = self.loopcd.get();
         let loopcd_ref_pass = if logits {
-            if skip_p0 {
-                if loopcd.is_enabled() { Some(1) } else { None }
-            } else {
-                loopcd.active_ref_pass(n_pass)
-            }
+            Self::contrast_reference(loopcd, start_pass, n_pass, use_bridge)
         } else {
             None
         };
@@ -3982,6 +3998,7 @@ impl Engine {
     ) {
         assert!(t >= 1 && t <= self.chunk && p0 + t <= self.kv_capacity(), "K/V capacity: call reserve() first");
         assert!(t <= self.ba.get().cap, "batch arena: call ensure_batch() first");
+        let (start_pass, n_pass) = self.loop_pass_range();
         let e = Enc::new(cb);
         self.bind(&e);
         if let Some((tb, _)) = taps_buf {
@@ -4012,8 +4029,7 @@ impl Engine {
         let prelude_blocks = blocks.clone();
         let skip_p0 = self.skip_pass0.get();
         let mut bank = (0usize, 0usize);
-        let n_pass = if skip_p0 { N_PASS } else { self.n_pass_override.get().clamp(1, self.max_passes) };
-        let start_pass = if skip_p0 {
+        if skip_p0 {
             if self.ws_p0_bridge_active() {
                 let mut live = prelude_blocks.clone();
                 live.push(prelude);
@@ -4025,10 +4041,7 @@ impl Engine {
             } else {
                 bank = (prelude, prelude);
             }
-            1usize
-        } else {
-            0usize
-        };
+        }
         for pass in start_pass..n_pass {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
@@ -4491,6 +4504,8 @@ impl Engine {
 
     /// The dense verify of a block of rows (one sequence or several); `t` below is the block's row count.
     fn encode_verify_rows(&self, e: &Enc, rows: &[VerRow], capture_taps: bool) {
+        let (start_pass, n_pass) = self.loop_pass_range();
+        let last_slot_pass = Self::verify_final_pass(n_pass, self.use_pass2_slot_for_2p.get(), self.max_passes);
         assert!(!self.kv8 && !self.tier_on() && self.hgemm, "encode_verify_tokens_dense requires FP16 in-memory hgemm engine");
         let t: usize = rows.iter().map(|r| r.t).sum();
         // think steering: the engine's own sequence alone as the single verify always did; any other block per sequence
@@ -4552,17 +4567,12 @@ impl Engine {
         }
         let skip_p0 = self.skip_pass0.get();
         let mut bank = (0usize, 0usize);
-        let n_pass = if skip_p0 { N_PASS } else { self.n_pass_override.get().clamp(1, self.max_passes) };
         let use_bridge = !skip_p0 && n_pass == 2 && self.ws_bridge_active();
         let loopcd = self.loopcd.get();
-        let loopcd_ref_pass = if skip_p0 {
-            if loopcd.is_enabled() { Some(1) } else { None }
-        } else {
-            loopcd.active_ref_pass(n_pass)
-        };
+        let loopcd_ref_pass = Self::contrast_reference(loopcd, start_pass, n_pass, use_bridge);
         let need_p0_ref = loopcd_ref_pass.or(if use_bridge { Some(0) } else { None });
         let mut ref_bank: Option<(usize, usize)> = None;
-        let start_pass = if skip_p0 {
+        if skip_p0 {
             if self.ws_p0_bridge_active() {
                 let mut live = prelude_blocks.clone();
                 live.push(prelude);
@@ -4574,10 +4584,7 @@ impl Engine {
             } else {
                 bank = (prelude, prelude);
             }
-            1usize
-        } else {
-            0usize
-        };
+        }
         for pass in start_pass..n_pass {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
@@ -4594,7 +4601,7 @@ impl Engine {
                 let tap1_pass = if n_pass >= 5 { n_pass - 2 } else if n_pass >= 2 { 1 } else { 0 };
                 if pass == tap1_pass && ip == 11 { cap_tap(e, b.vec(cur), 1); } // visit 23
                 if !use_bridge && pass == n_pass - 1 && ip == 17 { cap_tap(e, b.vec(cur), 2); } // visit 41
-                let slot_pass = if n_pass == 2 && pass == 1 && self.use_pass2_slot_for_2p.get() { 2 } else { pass };
+                let slot_pass = if pass == n_pass - 1 { last_slot_pass } else { pass };
                 cur = self.layer_verify_dense(e, rows, slot_of(slot_pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             if own {
@@ -5643,6 +5650,66 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contrast_reference_follows_executed_passes_and_bridge_precedence() {
+        use crate::loopcd::LoopCdCfg;
+        let mut cfg = LoopCdCfg::logits(0.5, 0.1);
+        let (start, end) = Engine::compute_loop_pass_range(true, 1, 3);
+        assert_eq!(cfg.active_ref_pass(1), None); // raw override alone would softcap twice
+        assert_eq!(Engine::contrast_reference(cfg, start, end, false), Some(1));
+        assert_eq!(Engine::contrast_reference(cfg, 0, 2, true), None);
+        assert_eq!(Engine::contrast_reference(cfg, 0, 2, false), Some(0));
+        assert_eq!(Engine::contrast_reference(LoopCdCfg::off(), 1, 3, false), None);
+        for requested in 0..=5 {
+            cfg.ref_pass = requested;
+            for end in 1..=5 {
+                assert_eq!(Engine::contrast_reference(cfg, 0, end, false), cfg.active_ref_pass(end));
+            }
+            assert_eq!(Engine::contrast_reference(cfg, 1, 3, false), Some(1));
+        }
+    }
+
+    #[test]
+    fn dense_loop_slots_fit_and_are_disjoint() {
+        // Independent of Metal. Mirrors the bounds in anneal_proof/LoopSlots.lean.
+        assert_eq!((N_PHYS, LOOP_START, LOOP_END), (24, 6, 18));
+        assert_eq!(slot_of(2, 6), 36);
+        for depth in 1..=5 {
+            let cap = 24 + (depth - 1) * 12;
+            for requested in 0..=6 {
+                for skip in [false, true] {
+                    if skip && depth < 3 { continue; }
+                    let (start, end) = Engine::compute_loop_pass_range(skip, requested, depth);
+                    for remap in [false, true] {
+                        if remap && end == 2 && depth < 3 { continue; }
+                        let last = Engine::verify_final_pass(end, remap, depth);
+                        let mut seen = std::collections::BTreeSet::new();
+                        for pass in start..end {
+                            let p = if pass == end - 1 { last } else { pass };
+                            for ip in LOOP_START..LOOP_END {
+                                let slot = slot_of(p, ip);
+                                assert!(slot < cap && seen.insert(slot));
+                                assert_eq!(slot, if p == 0 { ip } else { 24 + (p - 1) * 12 + (ip - 6) });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "skip_pass0 requires")]
+    fn undersized_warm_start_rejected() {
+        Engine::compute_loop_pass_range(true, 2, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "verify pass exceeds")]
+    fn undersized_verify_remap_rejected() {
+        Engine::verify_final_pass(2, true, 2);
+    }
 
     #[test]
     fn test_compute_loop_pass_range_skip_pass0_alignment() {

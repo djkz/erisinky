@@ -303,9 +303,8 @@ impl BankKeys {
             }
         }
         let out = SendPtr(lse.as_mut_ptr());
-        // (keys, tokens, first page) per block: the mapped slices are all the threads read.
-        let views: Vec<(&[u16], usize, usize)> =
-            self.blocks.iter().enumerate().map(|(b, blk)| (self.keys(b), blk.n, blk.page0)).collect();
+        // Decode only the page being scored. ZRK2 has no FP16 key slice.
+        let views: Vec<_> = self.blocks.iter().map(|blk| (&blk.map, blk.n, blk.page0)).collect();
         std::thread::scope(|s| {
             for th in 0..threads {
                 let (items, out, views) = (&items, &out, &views);
@@ -317,9 +316,8 @@ impl BankKeys {
                             for p in pa..pb {
                                 let (t0, t1) = (p * PAGE, ((p + 1) * PAGE).min(n));
                                 for (i, t) in (t0..t1).enumerate() {
-                                    for c in 0..HD {
-                                        kf[i * HD + c] = h2f(keys[(g * n + t) * HD + c]);
-                                    }
+                                    let row = &mut kf[i * HD..(i + 1) * HD];
+                                    keys.read_slot0_key_f32(g, t, row.try_into().unwrap());
                                 }
                                 for h in g * GQA..(g + 1) * GQA {
                                     for tok in 0..qs.n {
@@ -1065,8 +1063,14 @@ mod tests {
             let bytes_used = full_kv.len() * 2 + end_cs.len() + n * 4;
             let blk = CachedZeroRopeKv { toks, full_kv, swa_tail_kv: Vec::new(), swa_tail_len: 0, end_cs, dspark_taps: Vec::new(), bytes_used };
             let key = (0xabc0 + i as u64, 72, 1);
-            ZeroRopeKvCache::with_disk_dir(1 << 30, dir).insert(key, blk);
-            paths.push(dir.join(format!("{:016x}_s72_l1.zrk", key.0)));
+            let path = dir.join(format!("{:016x}_s72_l1.zrk", key.0));
+            let mut cache = ZeroRopeKvCache::with_disk_dir(1 << 30, dir);
+            if i == 0 {
+                crate::kv_share::legacy_zrk_fixture(&path, &blk);
+            } else {
+                cache.insert(key, blk);
+            }
+            paths.push(path);
         }
         paths
     }
@@ -1081,10 +1085,19 @@ mod tests {
                 let qi = h * qs.n + tok;
                 let q = &qs.q[qi * HD..(qi + 1) * HD];
                 let mut logits: Vec<(usize, f64)> = Vec::new();
-                for (b, blk) in keys.blocks.iter().enumerate() {
-                    let k = keys.keys(b);
+                for blk in &keys.blocks {
+                    let data = blk.map.as_ref();
                     for t in 0..blk.n {
-                        let l: f64 = (0..HD).map(|c| q[c] as f64 * h2f(k[(g * blk.n + t) * HD + c]) as f64).sum();
+                        let row = g * blk.n + t;
+                        let l: f64 = (0..HD).map(|c| {
+                            let i = row * HD + c;
+                            let k = if data.full_q8.is_empty() {
+                                h2f(data.full_kv[i])
+                            } else {
+                                data.full_q8[i] as f32 * h2f(data.full_scales[row])
+                            };
+                            q[c] as f64 * k as f64
+                        }).sum();
                         logits.push((blk.page0 + t / PAGE, l));
                     }
                 }
@@ -1100,13 +1113,15 @@ mod tests {
     }
 
     #[test]
-    fn cpu_scores_match_the_brute_force_definition_on_a_tiny_bank() {
+    fn cpu_scores_match_brute_force_on_a_mixed_zrk1_zrk2_bank() {
         let dir = std::env::temp_dir().join(format!("bank-keys-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut rng = Rng(5);
         // A block under one page, one with a short last page, one of whole pages.
         let paths = bank(&dir, &[40, 150, 128], &mut rng);
         let keys = BankKeys::open(&paths).expect("open");
+        assert!(!keys.blocks[0].map.is_zrk2());
+        assert!(keys.blocks[1].map.is_zrk2());
         assert_eq!(keys.pages(), 1 + 3 + 2);
         assert_eq!(keys.block_lens(), vec![40, 150, 128]);
         assert_eq!(keys.page0(BlockRef(2)), 4);
