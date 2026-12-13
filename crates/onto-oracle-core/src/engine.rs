@@ -9625,4 +9625,145 @@ mod tests {
         );
         assert!(rj_neg.contains("\"tainted\":true"), "receipt JSON should be tainted:\n{rj_neg}");
     }
+
+    #[test]
+    fn stateful_ontology_graph_property_fuzzer_invariants() {
+        // Zero-dep deterministic xorshift64 state-machine property test hammering OntologyGraph
+        // across 150 transitions and checking Honesty Lattice, DAG acyclicity, atomic rollback,
+        // and store save/load round-trip invariants at every step.
+        let mut seed: u64 = 0x5eed_cafe_1234_5678;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let files = ["src/a.py", "src/b.py", "src/c.py"];
+        let mut src = crate::MemorySourceView::new("mem://fuzz_repo");
+        src.insert("src/a.py", "def fa(x):\n    return x + 1\n");
+        src.insert("src/b.py", "from a import fa\ndef fb(x):\n    return fa(x) * 2\n");
+        src.insert("src/c.py", "def fc(x):\n    return x - 1\n");
+
+        let mut g = OntologyGraph::default();
+        ingest_code_from_source(&mut g, &src, true).unwrap();
+        let td = std::env::temp_dir().join(format!("onto_fuzz_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        let store_path = td.join("graph.onto");
+
+        let mut seq = 0usize;
+        for step in 0..150usize {
+            let op = (next_u64() % 7) as usize;
+            let f = files[(next_u64() as usize) % files.len()];
+            match op {
+                0 => {
+                    // Add valid grounded plan node
+                    seq += 1;
+                    let dsl = format!("@p_{seq} = plan(\"edit {f} step {step}\", {f}:L1)");
+                    let _ = dispatch_with_source(&mut g, &["note".into(), dsl], Some(&src), true);
+                }
+                1 => {
+                    // Add bug or assumption node
+                    seq += 1;
+                    let kind = if step % 2 == 0 { "bug" } else { "assumption" };
+                    let dsl = format!("@w_{seq} = {kind}(\"issue {step}\", {f}:L2)");
+                    let _ = dispatch_with_source(&mut g, &["note".into(), dsl], Some(&src), true);
+                }
+                2 => {
+                    // Add random depends_on edge between two existing plan nodes (may form cycle!)
+                    let plans: Vec<String> = g
+                        .nodes
+                        .values()
+                        .filter(|n| n.kind == "plan")
+                        .map(|n| n.id.clone())
+                        .collect();
+                    if plans.len() >= 2 {
+                        let a = &plans[(next_u64() as usize) % plans.len()];
+                        let b = &plans[(next_u64() as usize) % plans.len()];
+                        if a != b {
+                            let dsl = format!("@{a} -depends_on-> @{b}");
+                            let _ = dispatch_with_source(&mut g, &["note".into(), dsl], Some(&src), true);
+                        }
+                    }
+                }
+                3 => {
+                    // Atomic rollback invariant: syntax/parse error mid-block must NEVER leak earlier lines
+                    let before_n = g.nodes.len();
+                    let before_e = g.edges.len();
+                    let bad = format!("@ok_{step} = plan(\"partial\", {f}:L1)\n@bad_{step} = plan(\"unclosed");
+                    let res = dispatch_with_source(&mut g, &["note".into(), bad], Some(&src), true);
+                    assert!(res.is_err(), "step {step}: malformed DSL must fail atomically");
+                    assert_eq!(g.nodes.len(), before_n, "step {step}: failed note leaked node");
+                    assert_eq!(g.edges.len(), before_e, "step {step}: failed note leaked edge");
+                }
+                4 => {
+                    // Mutate source file and re-ingest (relocate / stale check)
+                    let body = format!("# v{step}\ndef f_{step}(x):\n    return x + {step}\n");
+                    src.insert(f, &body);
+                    let _ = ingest_code_from_source(&mut g, &src, true);
+                }
+                5 => {
+                    // Remove a random working node if any exist
+                    let work: Vec<String> = g
+                        .nodes
+                        .values()
+                        .filter(|n| matches!(n.kind.as_str(), "plan" | "bug" | "assumption"))
+                        .map(|n| n.id.clone())
+                        .collect();
+                    if !work.is_empty() {
+                        let victim = &work[(next_u64() as usize) % work.len()];
+                        let _ = dispatch_with_source(&mut g, &["note".into(), "rm".into(), victim.clone()], Some(&src), true);
+                    }
+                }
+                _ => {
+                    // Store save/load round-trip invariant
+                    g.save(&store_path).unwrap();
+                    let reloaded = OntologyGraph::load_strict(&store_path).unwrap();
+                    assert_eq!(reloaded.nodes.len(), g.nodes.len(), "step {step}: node count drift after reload");
+                    assert_eq!(reloaded.edges.len(), g.edges.len(), "step {step}: edge count drift after reload");
+                    for (id, n) in &g.nodes {
+                        let rn = reloaded.nodes.get(id).expect("reloaded node missing");
+                        assert_eq!(rn.status, n.status, "step {step}: status drift on {id}");
+                        assert_eq!(rn.anchor, n.anchor, "step {step}: anchor drift on {id}");
+                    }
+                }
+            }
+
+            // Invariant A: DAG acyclicity for every non-cycle-broken slice set
+            let (slices, _, _) = compute_plan_slices_with_source(&g, Some(&src));
+            if slices.iter().all(|s| !s.cycle_broken) {
+                let wave_of: HashMap<&str, usize> = slices.iter().map(|s| (s.name.as_str(), s.wave)).collect();
+                for s in &slices {
+                    for dep in &s.depends_on {
+                        if let Some(&dw) = wave_of.get(dep.as_str()) {
+                            assert!(
+                                dw < s.wave,
+                                "step {step}: non-cyclic slice {} (wave {}) depends on {} (wave {})",
+                                s.name, s.wave, dep, dw
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Invariant B: Honesty Lattice — open bug / assumption / stale working node can NEVER be UNTAINTED
+            let has_open_defect = g.nodes.values().any(|n| {
+                !is_raw_code_node(n)
+                    && n.kind != "proof"
+                    && (n.kind == "bug"
+                        || (n.kind == "assumption"
+                            && !matches!(n.status.as_str(), "CERTIFIED" | "REFUTED" | "DISPROVED" | "WAIVED"))
+                        || matches!(n.status.as_str(), "STALE" | "STALE_PROOF" | "AMBIGUOUS_RELOC" | "UNVERIFIED"))
+            });
+            let rr = compute_receipt_with_source(&g, None, Some(&src));
+            if has_open_defect {
+                assert_ne!(
+                    rr.verdict, "UNTAINTED",
+                    "step {step}: honesty lattice violated — UNTAINTED with open defect/assumption/stale node!"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&td);
+    }
 }
