@@ -9155,9 +9155,6 @@ pub fn dispatch_with_source(
             Ok(())
         }
         "outline" => {
-            if g.meta.get("profile").map(|s| s.as_str()) != Some("memory") {
-                return Err("ask outline is only available on memory-bank vaults".into());
-            }
             let rest = &args[i..];
             let lim = rest
                 .windows(2)
