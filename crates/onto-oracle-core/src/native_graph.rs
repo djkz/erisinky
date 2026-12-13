@@ -1455,23 +1455,57 @@ let ts;
 try { ts = require(process.argv[2]); } catch (e) { process.stderr.write(String(e)); process.exit(2); }
 if (!ts || !ts.sys || typeof ts.findConfigFile !== 'function') { process.stderr.write('incompatible_ts_api'); process.exit(3); }
 const root = process.argv[1];
+const indexed = new Set(fs.readFileSync(0, 'utf8').split('\n'));
+let unreadable = 0, parseErrors = 0;
 const cfgPath = ts.findConfigFile(root, ts.sys.fileExists, 'tsconfig.json');
 if (!cfgPath) process.exit(0);
 const cfg = ts.readConfigFile(cfgPath, ts.sys.readFile);
 const parsed = ts.parseJsonConfigFileContent(cfg.config, ts.sys, path.dirname(cfgPath));
 const host = ts.createCompilerHost(parsed.options);
-for (const file of (parsed.fileNames || []).slice(0, 400)) {
+// Stay within the scanned tree. Never silently lose late-sorting packages.
+for (const file of parsed.fileNames || []) {
   const rel = path.relative(root, file).replace(/\\/g, '/');
-  if (rel.startsWith('..') || rel.includes('node_modules')) continue;
-  let txt; try { txt = fs.readFileSync(file, 'utf8'); } catch { continue; }
+  if (!indexed.has(rel) || rel.startsWith('..') || rel.includes('node_modules')) continue;
+  let txt;
+  try { txt = fs.readFileSync(file, 'utf8'); } catch { unreadable++; continue; }
   const sf = ts.createSourceFile(file, txt, ts.ScriptTarget.Latest, true);
+  if (sf.parseDiagnostics.length) { parseErrors++; continue; }
   const stem = path.basename(rel, path.extname(rel));
-  sf.forEachChild(node => {
-    const isExp = node.modifiers && node.modifiers.some(m => m.kind === ts.SyntaxKind.ExportKeyword);
-    const lno = sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
-    if (isExp && node.name && node.name.text) {
-      console.log(`S\tsym:${stem}::${node.name.text}\t${rel}\t${lno}\t1\texport ${node.name.text}`);
+  // Preserve existing top-level anchors. When overloads share an ID,
+  // index the implementation separately instead of moving old anchors.
+  const has = (n, kind) => !!n.modifiers?.some(m => m.kind === kind);
+  function collect(node, prefix, visible) {
+    const isExp = visible && has(node, ts.SyntaxKind.ExportKeyword);
+    if (!node.name || !ts.isIdentifier(node.name)) return;
+    const name = node.name.text;
+    const key = prefix + name;
+    const at = n => sf.getLineAndCharacterOfPosition(n.name.getStart()).line + 1;
+    const emit = (k, n, pub) => console.log(`S\tsym:${stem}::${k}\t${rel}\t${at(n)}\t${pub ? 1 : 0}\t${k}`);
+    if (isExp) {
+      if (!prefix) {
+        const lno = sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+        console.log(`S\tsym:${stem}::${name}\t${rel}\t${lno}\t1\texport ${name}`);
+      } else if (!ts.isFunctionDeclaration(node) || node.body) {
+        emit(key, node, true);
+      }
+      if (!prefix && ts.isFunctionDeclaration(node) && node.body) {
+        console.log(`S\tsym:${stem}::${key}\t${rel}\t${at(node)}\t1\tts_implementation`);
+      }
     }
+    if (ts.isClassDeclaration(node)) {
+      for (const m of node.members) {
+        if (!ts.isMethodDeclaration(m) || !m.body || !ts.isIdentifier(m.name)) continue;
+        const pub = isExp && !has(m, ts.SyntaxKind.PrivateKeyword) && !has(m, ts.SyntaxKind.ProtectedKeyword);
+        const owner = has(m, ts.SyntaxKind.StaticKeyword) ? 'static::' : '';
+        emit(key + '::' + owner + m.name.text, m, pub);
+      }
+    } else if (ts.isModuleDeclaration(node) && node.body && ts.isModuleBlock(node.body)) {
+      for (const stmt of node.body.statements) collect(stmt, key + '::', isExp);
+    }
+  }
+  sf.forEachChild(node => {
+    collect(node, '', true);
+    const lno = sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
     const spec = (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)
       ? node.moduleSpecifier.text : null;
     if (spec) {
@@ -1486,10 +1520,18 @@ for (const file of (parsed.fileNames || []).slice(0, 400)) {
     }
   });
 }
+if (unreadable || parseErrors) console.log(`D\t${unreadable}\t${parseErrors}`);
 "#;
     let mut cmd = Command::new("node");
     cmd.args(["-e", script, &root.to_string_lossy(), pinned_ts_path]);
-    let stdout = match run_cmd_bounded(cmd, Duration::from_secs(15)) {
+    let mut indexed = String::new();
+    for rel in existing_files {
+        if !rel.contains(['\n', '\r', '\t']) {
+            indexed.push_str(rel);
+            indexed.push('\n');
+        }
+    }
+    let stdout = match run_cmd_bounded_with_stdin(cmd, Some(&indexed), Duration::from_secs(15)) {
         Ok((_, out)) => out,
         Err(e) => {
             facts.adapter_diagnostics.push(format!("ts:pinned(failed:{e})"));
@@ -1499,7 +1541,9 @@ for (const file of (parsed.fileNames || []).slice(0, 400)) {
     let mut added = 0usize;
     for line in stdout.lines() {
         let p: Vec<&str> = line.split('\t').collect();
-        if p.first() == Some(&"S") && p.len() >= 6 && existing_files.contains(p[2]) {
+        if let ["D", unreadable, errors] = p.as_slice() {
+            facts.adapter_diagnostics.push(format!("ts:partial(unreadable={unreadable},parse_errors={errors})"));
+        } else if p.first() == Some(&"S") && p.len() >= 6 && existing_files.contains(p[2]) {
             let lno = p[3].parse::<usize>().unwrap_or(1);
             let cid = canonicalize_adapter_sym_id(p[1], p[2], existing_files);
             facts.symbols.push((cid, p[2].into(), lno, p[4] == "1", p[5].into()));
@@ -1531,6 +1575,18 @@ pub fn merge_toolchain_facts(g: &mut OntologyGraph, facts: &ToolchainFacts) -> (
         g.meta.insert("adapter_diagnostics".into(), facts.adapter_diagnostics.join("; "));
     }
     for (sym_id, rel, lno, is_pub, sig) in &facts.symbols {
+        // The scanner can already have an overload signature or a
+        // same-named namespace function under the unqualified key.
+        let implementation;
+        let sym_id = if sig == "ts_implementation" {
+            let Some(existing) = g.nodes.get(sym_id) else { continue };
+            if existing.anchor == format!("{rel}:L{lno}") { continue; }
+            let Some((owner, name)) = sym_id.rsplit_once("::") else { continue };
+            implementation = format!("{owner}::implementation::{name}");
+            &implementation
+        } else {
+            sym_id
+        };
         let existed = g.nodes.contains_key(sym_id);
         let entry = g.nodes.entry(sym_id.clone()).or_insert_with(|| Node {
             id: sym_id.clone(),
@@ -1746,4 +1802,65 @@ pub fn compute_boundary_cut(g: &OntologyGraph, core_files: &BTreeSet<String>, is
     outside.extend(tail);
     rep.outside_boundaries = outside;
     rep
+}
+
+#[cfg(test)]
+mod ts_index_tests {
+    use super::*;
+
+    #[test]
+    fn retain_existing_anchor_when_implementation_is_later() {
+        let mut graph = OntologyGraph::default();
+        let mut facts = ToolchainFacts::default();
+        for (line, source) in [(3, "export api"), (7, "ts_implementation")] {
+            facts.symbols.push(("sym:foo::api".into(), "foo.ts".into(), line, true, source.into()));
+        }
+        assert_eq!(merge_toolchain_facts(&mut graph, &facts).0, 2);
+        assert_eq!(graph.nodes["sym:foo::api"].anchor, "foo.ts:L3");
+        assert_eq!(graph.nodes["sym:foo::implementation::api"].anchor, "foo.ts:L7");
+        assert_eq!(merge_toolchain_facts(&mut graph, &facts).0, 0);
+    }
+
+    #[test]
+    #[ignore = "requires ONTO_TS_COMPILER pointing at a trusted external TypeScript compiler"]
+    fn pinned_compiler_indexes_late_files_and_scoped_methods() {
+        let ts = std::env::var("ONTO_TS_COMPILER").unwrap();
+        let root = std::env::temp_dir().join(format!("onto-ts-late-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("tsconfig.json"), "{}").unwrap();
+        std::fs::write(root.join("hidden.ts"), "export class Hidden {}").unwrap();
+        let mut files = BTreeSet::new();
+        for i in 0..405 {
+            let file = format!("a{i}.ts");
+            std::fs::write(root.join(&file), "export {};").unwrap();
+            files.insert(file);
+        }
+        std::fs::write(root.join("z.ts"), concat!(
+            "export class View {\n",
+            "  show() {}\n",
+            "  private helper() {}\n",
+            "  protected compute() {}\n",
+            "}\n",
+            "export namespace Api { export function show() {} }\n",
+            "export function call(x: number): number;\n",
+            "export function call(x: number) { return x; }\n",
+        )).unwrap();
+        files.insert("z.ts".into());
+        let mut facts = ToolchainFacts::default();
+        harvest_ts_pinned_compiler(&root, &ts, &files, &mut facts);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(facts.adapter_diagnostics.is_empty(), "{facts:?}");
+        let mut graph = OntologyGraph::default();
+        merge_toolchain_facts(&mut graph, &facts);
+        assert!(graph.nodes.values().all(|n| n.anchor.starts_with("z.ts:L")));
+        for (name, line, public) in [
+            ("View::show", 2, true), ("View::helper", 3, false), ("View::compute", 4, false),
+            ("Api::show", 6, true), ("call", 7, true), ("implementation::call", 8, true),
+        ] {
+            let n = &graph.nodes[&format!("sym:z::{name}")];
+            assert_eq!(n.anchor, format!("z.ts:L{line}"));
+            assert_eq!(n.proof.contains("PUBLIC_ENTRY"), public);
+        }
+    }
 }
