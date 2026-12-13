@@ -24,13 +24,13 @@ pub use engine::{
     compute_boundary_cut_for_targets, compute_plan_slices, compute_plan_slices_with_source,
     compute_receipt, compute_receipt_with_source, date_cmd_to_string, dispatch, dispatch_with_source,
     dispose_sheriff_obligation, find_memory_readonly, find_memory_to_string, find_swarm_memory,
-    format_boundary_cut, format_boundary_cut_bounded, format_builder_handoff_json,
-    format_memory_absent, format_memory_absent_from_searches, format_memory_timeline,
-    format_plan_json, format_receipt_json, format_worker_packet, format_worker_packet_with_counter,
-    format_worker_packet_with_counter_and_source, format_worker_packet_with_source,
-    ingest_bank_to_string, ingest_code_from_source, is_invalid_red_failure, is_raw_code_edge,
-    outline_memory_with_source, outline_swarm_memory, record_swarm_episode,
-    refresh_working_anchors, refresh_working_anchors_with_source, run_cli, show_anchor_to_string,
+    format_boundary_cut, format_boundary_cut_bounded, format_branch_synthesis_packet,
+    format_builder_handoff_json, format_memory_absent, format_memory_absent_from_searches,
+    format_memory_timeline, format_plan_json, format_receipt_json, format_worker_packet,
+    format_worker_packet_with_counter, format_worker_packet_with_counter_and_source,
+    format_worker_packet_with_source, ingest_bank_to_string, ingest_code_from_source,
+    is_invalid_red_failure, is_raw_code_edge, outline_memory_with_source, outline_swarm_memory,
+    record_branch_witness, record_swarm_episode, refresh_working_anchors, refresh_working_anchors_with_source, run_cli, show_anchor_to_string,
     show_anchor_to_string_with_source, show_swarm_episode,
     IngestStats, PlanSlice, ReceiptReport,
 };
@@ -468,6 +468,22 @@ impl Oracle {
         note: &str,
     ) -> Result<(), String> {
         dispose_sheriff_obligation(&mut self.graph, id, disposition, note)
+    }
+
+    /// Record a branch witness verdict (`wit:<branch>:<witness>`) for cross-branch synthesis.
+    pub fn record_witness(
+        &mut self,
+        branch: &str,
+        witness: &str,
+        verdict: &str,
+        detail: &str,
+    ) -> Result<String, String> {
+        record_branch_witness(&mut self.graph, branch, witness, verdict, detail)
+    }
+
+    /// Deterministic cross-branch witness matrix & compact synthesis packet (`ask synthesis`).
+    pub fn ask_branch_synthesis(&self) -> String {
+        format_branch_synthesis_packet(&self.graph)
     }
 
     /// Deterministic Gregorian calendar math (`delta` or `resolve`) backed by the Lean-4-verified `calendar` module.

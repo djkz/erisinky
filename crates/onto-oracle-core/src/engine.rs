@@ -3216,6 +3216,165 @@ pub fn find_swarm_memory(g: &OntologyGraph, query: &str, case_sensitive: bool) -
     }
 }
 
+/// Record a branch-level witness verdict (`wit:<branch>:<witness> = <PASS|FAIL>|<detail>`)
+/// for deterministic cross-branch evidence synthesis (`ask synthesis`).
+pub fn record_branch_witness(
+    g: &mut OntologyGraph,
+    branch: &str,
+    witness: &str,
+    verdict: &str,
+    detail: &str,
+) -> Result<String, String> {
+    let br = branch.trim().replace('|', "/").replace(':', "_");
+    let wit = witness.trim().replace('|', "/").replace(':', "_");
+    if br.is_empty() || wit.is_empty() {
+        return Err("branch witness requires non-empty branch and witness names".into());
+    }
+    let v = verdict.trim().to_ascii_uppercase();
+    if !matches!(v.as_str(), "PASS" | "FAIL") {
+        return Err(format!("invalid witness verdict `{verdict}` (expected PASS|FAIL)"));
+    }
+    let key = format!("wit:{br}:{wit}");
+    let clean_detail = detail.trim().replace('\n', " ");
+    g.meta.insert(key.clone(), format!("{v}|{clean_detail}"));
+    Ok(key)
+}
+
+/// Deterministic Rust Cross-Branch Evidence Reducer (`ask synthesis`):
+/// Builds the `Branch × Witness` matrix from recorded `wit:<branch>:<witness>` entries,
+/// identifies dominating vs complementary branches (e.g., B2 passes W1/fails W2, B3 passes W2/fails W1),
+/// and emits a compact (<600-tok) scoped synthesis packet referencing open Sheriff obligations and
+/// lossless Swarm Episode IDs (`ask show <ep_id>`).
+pub fn format_branch_synthesis_packet(g: &OntologyGraph) -> String {
+    let mut branches: BTreeSet<String> = BTreeSet::new();
+    let mut witnesses: BTreeSet<String> = BTreeSet::new();
+    let mut matrix: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+
+    for (k, v) in &g.meta {
+        if let Some(rest) = k.strip_prefix("wit:") {
+            if let Some((br, wit)) = rest.split_once(':') {
+                let (verdict, detail) = v.split_once('|').unwrap_or((v.as_str(), ""));
+                branches.insert(br.to_string());
+                witnesses.insert(wit.to_string());
+                matrix.insert((br.to_string(), wit.to_string()), (verdict.to_string(), detail.to_string()));
+            }
+        }
+    }
+    if branches.is_empty() || witnesses.is_empty() {
+        return "BRANCH_SYNTHESIS: no branch witnesses recorded (use `note` with `@w = witness(\"branch|witness|PASS|detail\")`)".into();
+    }
+
+    let total_w = witnesses.len();
+    let mut best_single: Option<(String, usize)> = None;
+    let mut branch_passes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut branch_fails: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+
+    for br in &branches {
+        let mut passed = Vec::new();
+        let mut failed = Vec::new();
+        for w in &witnesses {
+            if let Some((verdict, detail)) = matrix.get(&(br.clone(), w.clone())) {
+                if verdict == "PASS" {
+                    passed.push(w.clone());
+                } else {
+                    failed.push((w.clone(), detail.clone()));
+                }
+            }
+        }
+        if best_single.as_ref().map(|(_, n)| passed.len() > *n).unwrap_or(true) {
+            best_single = Some((br.clone(), passed.len()));
+        }
+        branch_passes.insert(br.clone(), passed);
+        branch_fails.insert(br.clone(), failed);
+    }
+
+    // Check witness coverage across the union of all branches
+    let mut covered_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut uncovered: Vec<String> = Vec::new();
+    for w in &witnesses {
+        let passers: Vec<String> = branches
+            .iter()
+            .filter(|br| matrix.get(&((*br).clone(), w.clone())).map(|(v, _)| v == "PASS").unwrap_or(false))
+            .cloned()
+            .collect();
+        if passers.is_empty() {
+            uncovered.push(w.clone());
+        } else {
+            covered_by.insert(w.clone(), passers);
+        }
+    }
+
+    let best_n = best_single.as_ref().map(|(_, n)| *n).unwrap_or(0);
+    let union_covered = covered_by.len();
+    let status = if best_n == total_w {
+        format!("DOMINATING_BRANCH ({})", best_single.as_ref().unwrap().0)
+    } else if union_covered > best_n {
+        format!("COMPLEMENTARY_SYNTHESIS_REQUIRED (union={union_covered}/{total_w} > best_single={best_n}/{total_w})")
+    } else {
+        format!("UNCOVERED_DEFECTS (union={union_covered}/{total_w}, best_single={best_n}/{total_w})")
+    };
+
+    let mut out = format!("=== BRANCH_SYNTHESIS [{status}] ===\nMATRIX ({} branches × {} witnesses):\n", branches.len(), total_w);
+    for br in &branches {
+        let cells: Vec<String> = witnesses
+            .iter()
+            .map(|w| {
+                let st = matrix.get(&(br.clone(), w.clone())).map(|(v, _)| v.as_str()).unwrap_or("?");
+                format!("{w}={st}")
+            })
+            .collect();
+        out.push_str(&format!("  {br}: {}\n", cells.join(" | ")));
+    }
+    if best_n < total_w {
+        out.push_str("WITNESS_OWNERSHIP:\n");
+        for (w, passers) in &covered_by {
+            out.push_str(&format!("  + {w}: passed by [{}]\n", passers.join(", ")));
+        }
+        for w in &uncovered {
+            out.push_str(&format!("  ! {w}: UNCOVERED (no branch passed yet)\n"));
+        }
+        out.push_str("BRANCH_FAILURES:\n");
+        for (br, fails) in &branch_fails {
+            for (w, det) in fails {
+                let d: String = det.chars().take(120).collect();
+                out.push_str(&format!("  - {br} failed {w}: {d}\n"));
+            }
+        }
+    }
+    // Include any open Sheriff obligations + relevant swarm episode refs
+    let open_obs: Vec<&Node> = g
+        .nodes
+        .values()
+        .filter(|n| n.kind == "obligation" && !matches!(n.status.as_str(), "RESOLVED" | "REFUTED" | "COVERED_BY_WITNESS" | "CERTIFIED"))
+        .collect();
+    if !open_obs.is_empty() {
+        out.push_str("OPEN_SHERIFF_OBLIGATIONS:\n");
+        for n in open_obs {
+            out.push_str(&format!("  [@{} | {}] {}\n", n.id, n.anchor, n.value));
+        }
+    }
+    let ep_refs: Vec<String> = g
+        .meta
+        .iter()
+        .filter_map(|(k, v)| {
+            let (_, ep_id, role, st, scope, title, _) = parse_swarm_ep_entry(k, v)?;
+            if branches.contains(scope) || branches.contains(ep_id) || role == "sheriff" {
+                Some(format!("  [{ep_id} | {role} | {st} | {scope}] {title}"))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !ep_refs.is_empty() {
+        out.push_str("RELEVANT_EPISODES (`ask show <ep_id>`):\n");
+        for ln in ep_refs {
+            out.push_str(&ln);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Pure, read-only memory search returning `(rendered_output, search_logs)` WITHOUT mutating `g`.
 /// Tracks unreadable anchors and NEVER emits `ZERO_HITS` or a 0-hit `SearchLog` if any anchor failed to read.
 pub fn find_memory_readonly(
@@ -8105,6 +8264,7 @@ pub fn cmd_dsl_with_source(
                         "assume" => "assumption",
                         "ob" | "sheriff" => "obligation",
                         "ep" => "episode",
+                        "wit" => "witness",
                         other => other,
                     }
                     .to_string();
@@ -8168,6 +8328,24 @@ pub fn cmd_dsl_with_source(
                         dirty = true;
                         if !quiet {
                             println!("<= EPISODE({ep_key})");
+                        }
+                        continue;
+                    }
+                    if kind == "witness" {
+                        // Format: `@w = witness("branch|witness_name|PASS|detail")` (or `branch=b2|witness=W1|verdict=PASS|detail=...`)
+                        let parts: Vec<&str> = val.splitn(4, '|').collect();
+                        fn strip_kv(s: &str) -> &str {
+                            s.split_once('=').map(|(_, v)| v).unwrap_or(s).trim()
+                        }
+                        let (br, wit, verdict, detail) = match parts.as_slice() {
+                            [b, w, v, d] => (strip_kv(b), strip_kv(w), strip_kv(v), strip_kv(d)),
+                            [b, w, v] => (strip_kv(b), strip_kv(w), strip_kv(v), ""),
+                            _ => return Err(format!("could not parse witness (expected `branch|witness|PASS/FAIL|detail`): {t}")),
+                        };
+                        let wkey = record_branch_witness(g, br, wit, verdict, detail)?;
+                        dirty = true;
+                        if !quiet {
+                            println!("<= WITNESS({wkey}={verdict})");
                         }
                         continue;
                     }
@@ -8998,6 +9176,13 @@ pub fn dispatch_with_source(
             } else {
                 outline_swarm_memory(g, lim, chars)
             };
+            if !quiet {
+                print!("{out}");
+            }
+            Ok(())
+        }
+        "synthesis" => {
+            let out = format_branch_synthesis_packet(g);
             if !quiet {
                 print!("{out}");
             }
@@ -10388,5 +10573,32 @@ mod tests {
             r_disp.unknowns
         );
         let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn cross_branch_witness_matrix_detects_complementary_and_dominating_branches() {
+        let mut g = OntologyGraph::default();
+        // MVCC B2/B3 complementary defect fixture:
+        // B2 passes W1_repro (nonzero frontier) but fails W2_budget (720 > 16);
+        // B3 passes W2_budget (8 <= 16) but fails W1_repro (key not found).
+        let dsl = r#"
+@ep_b2 = episode("builder|COMPLETED|b2|Fixed visibility by disabling drop|Retained all versions; passes repro.")
+@ep_b3 = episode("builder|COMPLETED|b3|Kept compaction budget|Compacted to 8 entries but dropped frontier key.")
+@w1 = witness("b2|W1_repro|PASS|post-flush visibility ok")
+@w2 = witness("b2|W2_budget|FAIL|total_versions=720 > 16")
+@w3 = witness("b3|W1_repro|FAIL|key not found on nonzero frontier")
+@w4 = witness("b3|W2_budget|PASS|total_versions=8 <= 16")
+"#;
+        cmd_dsl(&mut g, dsl).unwrap();
+        let pkt = format_branch_synthesis_packet(&g);
+        assert!(pkt.contains("COMPLEMENTARY_SYNTHESIS_REQUIRED (union=2/2 > best_single=1/2)"), "bad pkt:\n{pkt}");
+        assert!(pkt.contains("+ W1_repro: passed by [b2]"), "missing W1 owner:\n{pkt}");
+        assert!(pkt.contains("+ W2_budget: passed by [b3]"), "missing W2 owner:\n{pkt}");
+        assert!(pkt.contains("[ep_b2 | builder | COMPLETED | b2]"), "missing b2 episode ref:\n{pkt}");
+
+        // Once fresh synthesis child `b4_synth` passes BOTH W1 and W2 -> DOMINATING_BRANCH!
+        cmd_dsl(&mut g, "@w5 = witness(\"b4_synth|W1_repro|PASS|ok\")\n@w6 = witness(\"b4_synth|W2_budget|PASS|total_versions=8\")").unwrap();
+        let dom = format_branch_synthesis_packet(&g);
+        assert!(dom.contains("DOMINATING_BRANCH (b4_synth)"), "expected dominating branch:\n{dom}");
     }
 }
