@@ -8221,7 +8221,7 @@ pub fn cmd_dsl_with_source(
             let mut parts = rest.splitn(3, char::is_whitespace);
             let ob_id = parts.next().unwrap_or("").trim();
             let disp = parts.next().unwrap_or("").trim();
-            let note = parts.next().unwrap_or("").trim().trim_matches('"');
+            let note = parts.next().unwrap_or("").trim().trim_matches(&['"', '\''][..]);
             if ob_id.is_empty() || disp.is_empty() {
                 return Err(format!("could not parse dispose statement (expected `dispose @ob_id <RESOLVED|REFUTED|COVERED_BY_WITNESS|OPEN> \"note\"`): {t}"));
             }
@@ -8269,15 +8269,17 @@ pub fn cmd_dsl_with_source(
                     }
                     .to_string();
                     let inside = rhs[lp + 1..rp].trim();
-                    // Split `"value"[, anchor[, "match"]]` using an escape-aware quote scanner so `\"` inside descriptions never breaks anchors!
-                    let (val, anc, msub) = if let Some(s) = inside.strip_prefix('"') {
+                    // Split `"value"` or `'value'`[, anchor[, "match"]] using an escape-aware quote scanner
+                    // so single quotes work cleanly inside JSON tool calls with zero double-quote escaping!
+                    let (val, anc, msub) = if let Some(qch) = inside.chars().next().filter(|&c| c == '"' || c == '\'') {
+                        let s = &inside[qch.len_utf8()..];
                         let mut escaped = false;
                         let mut endq = None;
                         let mut unescaped = String::new();
                         for (idx, ch) in s.char_indices() {
                             if escaped {
                                 match ch {
-                                    '"' | '\\' => unescaped.push(ch),
+                                    '"' | '\'' | '\\' => unescaped.push(ch),
                                     'n' => unescaped.push('\n'),
                                     't' => unescaped.push('\t'),
                                     other => {
@@ -8288,7 +8290,7 @@ pub fn cmd_dsl_with_source(
                                 escaped = false;
                             } else if ch == '\\' {
                                 escaped = true;
-                            } else if ch == '"' {
+                            } else if ch == qch {
                                 endq = Some(idx);
                                 break;
                             } else {
@@ -8302,7 +8304,7 @@ pub fn cmd_dsl_with_source(
                             }
                             let after = after.trim_start_matches(',').trim();
                             if let Some((a_part, m_part)) = after.split_once(',') {
-                                (unescaped, a_part.trim().to_string(), m_part.trim().trim_matches('"').to_string())
+                                (unescaped, a_part.trim().to_string(), m_part.trim().trim_matches(&['"', '\''][..]).to_string())
                             } else {
                                 (unescaped, after.to_string(), String::new())
                             }
@@ -10550,14 +10552,16 @@ mod tests {
         assert!(handoff.contains("\"ep_id\":\"ep_sheriff_r1\""), "missing ep_sheriff_r1 in handoff:\n{handoff}");
         assert!(handoff.contains("p_flush:ep_b1_deadend"), "missing mirrored l2 handle in handoff:\n{handoff}");
 
-        // 5. Disposing Sheriff obligation via DSL clears open_sheriff_obligation taint!
+        // 5. Disposing Sheriff obligation via single-quoted DSL clears open_sheriff_obligation taint!
         cmd_dsl_with_source(
             &mut g,
-            r#"dispose @ob_c09 COVERED_BY_WITNESS "verified by test_nonzero_frontier""#,
+            "dispose @ob_c09 COVERED_BY_WITNESS 'verified by test_nonzero_frontier'\n@ob_sq = obligation('Single quoted JSON-safe obligation')",
             Some(&src),
             true,
         )
         .unwrap();
+        assert_eq!(g.nodes.get("ob_sq").map(|n| n.status.as_str()), Some("OPEN"));
+        cmd_dsl_with_source(&mut g, "dispose @ob_sq RESOLVED 'closed cleanly'", Some(&src), true).unwrap();
         let r_disp = compute_receipt_with_source(&g, None, Some(&src));
         assert!(
             !r_disp.taints.iter().any(|t| t.contains("open_sheriff_obligation")),
