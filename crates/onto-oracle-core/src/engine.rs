@@ -2949,6 +2949,273 @@ pub fn outline_memory_with_source(
     Ok(out)
 }
 
+fn parse_swarm_ep_entry<'a>(k: &'a str, v: &'a str) -> Option<(&'a str, &'a str, &'a str, &'a str, &'a str, &'a str, &'a str)> {
+    let rest = k.strip_prefix("ep:")?;
+    let (seq, ep_id) = rest.split_once(':')?;
+    let (hdr, body) = v.split_once('\n').unwrap_or((v, ""));
+    let mut parts = hdr.splitn(4, '|');
+    let role = parts.next().unwrap_or("swarm");
+    let status = parts.next().unwrap_or("LOG");
+    let scope = parts.next().unwrap_or("");
+    let title = parts.next().unwrap_or("");
+    Some((seq, ep_id, role, status, scope, title, body))
+}
+
+/// Record a lossless 0-context swarm episode (Architect round, Cold Sheriff critique,
+/// Builder `L2Handle` completion/dead-end, or Witness trace) inside `g.meta["ep:<seq>:<id>"]`.
+pub fn record_swarm_episode(
+    g: &mut OntologyGraph,
+    ep_id: &str,
+    role: &str,
+    status: &str,
+    scope: &str,
+    title: &str,
+    body: &str,
+) -> Result<String, String> {
+    let clean_id = ep_id.trim().trim_start_matches('@');
+    if clean_id.is_empty() {
+        return Err("swarm episode id cannot be empty".into());
+    }
+    let clean_role = if role.trim().is_empty() { "swarm" } else { role.trim() };
+    let clean_status = if status.trim().is_empty() { "LOG" } else { status.trim() };
+    let clean_scope = scope.trim().replace('|', "/").replace('\n', " ");
+    let clean_title = title.trim().replace('|', "/").replace('\n', " ");
+
+    // Idempotent update if an episode with the same `ep_id` already exists; else allocate next seq.
+    let existing_key = g
+        .meta
+        .keys()
+        .find(|k| k.starts_with("ep:") && k.rsplit_once(':').map(|(_, id)| id == clean_id).unwrap_or(false))
+        .cloned();
+    let key = if let Some(k) = existing_key {
+        k
+    } else {
+        let next_seq = g
+            .meta
+            .get("ep_seq")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+            + 1;
+        g.meta.insert("ep_seq".into(), next_seq.to_string());
+        format!("ep:{next_seq:04}:{clean_id}")
+    };
+    let val = format!("{clean_role}|{clean_status}|{clean_scope}|{clean_title}\n{body}");
+    g.meta.insert(key.clone(), val);
+
+    // Mirror builder / dead-end episodes into `l2:<scope>:<ep_id>` for slice handoff visibility.
+    if !clean_scope.is_empty()
+        && (clean_role.eq_ignore_ascii_case("builder")
+            || clean_status.to_ascii_uppercase().starts_with("DEAD_END"))
+    {
+        let l2_summary = if clean_title.is_empty() {
+            format!("[{clean_status}] {ep_id}")
+        } else {
+            format!("[{clean_status}] {clean_title}")
+        };
+        g.meta.insert(format!("l2:{clean_scope}:{clean_id}"), l2_summary);
+    }
+    Ok(key)
+}
+
+/// Apply an explicit mandatory disposition to a Sheriff obligation node (`kind == "obligation"`).
+pub fn dispose_sheriff_obligation(
+    g: &mut OntologyGraph,
+    id: &str,
+    disposition: &str,
+    note: &str,
+) -> Result<(), String> {
+    let clean_id = id.trim().trim_start_matches('@');
+    let disp = disposition.trim().to_ascii_uppercase();
+    if !matches!(
+        disp.as_str(),
+        "OPEN" | "RESOLVED" | "REFUTED" | "COVERED_BY_WITNESS" | "CERTIFIED"
+    ) {
+        return Err(format!(
+            "invalid obligation disposition `{disposition}` (expected OPEN|RESOLVED|REFUTED|COVERED_BY_WITNESS|CERTIFIED)"
+        ));
+    }
+    let Some(node) = g.nodes.get_mut(clean_id) else {
+        return Err(format!("obligation node `@{clean_id}` not found"));
+    };
+    if node.kind != "obligation" {
+        return Err(format!("node `@{clean_id}` has kind `{}`, not `obligation`", node.kind));
+    }
+    node.status = disp.clone();
+    node.proof = if note.trim().is_empty() {
+        format!("disposition={disp}")
+    } else {
+        format!("disposition={disp}: {}", note.trim())
+    };
+    Ok(())
+}
+
+/// Chronological `<1 ms` 0-Context Swarm Episode TOC + Sheriff Obligations + `l2:` handles
+/// for code vaults (`ask outline` in the 3-layer Architect <-> Sheriff <-> Builder workflow).
+pub fn outline_swarm_memory(g: &OntologyGraph, limit: usize, max_chars: usize) -> String {
+    let eff_limit = if limit == 0 { 80 } else { limit.min(200) };
+    let eff_chars = if max_chars == 0 { 220 } else { max_chars.clamp(60, 400) };
+
+    let mut eps: Vec<(&str, &str, &str, &str, &str, &str)> = g
+        .meta
+        .iter()
+        .filter_map(|(k, v)| {
+            let (seq, ep_id, role, status, scope, title, body) = parse_swarm_ep_entry(k, v)?;
+            let preview = if !title.is_empty() {
+                title
+            } else {
+                body.lines().find(|l| !l.trim().is_empty()).unwrap_or("")
+            };
+            Some((seq, ep_id, role, status, scope, preview))
+        })
+        .collect();
+    eps.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+    let total_eps = eps.len();
+    let start = total_eps.saturating_sub(eff_limit);
+    let slice = &eps[start..];
+
+    let mut obs: Vec<&Node> = g
+        .nodes
+        .values()
+        .filter(|n| n.kind == "obligation")
+        .collect();
+    obs.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let mut out = format!(
+        "SWARM_OUTLINE ({}/{} episodes, {} sheriff_obligations):\n",
+        slice.len(),
+        total_eps,
+        obs.len()
+    );
+    if slice.is_empty() {
+        out.push_str("  (no swarm episodes recorded yet; use `note` with `@ep = episode(...)`)\n");
+    } else {
+        for &(_, ep_id, role, status, scope, preview) in slice {
+            let clean: String = preview.chars().take(eff_chars).collect();
+            let scope_tag = if scope.is_empty() { String::new() } else { format!(" | {scope}") };
+            out.push_str(&format!("  [{ep_id} | {role} | {status}{scope_tag}] {clean}\n"));
+        }
+    }
+    if !obs.is_empty() {
+        out.push_str("SHERIFF_OBLIGATIONS:\n");
+        for n in &obs {
+            let disp = if n.proof.is_empty() { String::new() } else { format!(" ({})", n.proof) };
+            let anc = if n.anchor.is_empty() { "global" } else { n.anchor.as_str() };
+            out.push_str(&format!("  [@{} | {} | {}] {}{}\n", n.id, n.status, anc, n.value, disp));
+        }
+    }
+    let l2s: Vec<(&str, &str)> = g
+        .meta
+        .iter()
+        .filter_map(|(k, v)| k.strip_prefix("l2:").map(|hk| (hk, v.as_str())))
+        .collect();
+    if !l2s.is_empty() {
+        out.push_str("L2_HANDLES:\n");
+        for (hk, v) in l2s {
+            let clean: String = v.chars().take(eff_chars).collect();
+            out.push_str(&format!("  [l2:{hk}] {clean}\n"));
+        }
+    }
+    out
+}
+
+/// Lossless retrieval of a recorded swarm episode (`ask show <ep_id> [--lines a:b]`) on a code vault.
+pub fn show_swarm_episode(
+    g: &OntologyGraph,
+    ep_id: &str,
+    lines_spec: Option<&str>,
+) -> Result<String, String> {
+    let target = ep_id.trim().trim_start_matches('@');
+    let found = g.meta.iter().find_map(|(k, v)| {
+        let (_, id, role, status, scope, title, body) = parse_swarm_ep_entry(k, v)?;
+        if id == target || k == target {
+            Some((id, role, status, scope, title, body))
+        } else {
+            None
+        }
+    });
+    let Some((id, role, status, scope, title, body)) = found else {
+        return Err(format!("swarm episode `{ep_id}` not found"));
+    };
+    let all_lines: Vec<&str> = body.lines().collect();
+    let (lo, hi) = if let Some(spec) = lines_spec {
+        if let Some((a, b)) = spec.split_once(':') {
+            let s = a.trim().parse::<usize>().unwrap_or(1).max(1);
+            let e = b.trim().parse::<usize>().unwrap_or(all_lines.len()).max(s);
+            (s, e.min(all_lines.len()))
+        } else {
+            let s = spec.trim().parse::<usize>().unwrap_or(1).max(1);
+            (s, s.min(all_lines.len()))
+        }
+    } else {
+        (1, all_lines.len())
+    };
+    let scope_tag = if scope.is_empty() { "global" } else { scope };
+    let mut out = format!("=== {id} ({role} | {status} | scope={scope_tag}) ===\n");
+    if !title.is_empty() {
+        out.push_str(&format!("TITLE: {title}\n"));
+    }
+    if all_lines.is_empty() {
+        out.push_str("(empty body)\n");
+    } else if lo <= hi {
+        for (idx, ln) in all_lines[lo - 1..hi].iter().enumerate() {
+            out.push_str(&format!("L{}: {ln}\n", lo + idx));
+        }
+    }
+    Ok(out)
+}
+
+/// Literal / `|`-OR search across swarm episodes, Sheriff obligations, and `l2:` handles on a code vault.
+pub fn find_swarm_memory(g: &OntologyGraph, query: &str, case_sensitive: bool) -> String {
+    let terms: Vec<String> = query
+        .split('|')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| if case_sensitive { s.to_string() } else { s.to_ascii_lowercase() })
+        .collect();
+    if terms.is_empty() {
+        return "SWARM_FIND: empty query".into();
+    }
+    let matches_any = |text: &str| -> bool {
+        if case_sensitive {
+            terms.iter().any(|t| text.contains(t))
+        } else {
+            let low = text.to_ascii_lowercase();
+            terms.iter().any(|t| low.contains(t))
+        }
+    };
+    let mut hits: Vec<String> = Vec::new();
+    for (k, v) in &g.meta {
+        if let Some((_, ep_id, role, status, scope, title, body)) = parse_swarm_ep_entry(k, v) {
+            if matches_any(ep_id) || matches_any(title) || matches_any(scope) {
+                hits.push(format!("[{ep_id} | {role} | {status}] TITLE: {title}"));
+            }
+            for (idx, ln) in body.lines().enumerate() {
+                if matches_any(ln) {
+                    let clip: String = ln.chars().take(180).collect();
+                    hits.push(format!("[{ep_id}:L{}] {clip}", idx + 1));
+                }
+            }
+        } else if let Some(hk) = k.strip_prefix("l2:") {
+            if matches_any(hk) || matches_any(v) {
+                hits.push(format!("[l2:{hk}] {v}"));
+            }
+        }
+    }
+    for n in g.nodes.values().filter(|n| n.kind == "obligation") {
+        let line = format!("@{} [{}|{}] {} {}", n.id, n.status, n.anchor, n.value, n.proof);
+        if matches_any(&line) {
+            hits.push(format!("[OBLIGATION] {line}"));
+        }
+    }
+    if hits.is_empty() {
+        format!("SWARM_FIND ({query}): ZERO_HITS")
+    } else {
+        let total = hits.len();
+        hits.truncate(60);
+        format!("SWARM_FIND ({query}) — {total} hit(s):\n{}", hits.join("\n"))
+    }
+}
+
 /// Pure, read-only memory search returning `(rendered_output, search_logs)` WITHOUT mutating `g`.
 /// Tracks unreadable anchors and NEVER emits `ZERO_HITS` or a 0-hit `SearchLog` if any anchor failed to read.
 pub fn find_memory_readonly(
@@ -4839,6 +5106,22 @@ pub fn compute_receipt_with_source(
             } else if n.status != "CERTIFIED" {
                 unknowns.push(format!("unverified_axiom:{}", n.id));
             }
+        } else if n.kind == "obligation" {
+            tracked_obligations += 1;
+            let disp_suffix = if n.proof.is_empty() { String::new() } else { format!(" ({})", n.proof) };
+            trust_items.push(format!(
+                "SHERIFF_OBLIGATION [{}|{}] {} = {}{}",
+                n.status, n.anchor, n.id, n.value, disp_suffix
+            ));
+            match n.status.as_str() {
+                "CERTIFIED" => {}
+                "RESOLVED" | "REFUTED" | "COVERED_BY_WITNESS" => {
+                    unknowns.push(format!("disposed_sheriff_obligation:{}:{}", n.status.to_lowercase(), n.id));
+                }
+                _ => {
+                    taints.push(format!("open_sheriff_obligation:{}", n.id));
+                }
+            }
         } else if n.status == "WAIVED" {
             tracked_obligations += 1;
             trust_items.push(format!("WAIVED_OBLIGATION [{}] {} ({})", n.anchor, n.id, n.proof));
@@ -6390,6 +6673,37 @@ pub fn format_builder_handoff_json(
     };
     let root_arr: Vec<String> = root_contracts.iter().map(|n| fmt_node(n)).collect();
 
+    let mut sheriff_obs: Vec<&Node> = g
+        .nodes
+        .values()
+        .filter(|n| n.kind == "obligation")
+        .collect();
+    sheriff_obs.sort_by(|a, b| a.id.cmp(&b.id));
+    let sheriff_obs_arr: Vec<String> = sheriff_obs.iter().map(|n| fmt_node(n)).collect();
+
+    let mut swarm_eps: Vec<(&str, &str, &str, &str, &str, &str)> = g
+        .meta
+        .iter()
+        .filter_map(|(k, v)| {
+            let (seq, ep_id, role, status, scope, title, _) = parse_swarm_ep_entry(k, v)?;
+            Some((seq, ep_id, role, status, scope, title))
+        })
+        .collect();
+    swarm_eps.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+    let swarm_eps_arr: Vec<String> = swarm_eps
+        .iter()
+        .map(|(_, ep_id, role, status, scope, title)| {
+            format!(
+                "{{\"ep_id\":{},\"role\":{},\"status\":{},\"scope\":{},\"title\":{}}}",
+                json_esc(ep_id),
+                json_esc(role),
+                json_esc(status),
+                json_esc(scope),
+                json_esc(title),
+            )
+        })
+        .collect();
+
     let allow_host_slab_stat = source.map(|v| v.host_root().is_some()).unwrap_or(true);
     let mut slice_objs = Vec::new();
     for s in slices {
@@ -6400,8 +6714,23 @@ pub fn format_builder_handoff_json(
             }
         }
         let mut obligations = Vec::new();
+        let mut seen_ob_ids: HashSet<String> = HashSet::new();
         for nid in &s.nodes {
             if let Some(n) = g.nodes.get(nid) {
+                if seen_ob_ids.insert(n.id.clone()) {
+                    obligations.push(fmt_node(n));
+                }
+            }
+        }
+        // Carry Sheriff obligations anchored to this slice's files (or global/unanchored) into slice handoff!
+        for n in &sheriff_obs {
+            let (base_anc, _) = parse_line_anchor(&n.anchor);
+            let norm_anc = crate::native_graph::normalize_anchor_path(&base_anc);
+            let applies = norm_anc.is_empty()
+                || s.editable.iter().any(|f| f == &norm_anc)
+                || s.create.iter().any(|f| f == &norm_anc)
+                || s.readonly_deps.iter().any(|f| f == &norm_anc);
+            if applies && seen_ob_ids.insert(n.id.clone()) {
                 obligations.push(fmt_node(n));
             }
         }
@@ -6457,9 +6786,10 @@ pub fn format_builder_handoff_json(
         for (k, v) in &g.meta {
             if let Some(hk) = k.strip_prefix("l2:") {
                 let slice_match = hk == s.name || hk.starts_with(&format!("{}:", s.name));
+                let node_match = s.nodes.iter().any(|nid| hk == nid.as_str() || hk.starts_with(&format!("{nid}:")));
                 let file_match = s.editable.iter().any(|f| hk == f.as_str() || hk.starts_with(&format!("{f}:")))
                     || s.create.iter().any(|f| hk == f.as_str() || hk.starts_with(&format!("{f}:")));
-                if slice_match || file_match {
+                if slice_match || node_match || file_match {
                     l2_handles.push(format!("{{\"handle\":{},\"summary\":{}}}", json_esc(hk), json_esc(v)));
                 }
             }
@@ -6480,9 +6810,11 @@ pub fn format_builder_handoff_json(
     }
 
     format!(
-        "{{\"schema_version\":1,\"mode\":\"builder_handoff\",\"workspace_revision\":{},\"root_contracts\":[{}],\"slices\":[{}]}}",
+        "{{\"schema_version\":1,\"mode\":\"builder_handoff\",\"workspace_revision\":{},\"root_contracts\":[{}],\"sheriff_obligations\":[{}],\"swarm_episodes\":[{}],\"slices\":[{}]}}",
         json_esc(rev),
         root_arr.join(","),
+        sheriff_obs_arr.join(","),
+        swarm_eps_arr.join(","),
         slice_objs.join(","),
     )
 }
@@ -7725,6 +8057,22 @@ pub fn cmd_dsl_with_source(
         if t.is_empty() || t.starts_with('#') || t.starts_with("<=") || t == "<think>" || t == "</think>" {
             continue;
         }
+        if let Some(rest) = t.strip_prefix("dispose ") {
+            let rest = rest.trim();
+            let mut parts = rest.splitn(3, char::is_whitespace);
+            let ob_id = parts.next().unwrap_or("").trim();
+            let disp = parts.next().unwrap_or("").trim();
+            let note = parts.next().unwrap_or("").trim().trim_matches('"');
+            if ob_id.is_empty() || disp.is_empty() {
+                return Err(format!("could not parse dispose statement (expected `dispose @ob_id <RESOLVED|REFUTED|COVERED_BY_WITNESS|OPEN> \"note\"`): {t}"));
+            }
+            dispose_sheriff_obligation(g, ob_id, disp, note)?;
+            dirty = true;
+            if !quiet {
+                println!("<= DISPOSED({ob_id} -> {disp})");
+            }
+            continue;
+        }
         if let Some(rest) = t.strip_prefix('@') {
             // Edge syntax: `@src -rel-> @dst` (ONLY when `->` occurs outside quotes and not after `=` node assignment!)
             let unquoted = strip_quoted_literals(rest);
@@ -7755,6 +8103,8 @@ pub fn cmd_dsl_with_source(
                         "inv" => "invariant",
                         "constr" | "req" => "constraint",
                         "assume" => "assumption",
+                        "ob" | "sheriff" => "obligation",
+                        "ep" => "episode",
                         other => other,
                     }
                     .to_string();
@@ -7804,6 +8154,23 @@ pub fn cmd_dsl_with_source(
                     } else {
                         (inside.to_string(), String::new(), String::new())
                     };
+                    if kind == "episode" {
+                        // Format: `@ep_id = episode("role|status|scope|title|body")` (or 3/4 pipe-separated parts)
+                        let parts: Vec<&str> = val.splitn(5, '|').collect();
+                        let (role, status, scope, title, body) = match parts.as_slice() {
+                            [r, st, sc, ti, bo] => (*r, *st, *sc, *ti, *bo),
+                            [r, st, ti, bo] => (*r, *st, anc.as_str(), *ti, *bo),
+                            [r, ti, bo] => (*r, "LOG", anc.as_str(), *ti, *bo),
+                            [ti, bo] => ("swarm", "LOG", anc.as_str(), *ti, *bo),
+                            _ => ("swarm", "LOG", anc.as_str(), val.as_str(), ""),
+                        };
+                        let ep_key = record_swarm_episode(g, &id, role, status, scope, title, body)?;
+                        dirty = true;
+                        if !quiet {
+                            println!("<= EPISODE({ep_key})");
+                        }
+                        continue;
+                    }
                     let mut argv = vec!["node".into(), id.clone(), kind, val];
                     if !anc.is_empty() {
                         argv.push("--anchor".into());
@@ -8624,7 +8991,13 @@ pub fn dispatch_with_source(
                 .find(|w| w[0] == "--chars")
                 .and_then(|w| w[1].parse::<usize>().ok())
                 .unwrap_or(220);
-            let out = outline_memory_with_source(g, source, lim, chars)?;
+            let is_mem_bank = g.meta.get("vault_kind").map(String::as_str) == Some("memory_bank")
+                || g.meta.contains_key("bank_root");
+            let out = if is_mem_bank {
+                outline_memory_with_source(g, source, lim, chars)?
+            } else {
+                outline_swarm_memory(g, lim, chars)
+            };
             if !quiet {
                 print!("{out}");
             }
@@ -8640,6 +9013,16 @@ pub fn dispatch_with_source(
                     "--user-only" => { user_only = true; j += 1; }
                     "--lines" => { lines_spec = args.get(j + 1).map(String::as_str); j += 2; }
                     _ => { j += 1; }
+                }
+            }
+            let is_mem_bank = g.meta.get("vault_kind").map(String::as_str) == Some("memory_bank")
+                || g.meta.contains_key("bank_root");
+            if !is_mem_bank {
+                if let Ok(out) = show_swarm_episode(g, aid, lines_spec) {
+                    if !quiet {
+                        print!("{out}");
+                    }
+                    return Ok(false);
                 }
             }
             cmd_show(g, aid, user_only, lines_spec, source)
@@ -8772,7 +9155,9 @@ pub fn dispatch_with_source(
             // until proved, refuted, waived, or edge-resolved! `axiom` records file hash provenance.
             let mut axiom_meta = String::new();
             let is_anchored_line = matches!(status.as_str(), "ANCHORED_LINE" | "VERIFIED");
-            let final_status = if is_anchored_line && g.nodes.get(&id).map(|n| n.status == "RED_CONFIRMED").unwrap_or(false) {
+            let final_status = if kind == "obligation" {
+                "OPEN".to_string()
+            } else if is_anchored_line && g.nodes.get(&id).map(|n| n.status == "RED_CONFIRMED").unwrap_or(false) {
                 "RED_CONFIRMED".to_string()
             } else if is_anchored_line && matches!(kind.as_str(), "assumption" | "candidate" | "theorem") {
                 "ASSERTED".to_string()
@@ -9928,6 +10313,80 @@ mod tests {
         assert!(out.contains("Pearl Export drum set"), "missing s01 topic:\n{out}");
         assert!(out.contains("breakfast recipes"), "missing s02 head:\n{out}");
         assert!(out.contains("espresso machine"), "missing s02 trailing disclosure:\n{out}");
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn swarm_memory_bus_and_sheriff_obligation_carry_roundtrip() {
+        let td = std::env::temp_dir().join(format!("onto_swarm_bus_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(td.join("src")).unwrap();
+        std::fs::create_dir_all(td.join("tests")).unwrap();
+        std::fs::write(td.join("src/flush.cc"), "void flush() {\n  int frontier = 0;\n}\n").unwrap();
+        std::fs::write(td.join("tests/test.cc"), "int main() { return 0; }\n").unwrap();
+        let src = crate::FsSourceView::new(&td);
+        let mut g = OntologyGraph::default();
+        ingest_code_from_source(&mut g, &src, true).unwrap();
+
+        // 1. Record Architect plan + Cold Sheriff obligation + Builder L2 dead-end episode via 4-verb DSL
+        let dsl = r#"
+@p_flush = plan("Fix MVCC compaction frontier", src/flush.cc:1)
+@ob_c09 = obligation("Preserve nonzero frontier snapshot visibility after compaction", src/flush.cc:2)
+@ep_sheriff_r1 = episode("sheriff|REJECT|src/flush.cc|Missing nonzero-frontier guard|Counterexample: snapshot seq=10 with frontier=5 drops key on flush.")
+@ep_b1_deadend = episode("builder|DEAD_END|p_flush|Tried keeping all versions|Failed storage budget test: 720 > 16 entries.")
+"#;
+        cmd_dsl_with_source(&mut g, dsl, Some(&src), true).unwrap();
+
+        // 2. Honesty Lattice: OPEN Sheriff obligation MUST taint receipt!
+        let r_open = compute_receipt_with_source(&g, None, Some(&src));
+        assert_eq!(r_open.verdict, "TAINTED", "OPEN sheriff obligation must taint receipt");
+        assert!(
+            r_open.taints.iter().any(|t| t == "open_sheriff_obligation:ob_c09"),
+            "missing open_sheriff_obligation taint: {:?}",
+            r_open.taints
+        );
+
+        // 3. 0-Context Swarm Outline / Show / Find work on code vaults!
+        let outline = outline_swarm_memory(&g, 80, 200);
+        assert!(outline.contains("[ep_sheriff_r1 | sheriff | REJECT | src/flush.cc] Missing nonzero-frontier guard"), "bad outline:\n{outline}");
+        assert!(outline.contains("[ep_b1_deadend | builder | DEAD_END | p_flush] Tried keeping all versions"), "missing dead-end:\n{outline}");
+        assert!(outline.contains("[@ob_c09 | OPEN | src/flush.cc:2]"), "missing obligation:\n{outline}");
+        assert!(outline.contains("[l2:p_flush:ep_b1_deadend]"), "builder dead-end must auto-mirror l2 handle:\n{outline}");
+
+        let shown = show_swarm_episode(&g, "ep_sheriff_r1", None).unwrap();
+        assert!(shown.contains("snapshot seq=10 with frontier=5 drops key on flush."), "bad show:\n{shown}");
+
+        let found = find_swarm_memory(&g, "720|frontier", false);
+        assert!(found.contains("ep_sheriff_r1") && found.contains("ep_b1_deadend") && found.contains("ob_c09"), "bad find:\n{found}");
+
+        // 4. Builder handoff JSON carries BOTH sheriff_obligations AND swarm_episodes TOC + l2_handles!
+        let (slices, _, _) = compute_plan_slices_with_source(&g, Some(&src));
+        let handoff = format_builder_handoff_json(&g, &slices, None, Some(&src));
+        assert!(handoff.contains("\"sheriff_obligations\":["), "missing sheriff_obligations:\n{handoff}");
+        assert!(handoff.contains("\"id\":\"ob_c09\""), "missing ob_c09 in handoff:\n{handoff}");
+        assert!(handoff.contains("\"swarm_episodes\":["), "missing swarm_episodes:\n{handoff}");
+        assert!(handoff.contains("\"ep_id\":\"ep_sheriff_r1\""), "missing ep_sheriff_r1 in handoff:\n{handoff}");
+        assert!(handoff.contains("p_flush:ep_b1_deadend"), "missing mirrored l2 handle in handoff:\n{handoff}");
+
+        // 5. Disposing Sheriff obligation via DSL clears open_sheriff_obligation taint!
+        cmd_dsl_with_source(
+            &mut g,
+            r#"dispose @ob_c09 COVERED_BY_WITNESS "verified by test_nonzero_frontier""#,
+            Some(&src),
+            true,
+        )
+        .unwrap();
+        let r_disp = compute_receipt_with_source(&g, None, Some(&src));
+        assert!(
+            !r_disp.taints.iter().any(|t| t.contains("open_sheriff_obligation")),
+            "disposed obligation should clear taint: {:?}",
+            r_disp.taints
+        );
+        assert!(
+            r_disp.unknowns.iter().any(|u| u == "disposed_sheriff_obligation:covered_by_witness:ob_c09"),
+            "expected non-taint disposed unknown: {:?}",
+            r_disp.unknowns
+        );
         let _ = std::fs::remove_dir_all(&td);
     }
 }

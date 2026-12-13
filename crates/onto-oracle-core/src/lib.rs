@@ -23,14 +23,15 @@ pub use engine::{
     bank_fingerprint, cmd_dsl, cmd_dsl_with_source, cmd_prove_in_dir, cmd_prove_quiet,
     compute_boundary_cut_for_targets, compute_plan_slices, compute_plan_slices_with_source,
     compute_receipt, compute_receipt_with_source, date_cmd_to_string, dispatch, dispatch_with_source,
-    find_memory_readonly, find_memory_to_string, format_boundary_cut, format_boundary_cut_bounded,
-    format_builder_handoff_json, format_memory_absent, format_memory_absent_from_searches,
-    format_memory_timeline, format_plan_json,
-    format_receipt_json, format_worker_packet, format_worker_packet_with_counter,
-    format_worker_packet_with_counter_and_source, format_worker_packet_with_source, ingest_bank_to_string,
-    ingest_code_from_source, is_invalid_red_failure, is_raw_code_edge, outline_memory_with_source,
+    dispose_sheriff_obligation, find_memory_readonly, find_memory_to_string, find_swarm_memory,
+    format_boundary_cut, format_boundary_cut_bounded, format_builder_handoff_json,
+    format_memory_absent, format_memory_absent_from_searches, format_memory_timeline,
+    format_plan_json, format_receipt_json, format_worker_packet, format_worker_packet_with_counter,
+    format_worker_packet_with_counter_and_source, format_worker_packet_with_source,
+    ingest_bank_to_string, ingest_code_from_source, is_invalid_red_failure, is_raw_code_edge,
+    outline_memory_with_source, outline_swarm_memory, record_swarm_episode,
     refresh_working_anchors, refresh_working_anchors_with_source, run_cli, show_anchor_to_string,
-    show_anchor_to_string_with_source,
+    show_anchor_to_string_with_source, show_swarm_episode,
     IngestStats, PlanSlice, ReceiptReport,
 };
 pub use store::{Anchor, Edge, Node, OntologyGraph, SearchLog, VaultLock};
@@ -428,6 +429,45 @@ impl Oracle {
         source: &dyn SourceView,
     ) -> Result<String, String> {
         outline_memory_with_source(&self.graph, Some(source), limit, max_chars)
+    }
+
+    /// Chronological `<1 ms` 0-Context Swarm Episode TOC + Sheriff obligations + `l2:` handles on code vaults.
+    pub fn ask_swarm_outline(&self, limit: usize, max_chars: usize) -> String {
+        outline_swarm_memory(&self.graph, limit, max_chars)
+    }
+
+    /// Lossless retrieval of a recorded swarm episode (`ask show <ep_id> [--lines a:b]`) on code vaults.
+    pub fn ask_swarm_show(&self, ep_id: &str, lines_spec: Option<&str>) -> Result<String, String> {
+        show_swarm_episode(&self.graph, ep_id, lines_spec)
+    }
+
+    /// Literal / `|`-OR search across swarm episodes, Sheriff obligations, and `l2:` handles on code vaults.
+    pub fn ask_swarm_find(&self, query: &str, case_sensitive: bool) -> String {
+        find_swarm_memory(&self.graph, query, case_sensitive)
+    }
+
+    /// Record a lossless 0-Context swarm episode into the vault's Swarm Memory Bus.
+    pub fn record_episode(
+        &mut self,
+        ep_id: &str,
+        role: &str,
+        status: &str,
+        scope: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<String, String> {
+        record_swarm_episode(&mut self.graph, ep_id, role, status, scope, title, body)
+    }
+
+    /// Apply a mandatory disposition (`RESOLVED` | `REFUTED` | `COVERED_BY_WITNESS` | `CERTIFIED` | `OPEN`)
+    /// to an existing Sheriff obligation node.
+    pub fn dispose_obligation(
+        &mut self,
+        id: &str,
+        disposition: &str,
+        note: &str,
+    ) -> Result<(), String> {
+        dispose_sheriff_obligation(&mut self.graph, id, disposition, note)
     }
 
     /// Deterministic Gregorian calendar math (`delta` or `resolve`) backed by the Lean-4-verified `calendar` module.
