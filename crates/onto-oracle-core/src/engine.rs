@@ -377,13 +377,14 @@ pub fn format_receipt_json(g: &OntologyGraph, r: &ReceiptReport, relocated: usiz
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     format!(
-        "{{\"schema_version\":1,\"oracle_version\":\"0.12.2\",\"receipt_id\":{},\"revision\":{},\"verdict\":{},\"tainted\":{},\"relocated\":{},\"stale\":{},\"taints\":{},\"unknown_surfaces\":{},\"trust_items\":{},\"scope\":{},\"tcb\":{},\"counts\":{{\"anchors\":{},\"symbols\":{},\"sync_sites\":{},\"working\":{},\"certified\":{},\"tested_dynamic\":{},\"stale\":{},\"open_assumptions\":{},\"open_mutants\":{},\"proofs\":{}}},\"obligations\":{}}}",
+        "{{\"schema_version\":1,\"oracle_version\":\"0.12.2\",\"receipt_id\":{},\"revision\":{},\"verdict\":{},\"tainted\":{},\"relocated\":{},\"stale\":{},\"unaccounted_files\":{},\"taints\":{},\"unknown_surfaces\":{},\"trust_items\":{},\"scope\":{},\"tcb\":{},\"counts\":{{\"anchors\":{},\"symbols\":{},\"sync_sites\":{},\"working\":{},\"certified\":{},\"tested_dynamic\":{},\"stale\":{},\"open_assumptions\":{},\"open_mutants\":{},\"proofs\":{}}},\"obligations\":{}}}",
         json_esc(&r.receipt_hash),
         revision,
         json_esc(&r.verdict),
         !r.taints.is_empty(),
         relocated,
         staled,
+        json_str_arr(&r.unaccounted),
         json_str_arr(&r.taints),
         json_str_arr(&r.unknowns),
         json_str_arr(&r.trust_items),
@@ -5554,6 +5555,7 @@ pub struct PlanSlice {
     pub depends_on: Vec<String>,
     pub cycle_broken: bool,
     pub editable: Vec<String>,
+    pub create: Vec<String>,
     pub readonly_deps: Vec<String>,
     pub nodes: Vec<String>,
     pub sync_sites: usize,
@@ -6169,6 +6171,18 @@ pub fn compute_plan_slices_with_source(
             .take(12)
             .map(|(f, cnt, why)| format!("{f} ({cnt}e:{why})"))
             .collect();
+        let create_paths: Vec<String> = {
+            let mut cs = BTreeSet::new();
+            for (k, owner) in &g.meta {
+                if let Some(new_path) = k.strip_prefix("create:") {
+                    let norm_owner = crate::native_graph::normalize_anchor_path(owner);
+                    if flist.iter().any(|f| f == &norm_owner) && !flist.iter().any(|f| f == new_path) {
+                        cs.insert(new_path.to_string());
+                    }
+                }
+            }
+            cs.into_iter().collect()
+        };
         slices.push(PlanSlice {
             slice: idx + 1,
             wave,
@@ -6176,6 +6190,7 @@ pub fn compute_plan_slices_with_source(
             depends_on: dep_names,
             cycle_broken,
             editable: flist,
+            create: create_paths,
             readonly_deps: ros,
             nodes: node_ids,
             sync_sites: sync_n,
@@ -6196,13 +6211,14 @@ pub fn format_plan_json(slices: &[PlanSlice]) -> String {
     for (idx, s) in slices.iter().enumerate() {
         if idx > 0 { out.push(','); }
         out.push_str(&format!(
-            "{{\"slice\":{},\"wave\":{},\"name\":{},\"depends_on\":{},\"cycle_broken\":{},\"editable\":{},\"readonly_deps\":{},\"nodes\":{},\"sync_sites\":{},\"lock_hotspot\":{},\"est_prompt_toks\":{},\"est_gen_toks\":{},\"rec_ctx\":{},\"outside_boundaries\":{},\"untested_public_entries\":{},\"async_boundaries\":{}}}",
+            "{{\"slice\":{},\"wave\":{},\"name\":{},\"depends_on\":{},\"cycle_broken\":{},\"editable\":{},\"create\":{},\"readonly_deps\":{},\"nodes\":{},\"sync_sites\":{},\"lock_hotspot\":{},\"est_prompt_toks\":{},\"est_gen_toks\":{},\"rec_ctx\":{},\"outside_boundaries\":{},\"untested_public_entries\":{},\"async_boundaries\":{}}}",
             s.slice,
             s.wave,
             json_esc(&s.name),
             json_str_arr(&s.depends_on),
             s.cycle_broken,
             json_str_arr(&s.editable),
+            json_str_arr(&s.create),
             json_str_arr(&s.readonly_deps),
             json_str_arr(&s.nodes),
             s.sync_sites,
@@ -6277,15 +6293,24 @@ pub fn format_builder_handoff_json(
         for f in &s.editable {
             mount_list.push((f.as_str(), "rw"));
         }
-        for f in &s.readonly_deps {
+        for f in &s.create {
             if !s.editable.contains(f) {
+                mount_list.push((f.as_str(), "create"));
+            }
+        }
+        for f in &s.readonly_deps {
+            if !s.editable.contains(f) && !s.create.contains(f) {
                 mount_list.push((f.as_str(), "ro"));
             }
         }
         for (path, access) in mount_list {
-            let cur_h = compute_target_hash_with_source(g, path, source)
-                .map(|(_, h)| h)
-                .unwrap_or_else(|| "missing".into());
+            let cur_h = if access == "create" {
+                "absent".into()
+            } else {
+                compute_target_hash_with_source(g, path, source)
+                    .map(|(_, h)| h)
+                    .unwrap_or_else(|| "missing".into())
+            };
             let (kv_status, kv_slab, kv_tokens) = if let Some(val) = g.meta.get(&format!("kv:{path}")) {
                 let parts: Vec<&str> = val.split('|').collect();
                 let slab = parts.first().copied().unwrap_or("");
@@ -6314,20 +6339,22 @@ pub fn format_builder_handoff_json(
         let mut l2_handles = Vec::new();
         for (k, v) in &g.meta {
             if let Some(hk) = k.strip_prefix("l2:") {
-                if s.editable.iter().any(|f| hk.contains(f.as_str()) || v.contains(f.as_str()))
-                    || hk == s.name
-                {
+                let slice_match = hk == s.name || hk.starts_with(&format!("{}:", s.name));
+                let file_match = s.editable.iter().any(|f| hk == f.as_str() || hk.starts_with(&format!("{f}:")))
+                    || s.create.iter().any(|f| hk == f.as_str() || hk.starts_with(&format!("{f}:")));
+                if slice_match || file_match {
                     l2_handles.push(format!("{{\"handle\":{},\"summary\":{}}}", json_esc(hk), json_esc(v)));
                 }
             }
         }
         slice_objs.push(format!(
-            "{{\"slice\":{},\"wave\":{},\"name\":{},\"depends_on\":{},\"editable\":{},\"readonly_deps\":{},\"obligations\":[{}],\"kv_mounts\":[{}],\"l2_handles\":[{}]}}",
+            "{{\"slice\":{},\"wave\":{},\"name\":{},\"depends_on\":{},\"editable\":{},\"create\":{},\"readonly_deps\":{},\"obligations\":[{}],\"kv_mounts\":[{}],\"l2_handles\":[{}]}}",
             s.slice,
             s.wave,
             json_esc(&s.name),
             json_str_arr(&s.depends_on),
             json_str_arr(&s.editable),
+            json_str_arr(&s.create),
             json_str_arr(&s.readonly_deps),
             obligations.join(","),
             kv_mounts.join(","),
@@ -9570,5 +9597,32 @@ mod tests {
             resolve_symbol_anchor(&g_ts, "select.ts::SqliteSelectQueryBuilderBase"),
             Some("select.ts:L1".into())
         );
+
+        // 7. Builder handoff emits explicit `create` grants + exact `l2:` scoping (no substring leakage).
+        g_h.meta.insert("create:src/new_witness.cc".into(), "src/flush_builder.cc".into());
+        g_h.meta.insert("l2:other_flush_builder".into(), "should_not_leak".into());
+        let (slices2, _, _) = compute_plan_slices_with_source(&g_h, Some(&cpp_src));
+        let hj2 = format_builder_handoff_json(&g_h, &slices2, Some("flush_builder"), Some(&cpp_src));
+        assert!(hj2.contains("\"create\":[\"src/new_witness.cc\"]"), "missing create grant:\n{hj2}");
+        assert!(hj2.contains("\"access\":\"create\""), "missing create kv_mount:\n{hj2}");
+        assert!(!hj2.contains("should_not_leak"), "substring l2 leakage:\n{hj2}");
+
+        // 8. Receipt JSON explicitly exposes `unaccounted_files` (negative-control test for unauthorized edits).
+        let rr_neg = ReceiptReport {
+            receipt_hash: "rcpt_neg".into(),
+            verdict: "TAINTED".into(),
+            spec_lines: Vec::new(),
+            proof_lines: Vec::new(),
+            trust_items: Vec::new(),
+            unaccounted: vec!["src/unauthorized.cc".into()],
+            taints: vec!["unaccounted_touched_paths:1".into()],
+            unknowns: Vec::new(),
+        };
+        let rj_neg = format_receipt_json(&g_h, &rr_neg, 0, 0);
+        assert!(
+            rj_neg.contains("\"unaccounted_files\":[\"src/unauthorized.cc\"]"),
+            "receipt JSON missing unaccounted_files:\n{rj_neg}"
+        );
+        assert!(rj_neg.contains("\"tainted\":true"), "receipt JSON should be tainted:\n{rj_neg}");
     }
 }
