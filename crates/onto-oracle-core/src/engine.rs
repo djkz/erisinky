@@ -2832,6 +2832,123 @@ pub fn show_anchor_to_string_with_source(
     Ok(out)
 }
 
+/// Compact chronological table of contents across logical memory-bank episodes (`ask outline`).
+/// Extracts each episode's `(episode_id, iso_date)` and first user turn snippet (preserving both head
+/// and tail when longer than `max_chars` so trailing disclosures like "By the way..." stay visible).
+/// Bounded to the newest `limit` logical episodes (default 80) for constant-cost scanning on large banks.
+pub fn outline_memory_with_source(
+    g: &OntologyGraph,
+    source: Option<&dyn SourceView>,
+    limit: usize,
+    max_chars: usize,
+) -> Result<String, String> {
+    let eff_limit = if limit == 0 { 80 } else { limit.min(200) };
+    let eff_chars = if max_chars == 0 { 220 } else { max_chars.clamp(60, 400) };
+
+    let mut ordered_anchors: Vec<&Anchor> = g.anchors.values().collect();
+    ordered_anchors.sort_by(|a, b| {
+        let (la, pa) = a
+            .id
+            .split_once("#p")
+            .map(|(l, p)| (l, p.parse::<usize>().unwrap_or(1)))
+            .unwrap_or((a.id.as_str(), 1));
+        let (lb, pb) = b
+            .id
+            .split_once("#p")
+            .map(|(l, p)| (l, p.parse::<usize>().unwrap_or(1)))
+            .unwrap_or((b.id.as_str(), 1));
+        a.iso_date.cmp(&b.iso_date).then(la.cmp(lb)).then(pa.cmp(&pb))
+    });
+
+    // Keep first part of each logical episode (preserving chronological order).
+    let mut logical: Vec<(&str, &Anchor)> = Vec::new();
+    let mut seen_logical: HashSet<String> = HashSet::new();
+    for a in ordered_anchors {
+        let lid = a.id.split_once("#p").map(|(l, _)| l).unwrap_or(a.id.as_str());
+        let key = format!("{}|{}", a.iso_date, lid);
+        if seen_logical.insert(key) {
+            logical.push((lid, a));
+        }
+    }
+
+    let total = logical.len();
+    let start = total.saturating_sub(eff_limit);
+    let slice = &logical[start..];
+
+    let clip_head_tail = |s: &str, cap: usize| -> String {
+        let chars: Vec<char> = s.chars().collect();
+        if chars.len() <= cap {
+            return s.to_string();
+        }
+        let head = (cap * 45) / 100;
+        let tail = cap.saturating_sub(head + 5);
+        let h: String = chars[..head].iter().collect();
+        let t: String = chars[chars.len().saturating_sub(tail)..].iter().collect();
+        format!("{} ... {}", h.trim_end(), t.trim_start())
+    };
+
+    let strip_user_prefix = |line: &str| -> String {
+        let t = line.trim();
+        let low = t.to_lowercase();
+        if let Some(pos) = low.find("] user:") {
+            return t[pos + 7..].trim().to_string();
+        }
+        if let Some(rest) = t.strip_prefix("user:").or_else(|| t.strip_prefix("USER:")).or_else(|| t.strip_prefix("User:")) {
+            return rest.trim().to_string();
+        }
+        if let Some(pos) = low.find("user]:") {
+            return t[pos + 6..].trim().to_string();
+        }
+        t.to_string()
+    };
+
+    let mut out = format!("OUTLINE ({}/{} episodes):\n", slice.len(), total);
+    let mut read_errors = 0usize;
+    for &(lid, a) in slice {
+        let txt = match if let Some(view) = source {
+            view.read_anchor_slice(a).map(|(t, _)| t)
+        } else {
+            read_anchor_slice(&a.path).map(|(t, _)| t).map_err(|e| e.to_string())
+        } {
+            Ok(t) => t,
+            Err(_) => {
+                read_errors += 1;
+                continue;
+            }
+        };
+        let mut cur_role = "";
+        let mut snippet = String::new();
+        for line in txt.lines() {
+            let t = line.trim();
+            if t.is_empty() || (t.starts_with("=== ") && t.ends_with(" ===")) {
+                continue;
+            }
+            if let Some(r) = detect_speaker_role(t) {
+                cur_role = r;
+                if r == "user" {
+                    let body = strip_user_prefix(t);
+                    if !body.is_empty() {
+                        snippet = body;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if cur_role == "user" || cur_role.is_empty() {
+                snippet = t.to_string();
+                break;
+            }
+        }
+        let clean = clip_head_tail(&snippet, eff_chars);
+        let date_tag = if a.iso_date.is_empty() { "undated" } else { a.iso_date.as_str() };
+        out.push_str(&format!("  [{lid} | {date_tag}] {clean}\n"));
+    }
+    if read_errors > 0 {
+        out.push_str(&format!("WARNING: {read_errors} episode(s) unreadable\n"));
+    }
+    Ok(out)
+}
+
 /// Pure, read-only memory search returning `(rendered_output, search_logs)` WITHOUT mutating `g`.
 /// Tracks unreadable anchors and NEVER emits `ZERO_HITS` or a 0-hit `SearchLog` if any anchor failed to read.
 pub fn find_memory_readonly(
@@ -8492,6 +8609,27 @@ pub fn dispatch_with_source(
             cmd_find_with_source(g, q, all, user_only, file_filter.as_deref(), word_only, case_sens, source, quiet);
             Ok(())
         }
+        "outline" => {
+            if g.meta.get("profile").map(|s| s.as_str()) != Some("memory") {
+                return Err("ask outline is only available on memory-bank vaults".into());
+            }
+            let rest = &args[i..];
+            let lim = rest
+                .windows(2)
+                .find(|w| w[0] == "--limit")
+                .and_then(|w| w[1].parse::<usize>().ok())
+                .unwrap_or(80);
+            let chars = rest
+                .windows(2)
+                .find(|w| w[0] == "--chars")
+                .and_then(|w| w[1].parse::<usize>().ok())
+                .unwrap_or(220);
+            let out = outline_memory_with_source(g, source, lim, chars)?;
+            if !quiet {
+                print!("{out}");
+            }
+            Ok(())
+        }
         "show" => {
             let aid = args.get(i).ok_or("show requires <anchor_id>")?;
             let mut user_only = false;
@@ -9764,6 +9902,32 @@ mod tests {
                 );
             }
         }
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn memory_outline_extracts_chronological_head_and_tail_of_user_opening() {
+        let td = std::env::temp_dir().join(format!("onto_outline_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        let slabs = td.join("slabs");
+        std::fs::create_dir_all(&slabs).unwrap();
+        let long_u1 = "I'm looking for some new breakfast recipes because I'm bored with oatmeal and eggs and pancakes every single morning during the busy workweek. By the way, I recently got a fancy espresso machine from my sister!";
+        let slab = format!(
+            "=== s02 (2023-05-30T03:52) ===\n[2023/05/30 (Tue) 03:52] user: {long_u1}\nassistant: Try espresso granola!\n\n\
+             === s01 (2023-05-22T04:35) ===\n[2023/05/22 (Mon) 04:35] user: I'm thinking of selling my old 5-piece Pearl Export drum set.\nassistant: Check Reverb!\n"
+        );
+        std::fs::write(slabs.join("haystack_p1.txt"), slab).unwrap();
+        let mut g = OntologyGraph::default();
+        ingest_bank_to_string(&mut g, &td).unwrap();
+        let bview = crate::BankSourceView::new(&td, &g).unwrap();
+        let out = outline_memory_with_source(&g, Some(&bview), 80, 140).unwrap();
+        assert!(out.contains("OUTLINE (2/2 episodes):"), "bad header:\n{out}");
+        let pos_s01 = out.find("[s01 | 2023-05-22]").expect("missing s01");
+        let pos_s02 = out.find("[s02 | 2023-05-30]").expect("missing s02");
+        assert!(pos_s01 < pos_s02, "outline must be chronological:\n{out}");
+        assert!(out.contains("Pearl Export drum set"), "missing s01 topic:\n{out}");
+        assert!(out.contains("breakfast recipes"), "missing s02 head:\n{out}");
+        assert!(out.contains("espresso machine"), "missing s02 trailing disclosure:\n{out}");
         let _ = std::fs::remove_dir_all(&td);
     }
 }

@@ -28,8 +28,9 @@ pub use engine::{
     format_memory_timeline, format_plan_json,
     format_receipt_json, format_worker_packet, format_worker_packet_with_counter,
     format_worker_packet_with_counter_and_source, format_worker_packet_with_source, ingest_bank_to_string,
-    ingest_code_from_source, is_invalid_red_failure, is_raw_code_edge, refresh_working_anchors,
-    refresh_working_anchors_with_source, run_cli, show_anchor_to_string, show_anchor_to_string_with_source,
+    ingest_code_from_source, is_invalid_red_failure, is_raw_code_edge, outline_memory_with_source,
+    refresh_working_anchors, refresh_working_anchors_with_source, run_cli, show_anchor_to_string,
+    show_anchor_to_string_with_source,
     IngestStats, PlanSlice, ReceiptReport,
 };
 pub use store::{Anchor, Edge, Node, OntologyGraph, SearchLog, VaultLock};
@@ -417,6 +418,16 @@ impl Oracle {
         source: &dyn SourceView,
     ) -> Result<String, String> {
         show_anchor_to_string_with_source(&self.graph, anchor_id, user_only, lines_spec, Some(source))
+    }
+
+    /// Chronological table of contents across memory-bank episodes (`ask outline`).
+    pub fn ask_memory_outline_with_source(
+        &self,
+        limit: usize,
+        max_chars: usize,
+        source: &dyn SourceView,
+    ) -> Result<String, String> {
+        outline_memory_with_source(&self.graph, Some(source), limit, max_chars)
     }
 
     /// Deterministic Gregorian calendar math (`delta` or `resolve`) backed by the Lean-4-verified `calendar` module.
