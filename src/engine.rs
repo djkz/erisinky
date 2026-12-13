@@ -922,6 +922,18 @@ impl Engine {
                         plan: RefCell::new(Vec::new()), execs: RefCell::new(Vec::new()), loaded: Cell::new(usize::MAX),
                         read_bytes: Cell::new(0), read_time: Cell::new(Default::default()), unaligned: Cell::new(false) })
         } else { None };
+        let env_flag = |name: &str, default: bool| -> bool {
+            match std::env::var(name) {
+                Ok(v) => {
+                    let s = v.trim();
+                    if s.is_empty() { default } else { !matches!(s, "0" | "false" | "FALSE" | "off" | "OFF") }
+                }
+                Err(_) => default,
+            }
+        };
+        let tensor_on = !env_flag("INK_NO_TENSOR", false);
+        let hgemm_on = !env_flag("INK_NO_HGEMM", false) && tensor_on;
+        let kpack_on = env_flag("INK_KPACK_INT8", true);
         let eng = Engine {
             eps: g.f(&a("attention.layer_norm_rms_epsilon")) as f32,
             log_alpha: g.f(&a("attention.log_scale_alpha")) as f32,
@@ -934,20 +946,19 @@ impl Engine {
             seq: SeqState { cs, toks, kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
                             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), verify_buf: RefCell::new(None) },
             slot_kind, tier, qcap: RefCell::new(None), qcap_base: std::cell::Cell::new(0), prune: RefCell::new(None), persona: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), moe_sticky_eps_u8: std::cell::Cell::new(0), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), l17_probe_on: std::cell::Cell::new(false), l17_pair: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
-            ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
-            hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
-            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
-            tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
+            ar, kv8, kvb, ba: Default::default(), chunk, tensor: tensor_on,
+            hgemm: hgemm_on,
+            sep_comb: !env_flag("INK_FUSE_COMB", false), sep_topk: env_flag("INK_SEP_TOPK", false),
+            tail: std::cell::Cell::new(!env_flag("INK_NO_TAIL", false)),
             skip: Default::default(), max_passes, n_slot, is_varloop, n_pass_override: std::cell::Cell::new(default_passes.min(max_passes)),
             per_pass_moe: std::cell::Cell::new(None),
             skip_visit_mask: std::cell::Cell::new(0), skip_moe_mask: std::cell::Cell::new(0),
             per_stage_moe: std::cell::Cell::new(None), amateur_coda_moe: std::cell::Cell::new(None), use_pass2_slot_for_2p: std::cell::Cell::new(false),
-            vskip_tau: std::cell::Cell::new(std::env::var("INK_VSKIP_TAU").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)),
-            far_splits: std::cell::Cell::new({
-                let kpack_on = std::env::var("INK_KPACK_INT8").map(|v| v != "0" && !v.is_empty()).unwrap_or(false);
+            vskip_tau: std::cell::Cell::new(std::env::var("INK_VSKIP_TAU").ok().and_then(|s| s.parse().ok()).unwrap_or(1e-4)),
+            far_splits: std::cell::Cell::new(
                 std::env::var("INK_FAR_SPLITS").ok().and_then(|s| s.parse().ok()).unwrap_or(if kpack_on { 96 } else { 0 })
-            }),
-            kpack_int8: std::cell::Cell::new(std::env::var("INK_KPACK_INT8").map(|v| v != "0" && !v.is_empty()).unwrap_or(false)),
+            ),
+            kpack_int8: std::cell::Cell::new(kpack_on),
             far_kpack: RefCell::new(None),
             skip_pass0: std::cell::Cell::new(false),
             stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
@@ -962,7 +973,7 @@ impl Engine {
             eprintln!("[inkling] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");
             eng.hgemm = false;
         }
-        if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
+        if !env_flag("INK_NO_WARM", false) { eng.warm(); }
         eng
     }
 

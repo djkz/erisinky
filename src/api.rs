@@ -887,13 +887,16 @@ impl Inkling {
         }
         eng.set_loopcd(lc);
 
-        let want_ds = flags.contains(&"dspark");
-        if want_ds && self.ds.is_none() {
+        let explicit_no_ds = flags.contains(&"no_dspark");
+        let explicit_ds = flags.contains(&"dspark");
+        if explicit_ds && self.ds.is_none() {
             return Err("policy has +dspark but no DSpark model was loaded".into());
         }
+        // Auto-enable lossless DSpark whenever a drafter is loaded unless explicitly opted out (`+no_dspark`).
+        let want_ds = !explicit_no_ds && (explicit_ds || self.ds.is_some());
         let mut ignored = Vec::new();
         for &f in flags {
-            let engine_flag = matches!(f, "dnq4" | "full" | "full_safe" | "ws5p" | "ws5p_safe" | "dspark" | "loopcd" | "loopcd_adapt" | "dyn_think" | "coda" | "l17_ctrl")
+            let engine_flag = matches!(f, "dnq4" | "full" | "full_safe" | "ws5p" | "ws5p_safe" | "dspark" | "no_dspark" | "loopcd" | "loopcd_adapt" | "dyn_think" | "coda" | "l17_ctrl")
                 || ["dyn_think:", "coda:", "loopcd:", "loopcd_adapt:", "l17_ctrl:"].iter().any(|p| f.starts_with(p));
             if engine_flag {
                 applied(f);

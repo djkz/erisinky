@@ -249,6 +249,14 @@
 - **Root Cause / Lesson:** Always-on `F_NOCACHE` on multi-GB `.zrk` files is mandatory on macOS unified memory to stop the kernel buffer cache from evicting active weights.
 - **Blog:** **UNBLOGGED** (killer systems post: "Killing a 1.4 TB macOS Paging Cliff: 319s → 3.4s with `F_NOCACHE` and Q8 Zero-RoPE Slabs").
 
+### ZRK2 disk cache rollout, 2026-12-11
+
+- **Hypothesis.** New paste files can use ZRK2 exclusively while mixed banks retain ZRK1 recall.
+- **Eval.** Run cargo test --offline --locked --lib with the default environment and ERISINKY_ZRK2=0. Compare mixed CPU page scores to brute force. Use two fresh Inkarus processes with the first two cross-file questions, Q8_HYBRID, 1L packs and a shared empty disk directory.
+- **Result.** Both engine runs passed 54/54. Four ZRK2 files retained DSpark taps. The second process pasted all 19,883 tokens in 895 ms with zero repacking. The two questions passed 11/11 fact checks. Actual size was 890,537,260 bytes against a calculated 2,373,488,524 for ZRK1. See /Users/tima/inkarus/docs/plans/receipts/2026-12-11/zrk2-smoke.json.
+- **Root cause.** The writer previously needed an opt-in flag and CPU scoring assumed FP16 key slices. New files always use ZRK2. The CPU scorer decodes either layout per page. Existing ZRK1 blocks stay unchanged until normal eviction. Quantized values may change logits.
+- **Status.** IN_PROGRESS for upstream tracking. Local release binaries rebuilt and verified.
+
 ---
 
 ## Arc 5 — `onto-oracle`, Adversarial Metal RSI, Factorization Theorem & Hardening (Dec 8–11)
