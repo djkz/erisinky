@@ -24,7 +24,8 @@ pub use engine::{
     compute_boundary_cut_for_targets, compute_plan_slices, compute_plan_slices_with_source,
     compute_receipt, compute_receipt_with_source, date_cmd_to_string, dispatch, dispatch_with_source,
     find_memory_readonly, find_memory_to_string, format_boundary_cut, format_boundary_cut_bounded,
-    format_memory_absent, format_memory_absent_from_searches, format_memory_timeline, format_plan_json,
+    format_builder_handoff_json, format_memory_absent, format_memory_absent_from_searches,
+    format_memory_timeline, format_plan_json,
     format_receipt_json, format_worker_packet, format_worker_packet_with_counter,
     format_worker_packet_with_counter_and_source, format_worker_packet_with_source, ingest_bank_to_string,
     ingest_code_from_source, is_invalid_red_failure, is_raw_code_edge, refresh_working_anchors,
@@ -548,6 +549,15 @@ impl Oracle {
     pub fn ask_plan_json_with_source(&self, source: &dyn SourceView) -> String {
         let (slices, _, _) = self.ask_plan_with_source(source);
         format_plan_json(&slices)
+    }
+
+    pub fn ask_builder_handoff_json_with_source(
+        &self,
+        slice_filter: Option<&str>,
+        source: &dyn SourceView,
+    ) -> String {
+        let (slices, _, _) = self.ask_plan_with_source(source);
+        format_builder_handoff_json(&self.graph, &slices, slice_filter, Some(source))
     }
 
     /// Compute the scale-invariant hidden-boundary, untested public-entry, and async-boundary cut
@@ -2308,5 +2318,132 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rust_barrel_import_does_not_create_spurious_cycle_with_acyclic_depends_on() {
+        let mut src = MemorySourceView::default();
+        src.insert("src/lib.rs", "pub mod sub;\npub trait Engine { fn run(&self); }\n");
+        src.insert("src/sub.rs", "pub struct Impl;\nimpl Impl { pub fn go(&self) {} }\n");
+
+        let mut oracle = Oracle::new();
+        oracle.init_from_source(&src).unwrap();
+        oracle
+            .note_with_source(
+                "@p_lib = plan(\"extend Engine trait\", src/lib.rs:L2)\n\
+                 @p_sub = plan(\"implement Engine on Impl\", src/sub.rs:L2)\n\
+                 @p_sub -depends_on-> @p_lib",
+                &src,
+            )
+            .unwrap();
+        let (slices, _waves, _uncov) = compute_plan_slices_with_source(oracle.graph(), Some(&src));
+        assert_eq!(slices.len(), 2, "expected 2 disjoint slices: {slices:?}");
+        assert!(
+            slices.iter().all(|s| !s.cycle_broken),
+            "static lib.rs `mod sub;` must NOT create spurious cycle with acyclic `@p_sub -depends_on-> @p_lib`: {slices:?}"
+        );
+        let lib_s = slices.iter().find(|s| s.editable.iter().any(|f| f == "src/lib.rs")).unwrap();
+        let sub_s = slices.iter().find(|s| s.editable.iter().any(|f| f == "src/sub.rs")).unwrap();
+        assert!(lib_s.wave < sub_s.wave, "lib.rs must precede sub.rs: lib={lib_s:?} sub={sub_s:?}");
+
+        // Explicit mutual planner `depends_on` cycle MUST still fail-closed (`cycle_broken = true`).
+        oracle.note_with_source("@p_lib -depends_on-> @p_sub", &src).unwrap();
+        let (cyc_slices, _, _) = compute_plan_slices_with_source(oracle.graph(), Some(&src));
+        assert!(
+            cyc_slices.iter().any(|s| s.cycle_broken),
+            "explicit mutual depends_on cycle MUST still set cycle_broken=true: {cyc_slices:?}"
+        );
+    }
+
+    #[test]
+    fn memory_find_diversifies_episodes_so_verbose_early_session_cannot_hide_later_session() {
+        let base = std::env::temp_dir().join(format!("onto_mem_div_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let slabs = base.join("v1/slabs");
+        fs::create_dir_all(&slabs).unwrap();
+        let mut slab_txt = String::from("=== ep_old (2023-01-01) ===\n");
+        for i in 0..45 {
+            slab_txt.push_str(&format!("user: coffee note number {i} at old cafe.\n"));
+        }
+        slab_txt.push_str("=== ep_new (2023-05-30) ===\n");
+        slab_txt.push_str("user: switched to decaf coffee 2 cups per day.\n");
+        fs::write(slabs.join("s1.txt"), slab_txt).unwrap();
+
+        let mut g = OntologyGraph::default();
+        ingest_bank_to_string(&mut g, &base).unwrap();
+        let (out, _logs) = find_memory_readonly(&g, "coffee", true, false, false, None);
+        assert!(
+            out.contains("ep_new") && out.contains("decaf coffee"),
+            "later episode ep_new MUST appear despite 45 hits in ep_old: {out}"
+        );
+        assert!(
+            out.contains("MATCHED_EPISODES (2 total)"),
+            "truncated find MUST emit MATCHED_EPISODES summary: {out}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multipart_memory_episodes_are_preserved_and_carry_speaker_role() {
+        let base = std::env::temp_dir().join(format!("onto_mem_multipart_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let slabs = base.join("v1/slabs");
+        fs::create_dir_all(&slabs).unwrap();
+        fs::write(
+            slabs.join("s1.txt"),
+            "=== ep_long (2023-05-10) part 1 of 2 ===\n\
+             [2023/05/10] user: My rare teal bicycle costs 420 dollars.\n\
+             assistant: Here is a long assistant reply that continues across parts.\n\
+             === ep_long (2023-05-10) part 2 of 2 ===\n\
+             [2023/05/10] (continued)\n\
+             Still assistant text mentioning phantom_grapefruit_token.\n\
+             user: I also bought a blue helmet.\n",
+        )
+        .unwrap();
+
+        let mut g = OntologyGraph::default();
+        ingest_bank_to_string(&mut g, &base).unwrap();
+        assert_eq!(g.anchors.len(), 2, "both multipart chunks must be preserved: {:?}", g.anchors.keys().collect::<Vec<_>>());
+        // Part 1 user fact MUST still be searchable (was previously overwritten by part 2!).
+        let (out1, _) = find_memory_readonly(&g, "teal bicycle", true, false, false, None);
+        assert!(out1.contains("420 dollars"), "part 1 must not be overwritten: {out1}");
+        // Part 2 continued assistant text MUST NOT be misclassified as USER!
+        let (out2, _) = find_memory_readonly(&g, "phantom_grapefruit_token", true, false, false, None);
+        assert!(
+            out2.contains("[fallback all-speakers]") && out2.contains("| ASST]"),
+            "continued assistant line in part 2 must carry ASST role: {out2}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_scc_merge_skipped_when_explicit_path_exits_and_reenters() {
+        let mut src = MemorySourceView::default();
+        src.insert("a.py", "import b\ndef fa(): return 1\n");
+        src.insert("b.py", "import a\ndef fb(): return 2\n");
+        src.insert("c.py", "# c\ndef fc(): return 3\n");
+
+        let mut oracle = Oracle::new();
+        oracle.init_from_source(&src).unwrap();
+        oracle
+            .note_with_source(
+                "@p_a = plan(\"update fa\", a.py:L2)\n\
+                 @p_b = plan(\"update fb\", b.py:L2)\n\
+                 @p_c = plan(\"update fc\", c.py:L2)\n\
+                 @p_a -depends_on-> @p_c\n\
+                 @p_c -depends_on-> @p_b",
+                &src,
+            )
+            .unwrap();
+        let (slices, _waves, _uncov) = compute_plan_slices_with_source(oracle.graph(), Some(&src));
+        assert_eq!(slices.len(), 3, "SCC a+b must NOT merge across explicit path a->c->b: {slices:?}");
+        assert!(
+            slices.iter().all(|s| !s.cycle_broken),
+            "acyclic explicit ordering a->c->b must not produce cycle_broken: {slices:?}"
+        );
+        let wa = slices.iter().find(|s| s.editable.iter().any(|f| f == "a.py")).unwrap().wave;
+        let wc = slices.iter().find(|s| s.editable.iter().any(|f| f == "c.py")).unwrap().wave;
+        let wb = slices.iter().find(|s| s.editable.iter().any(|f| f == "b.py")).unwrap().wave;
+        assert!(wb < wc && wc < wa, "expected b < c < a, got wb={wb} wc={wc} wa={wa}");
     }
 }

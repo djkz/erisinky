@@ -1762,6 +1762,20 @@ pub fn compute_boundary_cut(g: &OntologyGraph, core_files: &BTreeSet<String>, is
                     entry.1.insert("caller".into());
                 }
             }
+        } else if e.rel == "references" {
+            let sf = sym_file.get(e.src.as_str()).map(String::as_str).unwrap_or("");
+            let df = sym_file.get(e.dst.as_str()).map(String::as_str).unwrap_or("");
+            if !sf.is_empty() && !df.is_empty() && sf != df {
+                if core_files.contains(sf) && !core_files.contains(df) {
+                    let entry = outside_reasons.entry(df.to_string()).or_default();
+                    entry.0 += 1;
+                    entry.1.insert("ref".into());
+                } else if core_files.contains(df) && !core_files.contains(sf) {
+                    let entry = outside_reasons.entry(sf.to_string()).or_default();
+                    entry.0 += 1;
+                    entry.1.insert("ref_by".into());
+                }
+            }
         } else if e.rel == "async_boundary" {
             let sf = e.src.strip_prefix("file:").unwrap_or(&e.src);
             let df = e.dst.strip_prefix("file:").unwrap_or(&e.dst);

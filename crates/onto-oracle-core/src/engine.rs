@@ -251,12 +251,19 @@ fn resolve_symbol_anchor(g: &OntologyGraph, raw: &str) -> Option<String> {
         )
     };
     let mut hits: Vec<String> = Vec::new();
+    let mut ci_hits: Vec<String> = Vec::new();
+    let dot_want = format!(".{sym_want}");
+    let dot_want_lc = dot_want.to_ascii_lowercase();
     for n in g.nodes.values().filter(|n| n.kind == "symbol") {
         let sym_name = n.id.rsplit_once("::").map(|(_, s)| s).unwrap_or(&n.id);
-        let name_match = sym_name == sym_want
-            || sym_name.ends_with(&format!(".{sym_want}"))
+        let exact_match = sym_name == sym_want
+            || sym_name.ends_with(&dot_want)
             || n.value == sym_want;
-        if !name_match {
+        let ci_match = !exact_match
+            && (sym_name.eq_ignore_ascii_case(sym_want)
+                || sym_name.to_ascii_lowercase().ends_with(&dot_want_lc)
+                || n.value.eq_ignore_ascii_case(sym_want));
+        if !exact_match && !ci_match {
             continue;
         }
         if let Some(ref wf) = want_file {
@@ -269,11 +276,17 @@ fn resolve_symbol_anchor(g: &OntologyGraph, raw: &str) -> Option<String> {
             }
         }
         if !n.anchor.is_empty() {
-            hits.push(n.anchor.clone());
+            if exact_match {
+                hits.push(n.anchor.clone());
+            } else {
+                ci_hits.push(n.anchor.clone());
+            }
         }
     }
     if hits.len() == 1 {
         hits.pop()
+    } else if hits.is_empty() && ci_hits.len() == 1 {
+        ci_hits.pop()
     } else {
         None
     }
@@ -769,6 +782,19 @@ pub fn ingest_bank_to_string(g: &mut OntologyGraph, dir: &Path) -> Result<String
     g.meta.insert("bank_root".into(), canon_root_s);
     g.meta.insert("bank_fingerprint".into(), fp);
 
+    let alloc_anchor_id = |anchors: &BTreeMap<String, Anchor>, base: String| -> String {
+        if !anchors.contains_key(&base) {
+            return base;
+        }
+        let mut part = 2usize;
+        loop {
+            let cand = format!("{base}#p{part}");
+            if !anchors.contains_key(&cand) {
+                return cand;
+            }
+            part += 1;
+        }
+    };
     let mut min_d = String::new();
     let mut max_d = String::new();
     let mut cnt = 0usize;
@@ -787,7 +813,8 @@ pub fn ingest_bank_to_string(g: &mut OntologyGraph, dir: &Path) -> Result<String
         if hdrs.len() > 1 {
             for (hi, &start_idx) in hdrs.iter().enumerate() {
                 let end_idx = hdrs.get(hi + 1).copied().unwrap_or(lines.len());
-                let (id, raw_date, iso_date) = parse_header_line(lines[start_idx], &format!("{stem}_{hi}"));
+                let (raw_id, raw_date, iso_date) = parse_header_line(lines[start_idx], &format!("{stem}_{hi}"));
+                let id = alloc_anchor_id(&g.anchors, raw_id);
                 if !iso_date.is_empty() {
                     if min_d.is_empty() || iso_date < min_d { min_d = iso_date.clone(); }
                     if max_d.is_empty() || iso_date > max_d { max_d = iso_date.clone(); }
@@ -798,7 +825,8 @@ pub fn ingest_bank_to_string(g: &mut OntologyGraph, dir: &Path) -> Result<String
             }
         } else {
             let hdr_line = hdrs.first().map(|&idx| lines[idx]).unwrap_or_else(|| lines.first().copied().unwrap_or(""));
-            let (id, raw_date, iso_date) = parse_header_line(hdr_line, stem);
+            let (raw_id, raw_date, iso_date) = parse_header_line(hdr_line, stem);
+            let id = alloc_anchor_id(&g.anchors, raw_id);
             if !iso_date.is_empty() {
                 if min_d.is_empty() || iso_date < min_d { min_d = iso_date.clone(); }
                 if max_d.is_empty() || iso_date > max_d { max_d = iso_date.clone(); }
@@ -948,6 +976,17 @@ fn extract_symbol(ext: &str, raw_line: &str) -> Option<(String, bool)> {
             if let Some(r) = t.strip_prefix("type ") {
                 return first_ident(r).map(|s| (s.to_string(), false));
             }
+            if !raw_line.starts_with(' ') && !raw_line.starts_with('\t') {
+                if let Some(r) = t.strip_prefix("var ").or_else(|| t.strip_prefix("const ")) {
+                    if !r.starts_with('(') {
+                        if let Some(id) = first_ident(r) {
+                            if id != "_" {
+                                return Some((id.to_string(), false));
+                            }
+                        }
+                    }
+                }
+            }
         }
         "ts" | "tsx" | "js" | "jsx" | "mjs" => {
             let s = t
@@ -1008,13 +1047,55 @@ fn extract_symbol(ext: &str, raw_line: &str) -> Option<(String, bool)> {
                     let is_c_ctrl_kw = |w: &str| {
                         matches!(
                             w,
-                            "if" | "for" | "while" | "switch" | "catch" | "return" | "sizeof"
-                                | "typeof" | "else" | "case" | "default" | "delete" | "new"
-                                | "static_cast" | "reinterpret_cast" | "const_cast" | "dynamic_cast"
-                                | "decltype" | "alignof" | "noexcept" | "namespace" | "template"
+                            "if" | "for" | "while" | "switch" | "catch" | "return" | "co_return"
+                                | "throw" | "sizeof" | "typeof" | "else" | "case" | "default"
+                                | "delete" | "new" | "static_cast" | "reinterpret_cast"
+                                | "const_cast" | "dynamic_cast" | "decltype" | "alignof"
+                                | "noexcept" | "namespace" | "template"
                         )
                     };
-                    if !clean.is_empty()
+                    let first_before = before.split_whitespace().next().unwrap_or("");
+                    // Strip balanced `<...>` template args before checking expression operators like `,` or `>>`,
+                    // so `std::pair<int, int> Get() {` and `std::vector<std::vector<int>> Build()` remain valid!
+                    let mut before_no_tmpl = String::with_capacity(before.len());
+                    let mut ang_depth: i32 = 0;
+                    for ch in before.chars() {
+                        match ch {
+                            '<' => ang_depth += 1,
+                            '>' if ang_depth > 0 => ang_depth -= 1,
+                            _ if ang_depth == 0 => before_no_tmpl.push(ch),
+                            _ => {}
+                        }
+                    }
+                    let has_disallowed_expr = before_no_tmpl.contains('.')
+                        || before_no_tmpl.contains("->")
+                        || before_no_tmpl.contains('(')
+                        || before_no_tmpl.contains(',')
+                        || before_no_tmpl.contains('?')
+                        || before_no_tmpl.contains('!')
+                        || before_no_tmpl.contains("<<")
+                        || before_no_tmpl.contains(">>")
+                        || (before_no_tmpl.contains('=') && !clean.ends_with("operator="));
+                    let before_tokens = before_no_tmpl.split_whitespace().count();
+                    let is_ctor_or_dtor = tok.starts_with('~')
+                        || clean.rsplit_once("::").is_some_and(|(lhs, rhs)| {
+                            let l = lhs.rsplit("::").next().unwrap_or(lhs);
+                            let r = rhs.trim_start_matches('~');
+                            !l.is_empty() && l == r
+                        });
+                    // In headers, reject bare indented calls like `    foo();` inside inline method bodies;
+                    // allow prototypes with return types (`>= 2` tokens), ctors/dtors, or `{` definitions.
+                    let header_bare_call = is_header
+                        && before_tokens < 2
+                        && !is_ctor_or_dtor
+                        && !st.contains('{')
+                        && clean.chars().next().is_some_and(|c| c.is_ascii_lowercase());
+                    let looks_like_def_head =
+                        (is_header && !header_bare_call) || before_tokens >= 2 || is_ctor_or_dtor || st.contains('{');
+                    if !has_disallowed_expr
+                        && looks_like_def_head
+                        && !is_c_ctrl_kw(first_before)
+                        && !clean.is_empty()
                         && clean.chars().all(|c| is_ident_char(c) || c == ':')
                         && !is_c_ctrl_kw(clean)
                         && (st.contains('{') || st.ends_with(')') || before.contains("::") || header_proto_ok)
@@ -1251,7 +1332,20 @@ pub fn ingest_code_from_source(g: &mut OntologyGraph, view: &dyn SourceView, qui
             continue;
         }
         let txt = if is_code_ext(&ext) {
-            view.read(&rel)?
+            match view.read(&rel) {
+                Ok(t) => t,
+                Err(e) if e.contains("binary file skipped") || e.to_ascii_lowercase().contains("utf-8") => {
+                    skipped_non_code_total += 1;
+                    skipped_non_code_paths.insert(rel.clone());
+                    let entry = format!("{rel}(binary)");
+                    skipped_non_code_all.push(entry.clone());
+                    if skipped_non_code.len() < 16 {
+                        skipped_non_code.push(entry);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             match view.read(&rel) {
                 Ok(t) if t.len() <= 256 * 1024 => t,
@@ -1380,6 +1474,8 @@ fn ingest_code_entries(
     let mut syncs = 0usize;
     let mut import_edges = 0usize;
     let mut bare_to_nids: HashMap<String, Vec<String>> = HashMap::new();
+    // Package-level Go var/const symbols for cross-file reference tracking (ident -> Vec<(nid, rel_file)>)
+    let mut go_var_nids: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut basename_to_rel: HashMap<String, Vec<String>> = HashMap::new();
     let mut stem_to_rel: HashMap<String, Vec<String>> = HashMap::new();
     let mut stem_counts: HashMap<String, usize> = HashMap::new();
@@ -1431,6 +1527,8 @@ fn ingest_code_entries(
         let mut pending_rust_test_attr = false;
         let mut cpp_scopes: Vec<(String, bool, i32)> = Vec::new();
         let mut cpp_pending_type: Option<(String, bool)> = None;
+        let mut go_block_paren_depth: i32 = 0;
+        let mut go_prev_continued = false;
 
         let masked = (ext == "rs").then(|| crate::native_graph::rust_code(txt));
         let code = masked.as_deref().unwrap_or(txt);
@@ -1739,7 +1837,73 @@ fn ingest_code_entries(
             }
 
             let cpp_public_scope = cpp_scopes.last().map(|(_, p, _)| *p).unwrap_or(true);
-            if let Some((mut sym_name, callable)) = extract_symbol(ext, code_line) {
+            let mut extracted = extract_symbol(ext, code_line);
+            let mut is_go_pkg_var_const = ext == "go"
+                && !line.starts_with(' ')
+                && !line.starts_with('\t')
+                && (t.starts_with("var ") || t.starts_with("const "))
+                && extracted.is_some();
+            if ext == "go" {
+                let p_opens = st.chars().filter(|&c| c == '(').count() as i32;
+                let p_closes = st.chars().filter(|&c| c == ')').count() as i32;
+                if go_block_paren_depth > 0 {
+                    if brace_depth == 0
+                        && go_block_paren_depth == 1
+                        && !go_prev_continued
+                        && extracted.is_none()
+                        && !st.is_empty()
+                        && !st.starts_with(')')
+                        && !st.starts_with("//")
+                    {
+                        if let Some(id) = first_ident(st) {
+                            let after_id = st[id.len()..].trim_start();
+                            let looks_like_decl_rhs = after_id.is_empty()
+                                || after_id.starts_with('=')
+                                || after_id.starts_with(',')
+                                || after_id.starts_with('*')
+                                || after_id.starts_with('[')
+                                || after_id.starts_with("map[")
+                                || after_id.starts_with("func(")
+                                || after_id.starts_with("chan ")
+                                || after_id.starts_with("struct")
+                                || after_id.starts_with("interface")
+                                || after_id.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+                            if id != "_" && !is_common_kw(id) && looks_like_decl_rhs {
+                                extracted = Some((id.to_string(), false));
+                                is_go_pkg_var_const = true;
+                            }
+                        }
+                    }
+                    go_block_paren_depth = (go_block_paren_depth + p_opens - p_closes).max(0);
+                } else if brace_depth == 0
+                    && !line.starts_with(' ')
+                    && !line.starts_with('\t')
+                    && (st == "var (" || st == "const (" || st.starts_with("var (") || st.starts_with("const ("))
+                {
+                    go_block_paren_depth = (p_opens - p_closes).max(0);
+                    go_prev_continued = false;
+                } else if !st.is_empty() {
+                    go_prev_continued = st.ends_with('=')
+                        || st.ends_with(',')
+                        || st.ends_with('+')
+                        || st.ends_with('-')
+                        || st.ends_with("||")
+                        || st.ends_with("&&")
+                        || st.ends_with('(')
+                        || st.ends_with('[');
+                }
+                if go_block_paren_depth > 0 && !(st == "var (" || st == "const (" || st.starts_with("var (") || st.starts_with("const (")) && !st.is_empty() {
+                    go_prev_continued = st.ends_with('=')
+                        || st.ends_with(',')
+                        || st.ends_with('+')
+                        || st.ends_with('-')
+                        || st.ends_with("||")
+                        || st.ends_with("&&")
+                        || st.ends_with('(')
+                        || st.ends_with('[');
+                }
+            }
+            if let Some((mut sym_name, callable)) = extracted {
                 if ext == "py" && callable && (line.starts_with("    ") || line.starts_with('\t')) {
                     if let Some(ref cls) = cur_class {
                         sym_name = format!("{cls}::{sym_name}");
@@ -1791,6 +1955,9 @@ fn ingest_code_entries(
                             hash: fnv1a_12(line),
                         },
                     );
+                    if is_go_pkg_var_const {
+                        go_var_nids.entry(bare.clone()).or_default().push((nid.clone(), rel.clone()));
+                    }
                     bare_to_nids.entry(bare).or_default().push(nid);
                     syms += 1;
                 }
@@ -1833,6 +2000,7 @@ fn ingest_code_entries(
         let mut brace_depth: i32 = 0;
         let mut cpp_scopes: Vec<(String, i32)> = Vec::new();
         let mut cpp_pending_type: Option<String> = None;
+        let mut go_fn_locals: HashSet<String> = HashSet::new();
 
         let masked = (ext == "rs").then(|| crate::native_graph::rust_code(txt));
         let code = masked.as_deref().unwrap_or(txt);
@@ -1872,6 +2040,9 @@ fn ingest_code_entries(
                         }
                     }
                     cur_fn = Some(format!("sym:{spref}::{sym_name}"));
+                    if ext == "go" {
+                        go_fn_locals.clear();
+                    }
                     // Handle single-line bodies like `fn test_x() { app_id(); }` by scanning after `{` (or `=>`).
                     scan_body_line = code_line
                         .find('{')
@@ -1884,7 +2055,22 @@ fn ingest_code_entries(
                         cpp_pending_type = Some(sym_name);
                     }
                     scan_body_line = None;
+                } else if ext == "go" && brace_depth == 0 {
+                    // Top-level Go `var`/`const`/`type` closes any prior function scope so package initializers
+                    // are never misattributed to the preceding function!
+                    cur_fn = None;
+                    go_fn_locals.clear();
+                    scan_body_line = None;
                 }
+            } else if ext == "go"
+                && brace_depth == 0
+                && !line.starts_with(' ')
+                && !line.starts_with('\t')
+                && (t.starts_with("var ") || t.starts_with("const ") || t.starts_with("type "))
+            {
+                cur_fn = None;
+                go_fn_locals.clear();
+                scan_body_line = None;
             }
             if let (Some(ref src), Some(body_line)) = (&cur_fn, scan_body_line) {
                 // Rust/host -> GPU shader PSO dispatch edge extraction (`pso("k_...")`, `go(..., "k_...", ...)`)
@@ -2104,6 +2290,66 @@ fn ingest_code_entries(
                                     call_edges += 1;
                                 }
                             }
+                        }
+                    }
+                }
+                if ext == "go" && !go_var_nids.is_empty() {
+                    // Record Go function-local declarations (`a, b := ...`, `var x ...`, `const x ...`)
+                    // so subsequent references in the same function are not misattributed to package globals.
+                    let trim_code = code.trim();
+                    if let Some((lhs, _)) = trim_code.split_once(":=") {
+                        for part in lhs.split(',') {
+                            if let Some(id) = first_ident(part) {
+                                if id != "_" {
+                                    go_fn_locals.insert(id.to_string());
+                                }
+                            }
+                        }
+                    } else if let Some(rest) = trim_code.strip_prefix("var ").or_else(|| trim_code.strip_prefix("const ")) {
+                        if let Some(id) = first_ident(rest) {
+                            if id != "_" {
+                                go_fn_locals.insert(id.to_string());
+                            }
+                        }
+                    }
+                    let src_dir = Path::new(rel).parent();
+                    let mut idx = 0usize;
+                    let cb = code.as_bytes();
+                    while idx < cb.len() {
+                        if (cb[idx].is_ascii_alphabetic() || cb[idx] == b'_')
+                            && (idx == 0 || !(cb[idx - 1].is_ascii_alphanumeric() || cb[idx - 1] == b'_' || cb[idx - 1] == b'.'))
+                        {
+                            let start = idx;
+                            idx += 1;
+                            while idx < cb.len() && (cb[idx].is_ascii_alphanumeric() || cb[idx] == b'_') {
+                                idx += 1;
+                            }
+                            let tok = &code[start..idx];
+                            if !go_fn_locals.contains(tok) {
+                                if let Some(cands) = go_var_nids.get(tok) {
+                                    let same_pkg: Vec<&(String, String)> = cands
+                                        .iter()
+                                        .filter(|(_, dfile)| dfile != rel && Path::new(dfile).parent() == src_dir)
+                                        .collect();
+                                    if same_pkg.len() == 1 {
+                                        let (dst_nid, _) = same_pkg[0];
+                                        if dst_nid != src
+                                            && add_edge_fast(
+                                                g,
+                                                src.clone(),
+                                                "references".into(),
+                                                dst_nid.clone(),
+                                                format!("{rel}:L{}", li + 1),
+                                                String::new(),
+                                            )
+                                        {
+                                            call_edges += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            idx += 1;
                         }
                     }
                 }
@@ -2610,7 +2856,18 @@ pub fn find_memory_readonly(
         let mut hits = Vec::new();
         let mut read_errors: Vec<String> = Vec::new();
         let mut scanned = 0usize;
-        for a in g.anchors.values() {
+        let mut ordered_anchors: Vec<&Anchor> = g.anchors.values().collect();
+        ordered_anchors.sort_by(|a, b| {
+            let (la, pa) = a.id.split_once("#p").map(|(l, p)| (l, p.parse::<usize>().unwrap_or(1))).unwrap_or((a.id.as_str(), 1));
+            let (lb, pb) = b.id.split_once("#p").map(|(l, p)| (l, p.parse::<usize>().unwrap_or(1))).unwrap_or((b.id.as_str(), 1));
+            a.iso_date.cmp(&b.iso_date).then(la.cmp(lb)).then(pa.cmp(&pb))
+        });
+        let mut prev_logical: Option<(&str, &str)> = None;
+        let mut carried_role = "user";
+        for a in ordered_anchors {
+            let logical_id = a.id.split_once("#p").map(|(l, _)| l).unwrap_or(a.id.as_str());
+            let same_logical = prev_logical == Some((a.iso_date.as_str(), logical_id));
+            let mut cur_role = if same_logical { carried_role } else { "user" };
             let (txt, base_lno) = if let Some(view) = source {
                 match view.read_anchor_slice(a) {
                     Ok(pair) => pair,
@@ -2629,7 +2886,6 @@ pub fn find_memory_readonly(
                 }
             };
             scanned += 1;
-            let mut cur_role = "user";
             for (li, line) in txt.lines().enumerate() {
                 if li == 0 && line.starts_with("=== ") { continue; }
                 let hay = norm(line);
@@ -2654,6 +2910,8 @@ pub fn find_memory_readonly(
                     hits.push((a.iso_date.clone(), a.id.clone(), a.raw_date.clone(), base_lno + li, role_tag, snip));
                 }
             }
+            prev_logical = Some((a.iso_date.as_str(), logical_id));
+            carried_role = cur_role;
         }
         hits.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.cmp(&y.1)).then(x.3.cmp(&y.3)));
         let tag = if uo { format!("{query} [user-only]") } else { query.to_string() };
@@ -2684,13 +2942,64 @@ pub fn find_memory_readonly(
                 ));
             }
         } else {
+            // Diversify displayed hits across logical episodes (newest-first when >40 episodes,
+            // alternating first/last hits within each episode so late corrections are preserved,
+            // then rendering chronologically).
+            let mut by_ep: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
+            for (idx, h) in hits.iter().enumerate() {
+                let logical_ep = h.1.split_once("#p").map(|(l, _)| l).unwrap_or(h.1.as_str());
+                by_ep.entry((h.0.as_str(), logical_ep)).or_default().push(idx);
+            }
+            let ep_queues: Vec<Vec<usize>> = by_ep
+                .values()
+                .rev()
+                .take(40)
+                .map(|idxs| {
+                    let mut alt = Vec::with_capacity(idxs.len());
+                    let mut lo = 0usize;
+                    let mut hi = idxs.len();
+                    while lo < hi {
+                        alt.push(idxs[lo]);
+                        lo += 1;
+                        if lo < hi {
+                            hi -= 1;
+                            alt.push(idxs[hi]);
+                        }
+                    }
+                    alt
+                })
+                .collect();
+            let mut chosen: Vec<usize> = Vec::with_capacity(hits.len().min(40));
+            let mut round = 0usize;
+            while chosen.len() < 40 {
+                let mut added = false;
+                for qv in &ep_queues {
+                    if let Some(&hi) = qv.get(round) {
+                        chosen.push(hi);
+                        added = true;
+                        if chosen.len() >= 40 {
+                            break;
+                        }
+                    }
+                }
+                if !added {
+                    break;
+                }
+                round += 1;
+            }
+            chosen.sort_unstable();
+            let scope = if uo { "user-only" } else { "all-speakers" };
             out.push_str(&format!(
-                "FOUND {} hits for {:?}{}:\n",
+                "FOUND {} hits across {} episodes (shown {}/{}, scope={}) for {:?}:\n",
                 hits.len(),
+                by_ep.len(),
+                chosen.len(),
+                hits.len(),
+                scope,
                 query,
-                if uo { " [user-only]" } else { "" }
             ));
-            for (iso, eid, raw, lno, role, snip) in hits.iter().take(40) {
+            for idx in chosen {
+                let (iso, eid, raw, lno, role, snip) = &hits[idx];
                 if !iso.is_empty() {
                     out.push_str(&format!("  [{eid}:L{lno} | {iso} ({raw}) | {role}] {snip}\n"));
                 } else {
@@ -2699,6 +3008,35 @@ pub fn find_memory_readonly(
             }
             if hits.len() > 40 {
                 out.push_str(&format!("  ... ({} more hits omitted)\n", hits.len() - 40));
+                const MAX_EP_SUMMARY: usize = 60;
+                let total_eps = by_ep.len();
+                let skip_earlier = total_eps.saturating_sub(MAX_EP_SUMMARY);
+                let ep_summary: Vec<String> = by_ep
+                    .iter()
+                    .skip(skip_earlier)
+                    .map(|((iso, eid), idxs)| {
+                        if iso.is_empty() {
+                            format!("{eid}({})", idxs.len())
+                        } else {
+                            format!("{eid}@{iso}({})", idxs.len())
+                        }
+                    })
+                    .collect();
+                if skip_earlier > 0 {
+                    out.push_str(&format!(
+                        "  MATCHED_EPISODES ({} total, newest {} listed; +{} earlier omitted): {}\n",
+                        total_eps,
+                        ep_summary.len(),
+                        skip_earlier,
+                        ep_summary.join(", ")
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "  MATCHED_EPISODES ({} total): {}\n",
+                        total_eps,
+                        ep_summary.join(", ")
+                    ));
+                }
             }
             if !read_errors.is_empty() {
                 let sample = read_errors.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
@@ -4801,7 +5139,24 @@ fn format_worker_packet_impl(
         };
         if !push_capped(&mut out, &ln, max_chars, budget_toks) { break; }
     }
-    // 4. BOUNDARIES: scale-invariant cut around <target> (outside interacting files, untested PUBLIC_ENTRY, async edges)
+    // 4. FIELD_PROVENANCE: for type/struct/field symbol queries, connect declaration/defaults,
+    // writes/builders, discarded parameters, runtime guards, and test assertions in one shot.
+    if !target.is_empty()
+        && !target.contains('/')
+        && !target.contains('\\')
+        && !target.contains('.')
+        && max_chars.saturating_sub(out.len()) >= 48
+    {
+        let prov_lines = collect_field_provenance(g, target, source);
+        if !prov_lines.is_empty() && push_capped(&mut out, "[FIELD_PROVENANCE]", max_chars, budget_toks) {
+            for ln in prov_lines {
+                if !push_capped(&mut out, &ln, max_chars, budget_toks) {
+                    break;
+                }
+            }
+        }
+    }
+    // 5. BOUNDARIES: scale-invariant cut around <target> (outside interacting files, untested PUBLIC_ENTRY, async edges)
     if !mount_targets.is_empty() {
         let cut = crate::native_graph::compute_boundary_cut(g, &mount_targets, is_test_path);
         if !cut.outside_boundaries.is_empty() || !cut.untested_public_entries.is_empty() || !cut.async_boundaries.is_empty() {
@@ -4821,6 +5176,373 @@ fn format_worker_packet_impl(
             }
         }
     }
+    out
+}
+
+fn contains_whole_ident(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !is_id(hb[abs - 1]);
+        let right = abs + nb.len();
+        let right_ok = right == hb.len() || !is_id(hb[right]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + needle.len();
+    }
+    false
+}
+
+fn extract_struct_fields_from_lines(lines: &[&str], start_idx: usize, ext: &str) -> Vec<(String, usize, String)> {
+    let mut fields = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut depth: i32 = 0;
+    let mut entered = false;
+    let is_c_like = matches!(ext, "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh");
+    for (off, raw) in lines.iter().skip(start_idx).take(80).enumerate() {
+        let lno = start_idx + off + 1;
+        let stripped = crate::native_graph::strip_code_literals_and_comments(raw, ext);
+        let st = stripped.trim();
+        let opens = st.chars().filter(|&c| c == '{').count() as i32;
+        let closes = st.chars().filter(|&c| c == '}').count() as i32;
+        let prev_depth = depth;
+        if opens > 0 {
+            entered = true;
+        }
+        depth += opens - closes;
+        if off > 0 && prev_depth == 1 && !st.is_empty() && !st.starts_with('}') {
+            let trimmed_raw = raw.trim();
+            if st.ends_with(':')
+                || st.starts_with("using ")
+                || st.starts_with("typedef ")
+                || st.starts_with("friend ")
+                || st.starts_with("static_assert")
+                || st.starts_with("return ")
+                || st.starts_with("func ")
+                || st.starts_with("fn ")
+                || st.starts_with("pub fn ")
+                || st.starts_with("pub async fn ")
+            {
+                // skip access specifiers / methods / aliases
+            } else {
+                let candidate: Option<&str> = if is_c_like {
+                    let before_eq = st.split('=').next().unwrap_or(st).trim();
+                    let before_semi = before_eq.trim_end_matches(';').trim();
+                    if st.ends_with(';') && !before_eq.contains('(') && before_semi.split_whitespace().count() >= 2 {
+                        before_semi
+                            .split(|c: char| !is_ident_char(c))
+                            .filter(|t| !t.is_empty() && !matches!(*t, "const" | "volatile" | "mutable"))
+                            .next_back()
+                    } else {
+                        None
+                    }
+                } else if ext == "rs" {
+                    let lhs = st.split(':').next().unwrap_or("").trim();
+                    let lhs = lhs
+                        .strip_prefix("pub(crate) ")
+                        .or_else(|| lhs.strip_prefix("pub(super) "))
+                        .or_else(|| lhs.strip_prefix("pub "))
+                        .unwrap_or(lhs)
+                        .trim();
+                    if st.contains(':') && !lhs.contains('(') {
+                        first_ident(lhs)
+                    } else {
+                        None
+                    }
+                } else if ext == "go" {
+                    if !st.contains('(') && st.split_whitespace().count() >= 2 {
+                        first_ident(st)
+                    } else {
+                        None
+                    }
+                } else if matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs") {
+                    let lhs = st.split(|c| c == ':' || c == '?' || c == '=').next().unwrap_or("").trim();
+                    let lhs = lhs
+                        .strip_prefix("readonly ")
+                        .or_else(|| lhs.strip_prefix("public "))
+                        .or_else(|| lhs.strip_prefix("private "))
+                        .unwrap_or(lhs)
+                        .trim();
+                    if (st.contains(':') || st.contains('=')) && !lhs.contains('(') {
+                        first_ident(lhs)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(fname) = candidate {
+                    if fname.len() >= 2 && !is_common_kw(fname) && seen.insert(fname.to_string()) {
+                        fields.push((fname.to_string(), lno, trimmed_raw.chars().take(100).collect()));
+                        if fields.len() >= 6 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if entered && depth <= 0 {
+            break;
+        }
+    }
+    fields
+}
+
+fn line_writes_field(st: &str, field: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(pos) = st[start..].find(field) {
+        let abs = start + pos;
+        let hb = st.as_bytes();
+        let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let left_ok = abs == 0 || !is_id(hb[abs - 1]);
+        let right = abs + field.len();
+        let right_ok = right == hb.len() || !is_id(hb[right]);
+        if left_ok && right_ok {
+            let before = st[..abs].trim_end();
+            let is_member_access = before.ends_with('.') || before.ends_with("->") || before.is_empty();
+            let after = st[right..].trim_start();
+            let is_assign_or_mut = (after.starts_with('=') && !after.starts_with("=="))
+                || after.starts_with("+=")
+                || after.starts_with("-=")
+                || after.starts_with("|=")
+                || after.starts_with("&=")
+                || after.starts_with("++")
+                || after.starts_with("--")
+                || after.starts_with(".push_back(")
+                || after.starts_with(".emplace_back(")
+                || after.starts_with(".push(")
+                || after.starts_with(".insert(")
+                || after.starts_with(".erase(")
+                || after.starts_with(".pop_back(")
+                || after.starts_with(".append(")
+                || after.starts_with(".clear(")
+                || after.starts_with(".assign(")
+                || after.starts_with(".resize(")
+                || after.starts_with(".swap(");
+            if is_member_access && is_assign_or_mut {
+                return true;
+            }
+        }
+        start = abs + field.len();
+    }
+    false
+}
+
+fn line_declares_field(st: &str, field: &str) -> bool {
+    let Some(pos) = st.find(field) else { return false; };
+    let before = st[..pos].trim();
+    if before.is_empty() || before.ends_with('.') || before.ends_with("->") || before.contains('(') {
+        return false;
+    }
+    let after = st[pos + field.len()..].trim_start();
+    (after.starts_with(';') || (after.starts_with('=') && !after.starts_with("==")) || after.starts_with(':'))
+        && !before.starts_with("return")
+        && !before.starts_with("if")
+        && !before.starts_with("const auto")
+        && !before.starts_with("auto ")
+        && !before.starts_with("let ")
+        && !before.starts_with("var ")
+}
+
+fn collect_field_provenance(
+    g: &OntologyGraph,
+    target: &str,
+    source: Option<&dyn SourceView>,
+) -> Vec<String> {
+    let tl = target.to_lowercase();
+    let mut decl_lines: Vec<String> = Vec::new();
+    let mut decl_locs: BTreeSet<(String, usize)> = BTreeSet::new();
+    let mut fields: Vec<String> = Vec::new();
+    let mut type_files: BTreeSet<String> = BTreeSet::new();
+
+    // 1. Check if `target` matches a struct/class/type symbol definition.
+    let mut type_syms: Vec<(&str, &str)> = Vec::new();
+    for n in g.nodes.values() {
+        if n.kind != "symbol" {
+            continue;
+        }
+        let bare = n.id.rsplit("::").next().unwrap_or("");
+        if bare.eq_ignore_ascii_case(target) {
+            type_syms.push((n.id.as_str(), n.anchor.as_str()));
+        }
+    }
+    type_syms.sort_by(|a, b| a.1.cmp(b.1));
+    for (_, anc) in type_syms.iter().take(4) {
+        let (rel, lno_opt) = parse_line_anchor(anc);
+        let Some(lno) = lno_opt else { continue; };
+        let Some(a) = g.anchors.get(&rel) else { continue; };
+        let ext = Path::new(&rel).extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !is_code_ext(ext) {
+            continue;
+        }
+        let Some((txt, _)) = read_anchor_slice_with_source(a, source) else { continue; };
+        let lines: Vec<&str> = txt.lines().collect();
+        if lno == 0 || lno > lines.len() {
+            continue;
+        }
+        let head = lines[lno - 1].trim();
+        let is_type_decl = head.contains("struct ")
+            || head.contains("class ")
+            || head.contains("interface ")
+            || (ext == "go" && head.starts_with("type ") && head.contains("struct"));
+        if !is_type_decl {
+            continue;
+        }
+        type_files.insert(rel.clone());
+        for (fname, flno, ftxt) in extract_struct_fields_from_lines(&lines, lno - 1, ext) {
+            decl_locs.insert((rel.clone(), flno));
+            decl_lines.push(format!("  DECL    {rel}:L{flno}  {ftxt}"));
+            if !fields.iter().any(|f| f == &fname) {
+                fields.push(fname);
+            }
+        }
+    }
+
+    // 2. Fallback: if no struct matched `target`, treat `target` directly as a field name if identifier-like.
+    if fields.is_empty()
+        && target.len() >= 4
+        && target.chars().all(is_ident_char)
+        && !is_common_kw(&tl)
+    {
+        fields.push(target.to_string());
+    }
+    if fields.is_empty() {
+        return Vec::new();
+    }
+
+    // 3. Scan code anchors with separate prod/test quotas so large repos never starve test assertions,
+    // and check on-disk metadata size before reading when `source` is None.
+    let mut prod_files: Vec<(&String, &Anchor)> = Vec::new();
+    let mut test_files: Vec<(&String, &Anchor)> = Vec::new();
+    for (rel, anc) in &g.anchors {
+        let ext = Path::new(rel.as_str()).extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !is_code_ext(ext) {
+            continue;
+        }
+        if is_test_path(rel) {
+            test_files.push((rel, anc));
+        } else {
+            prod_files.push((rel, anc));
+        }
+    }
+    let sort_prio = |(a, _): &(&String, &Anchor), (b, _): &(&String, &Anchor)| {
+        let a_prio = (!type_files.contains(*a), !a.to_lowercase().contains(&tl));
+        let b_prio = (!type_files.contains(*b), !b.to_lowercase().contains(&tl));
+        a_prio.cmp(&b_prio).then_with(|| a.cmp(b))
+    };
+    prod_files.sort_by(sort_prio);
+    test_files.sort_by(sort_prio);
+    let scan_files: Vec<(&String, &Anchor)> = prod_files
+        .into_iter()
+        .take(40)
+        .chain(test_files.into_iter().take(20))
+        .collect();
+
+    let mut writes: Vec<String> = Vec::new();
+    let mut discards: Vec<String> = Vec::new();
+    let mut guards: Vec<String> = Vec::new();
+    let mut reads: Vec<String> = Vec::new();
+    let mut tests: Vec<String> = Vec::new();
+    let mut seen_sites: BTreeSet<(String, usize)> = decl_locs.clone();
+    let direct_field_mode = decl_lines.is_empty();
+
+    for (rel, anc) in scan_files {
+        let ext = Path::new(rel.as_str()).extension().and_then(|s| s.to_str()).unwrap_or("");
+        if source.is_none() && !type_files.contains(rel) {
+            if let Ok(md) = fs::metadata(anchor_file_path(&anc.path)) {
+                if md.len() > 192 * 1024 {
+                    continue;
+                }
+            }
+        }
+        let Some((txt, _)) = read_anchor_slice_with_source(anc, source) else { continue; };
+        if txt.len() > 192 * 1024 && !type_files.contains(rel) {
+            continue;
+        }
+        let file_mentions_target = contains_whole_ident(&txt, target);
+        let file_mentions_any_field = fields.iter().any(|f| txt.contains(f.as_str()));
+        if !file_mentions_target && !file_mentions_any_field {
+            continue;
+        }
+        let is_test = is_test_path(rel);
+        for (li, raw_line) in txt.lines().enumerate() {
+            let lno = li + 1;
+            let stripped = crate::native_graph::strip_code_literals_and_comments(raw_line, ext);
+            let st = stripped.trim();
+            if st.is_empty() {
+                continue;
+            }
+            if !is_test && file_mentions_target && discards.len() < 2 {
+                let is_discard = (st.starts_with("(void)") && st.ends_with(';'))
+                    || (st.starts_with("static_cast<void>(") && st.ends_with(';'))
+                    || (ext == "go" && st.starts_with("_ = "));
+                if is_discard && seen_sites.insert((rel.clone(), lno)) {
+                    discards.push(format!(
+                        "  DISCARD {rel}:L{lno}  {}",
+                        raw_line.trim().chars().take(100).collect::<String>()
+                    ));
+                    continue;
+                }
+            }
+            let Some(matched_field) = fields.iter().find(|f| contains_whole_ident(st, f)) else {
+                continue;
+            };
+            if !seen_sites.insert((rel.clone(), lno)) {
+                continue;
+            }
+            let snippet: String = raw_line.trim().chars().take(100).collect();
+            if is_test {
+                if tests.len() < 3 {
+                    tests.push(format!("  TEST    {rel}:L{lno}  {snippet}"));
+                }
+            } else if direct_field_mode && line_declares_field(st, matched_field) {
+                if decl_lines.len() < 4 {
+                    decl_lines.push(format!("  DECL    {rel}:L{lno}  {snippet}"));
+                }
+            } else if line_writes_field(st, matched_field) {
+                if writes.len() < 4 {
+                    writes.push(format!("  WRITE   {rel}:L{lno}  {snippet}"));
+                }
+            } else if st.starts_with("if ")
+                || st.starts_with("if(")
+                || st.starts_with("else if")
+                || st.starts_with("while ")
+                || st.starts_with("while(")
+                || st.starts_with("switch ")
+                || st.starts_with("return ")
+                || st.contains("==")
+                || st.contains("!=")
+                || st.contains(".empty()")
+                || st.contains(".is_empty()")
+                || st.contains("len(")
+            {
+                if guards.len() < 4 {
+                    guards.push(format!("  GUARD   {rel}:L{lno}  {snippet}"));
+                }
+            } else if reads.len() < 2 {
+                reads.push(format!("  READ    {rel}:L{lno}  {snippet}"));
+            }
+        }
+    }
+
+    // If fallback direct-field mode found zero real sites, stay silent.
+    if decl_lines.is_empty() && writes.is_empty() && guards.is_empty() && reads.is_empty() && tests.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    out.extend(decl_lines);
+    out.extend(writes);
+    out.extend(discards);
+    out.extend(guards);
+    out.extend(reads);
+    out.extend(tests);
     out
 }
 
@@ -5124,6 +5846,58 @@ pub fn compute_plan_slices_with_source(
         nt.cyc
     };
     if sccs.iter().any(|c| c.len() >= 2) {
+        // Pre-compute explicit planner slice adjacency so we NEVER collapse an import SCC `comp`
+        // if doing so would create an artificial cycle through an external slice (e.g., imports A<->B
+        // while explicit planner ordering is A -> C -> B).
+        let mut pre_explicit: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for e in &g.edges {
+            if matches!(e.rel.as_str(), "depends_on" | "requires") {
+                if let (Some(sn), Some(dn)) = (g.nodes.get(&e.src), g.nodes.get(&e.dst)) {
+                    let (sa, _) = parse_line_anchor(&sn.anchor);
+                    let (da, _) = parse_line_anchor(&dn.anchor);
+                    if let (Some(src_a), Some(dst_a)) = (resolve_anchor(g, &sa), resolve_anchor(g, &da)) {
+                        if let (Some(src_sk), Some(dst_sk)) =
+                            (file_to_slice.get(&src_a.id), file_to_slice.get(&dst_a.id))
+                        {
+                            if src_sk != dst_sk {
+                                pre_explicit.entry(src_sk.clone()).or_default().insert(dst_sk.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let scc_would_cycle_explicit = |comp: &[String]| -> bool {
+            let members: HashSet<&str> = comp.iter().map(String::as_str).collect();
+            // Check if any member can reach an external slice via explicit edges and return to any member.
+            for &m in &members {
+                let mut seen: HashSet<&str> = HashSet::new();
+                let mut stack: Vec<(&str, bool)> = Vec::new();
+                if let Some(nbrs) = pre_explicit.get(m) {
+                    for n in nbrs {
+                        if !members.contains(n.as_str()) {
+                            stack.push((n.as_str(), true));
+                        }
+                    }
+                }
+                while let Some((cur, left_comp)) = stack.pop() {
+                    if !seen.insert(cur) {
+                        continue;
+                    }
+                    if let Some(nbrs) = pre_explicit.get(cur) {
+                        for n in nbrs {
+                            if left_comp && members.contains(n.as_str()) {
+                                return true;
+                            }
+                            if !seen.contains(n.as_str()) {
+                                stack.push((n.as_str(), left_comp || !members.contains(n.as_str())));
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        };
         let mut merged_slices: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let existing_singletons: HashSet<String> = sccs
             .iter()
@@ -5132,10 +5906,11 @@ pub fn compute_plan_slices_with_source(
             .collect();
         let mut scc_seq = 0usize;
         for comp in sccs {
-            if comp.len() == 1 {
-                let k = &comp[0];
-                if let Some(fl) = slice_files.get(k) {
-                    merged_slices.insert(k.clone(), fl.clone());
+            if comp.len() == 1 || scc_would_cycle_explicit(&comp) {
+                for k in &comp {
+                    if let Some(fl) = slice_files.get(k) {
+                        merged_slices.insert(k.clone(), fl.clone());
+                    }
                 }
             } else {
                 let all_test = comp.iter().all(|k| k.starts_with("\x01test:"));
@@ -5179,21 +5954,11 @@ pub fn compute_plan_slices_with_source(
         ro_deps.insert(sk.clone(), BTreeSet::new());
         slice_evidence_nodes.insert(sk.clone(), BTreeSet::new());
     }
+    // Pass 1: Add explicit planner edges (`depends_on`, `requires`, etc.) FIRST so explicit
+    // planner cycles remain 100% intact (fail-closed) and planner ordering takes precedence
+    // over static barrel-export `imports` edges (e.g., Rust `lib.rs` `mod sub;` vs `@sub -depends_on-> @lib`).
     for e in &g.edges {
-        if e.rel == "imports" {
-            let src_f = e.src.strip_prefix("file:").unwrap_or(&e.src);
-            let dst_f = e.dst.strip_prefix("file:").unwrap_or(&e.dst);
-            if let Some(src_sk) = file_to_slice.get(src_f) {
-                if let Some(dst_sk) = file_to_slice.get(dst_f) {
-                    if src_sk != dst_sk {
-                        deps.entry(src_sk.clone()).or_default().insert(dst_sk.clone());
-                    }
-                }
-                if !slice_files.get(src_sk).map(|v| v.iter().any(|x| x == dst_f)).unwrap_or(false) {
-                    ro_deps.entry(src_sk.clone()).or_default().insert(dst_f.to_string());
-                }
-            }
-        } else if matches!(e.rel.as_str(), "depends_on" | "requires" | "guards" | "satisfies" | "fixes" | "causes") {
+        if matches!(e.rel.as_str(), "depends_on" | "requires" | "guards" | "satisfies" | "fixes" | "causes") {
             if let (Some(sn), Some(dn)) = (g.nodes.get(&e.src), g.nodes.get(&e.dst)) {
                 let (sa, _) = parse_line_anchor(&sn.anchor);
                 let (da, _) = parse_line_anchor(&dn.anchor);
@@ -5222,6 +5987,50 @@ pub fn compute_plan_slices_with_source(
                     }
                 }
             }
+        }
+    }
+    // Pass 2: Add static `imports` ordering edges ONLY when they do not close a cycle against
+    // existing ordering edges (always keeping `ro_deps` intact for cross-file read visibility).
+    let can_reach = |adj: &BTreeMap<String, BTreeSet<String>>, start: &str, target: &str| -> bool {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut stack: Vec<&str> = vec![start];
+        while let Some(cur) = stack.pop() {
+            if cur == target {
+                return true;
+            }
+            if !seen.insert(cur) {
+                continue;
+            }
+            if let Some(nbrs) = adj.get(cur) {
+                for n in nbrs {
+                    if !seen.contains(n.as_str()) {
+                        stack.push(n.as_str());
+                    }
+                }
+            }
+        }
+        false
+    };
+    let mut candidate_import_deps: BTreeSet<(String, String)> = BTreeSet::new();
+    for e in &g.edges {
+        if e.rel == "imports" {
+            let src_f = e.src.strip_prefix("file:").unwrap_or(&e.src);
+            let dst_f = e.dst.strip_prefix("file:").unwrap_or(&e.dst);
+            if let Some(src_sk) = file_to_slice.get(src_f) {
+                if let Some(dst_sk) = file_to_slice.get(dst_f) {
+                    if src_sk != dst_sk {
+                        candidate_import_deps.insert((src_sk.clone(), dst_sk.clone()));
+                    }
+                }
+                if !slice_files.get(src_sk).map(|v| v.iter().any(|x| x == dst_f)).unwrap_or(false) {
+                    ro_deps.entry(src_sk.clone()).or_default().insert(dst_f.to_string());
+                }
+            }
+        }
+    }
+    for (src_sk, dst_sk) in candidate_import_deps {
+        if !can_reach(&deps, &dst_sk, &src_sk) {
+            deps.entry(src_sk).or_default().insert(dst_sk);
         }
     }
     // Preserve EVERY unassigned evidence obligation (even when a sibling obligation on the same file was linked!).
@@ -5410,6 +6219,130 @@ pub fn format_plan_json(slices: &[PlanSlice]) -> String {
     out
 }
 
+/// Unified Builder Handoff (`ask plan --output builder [--slice <id>]`):
+/// Combines each slice's scoped plan, global root contracts, slice obligations, and revision-bound
+/// mountable KV-cache handles (`FRESH_KV` / `STALE_KV` / `NO_KV` + current content digests) + any
+/// recorded `l2:` backtrack handles in a single deterministic JSON payload.
+pub fn format_builder_handoff_json(
+    g: &OntologyGraph,
+    slices: &[PlanSlice],
+    slice_filter: Option<&str>,
+    source: Option<&dyn SourceView>,
+) -> String {
+    let rev = g.meta.get("workspace_revision").map(String::as_str).unwrap_or("0");
+    let is_live_work = |n: &Node| -> bool {
+        !is_raw_code_node(n)
+            && n.kind != "proof"
+            && !matches!(
+                n.status.as_str(),
+                "DISPROVED" | "UNVERIFIED" | "STALE" | "STALE_PROOF" | "AMBIGUOUS_RELOC"
+            )
+    };
+    let mut root_contracts: Vec<&Node> = g
+        .nodes
+        .values()
+        .filter(|n| is_live_work(n) && matches!(n.kind.as_str(), "constraint" | "invariant" | "assumption"))
+        .collect();
+    root_contracts.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.id.cmp(&b.id)));
+    let fmt_node = |n: &Node| -> String {
+        format!(
+            "{{\"id\":{},\"kind\":{},\"status\":{},\"anchor\":{},\"value\":{},\"proof\":{}}}",
+            json_esc(&n.id),
+            json_esc(&n.kind),
+            json_esc(&n.status),
+            json_esc(&n.anchor),
+            json_esc(&n.value),
+            json_esc(&n.proof),
+        )
+    };
+    let root_arr: Vec<String> = root_contracts.iter().map(|n| fmt_node(n)).collect();
+
+    let allow_host_slab_stat = source.map(|v| v.host_root().is_some()).unwrap_or(true);
+    let mut slice_objs = Vec::new();
+    for s in slices {
+        if let Some(flt) = slice_filter {
+            let flt_t = flt.trim();
+            if !flt_t.is_empty() && s.name != flt_t && s.slice.to_string() != flt_t {
+                continue;
+            }
+        }
+        let mut obligations = Vec::new();
+        for nid in &s.nodes {
+            if let Some(n) = g.nodes.get(nid) {
+                obligations.push(fmt_node(n));
+            }
+        }
+        let mut kv_mounts = Vec::new();
+        let mut mount_list: Vec<(&str, &str)> = Vec::new();
+        for f in &s.editable {
+            mount_list.push((f.as_str(), "rw"));
+        }
+        for f in &s.readonly_deps {
+            if !s.editable.contains(f) {
+                mount_list.push((f.as_str(), "ro"));
+            }
+        }
+        for (path, access) in mount_list {
+            let cur_h = compute_target_hash_with_source(g, path, source)
+                .map(|(_, h)| h)
+                .unwrap_or_else(|| "missing".into());
+            let (kv_status, kv_slab, kv_tokens) = if let Some(val) = g.meta.get(&format!("kv:{path}")) {
+                let parts: Vec<&str> = val.split('|').collect();
+                let slab = parts.first().copied().unwrap_or("");
+                let saved_h = parts.get(1).copied().unwrap_or("");
+                let toks: usize = parts.get(2).and_then(|x| x.parse().ok()).unwrap_or(0);
+                let slab_ok = if allow_host_slab_stat {
+                    Path::new(slab).exists() || saved_h == "unhashed"
+                } else {
+                    !slab.is_empty()
+                };
+                let ok = (saved_h == cur_h || saved_h == "unhashed") && slab_ok;
+                (if ok { "FRESH_KV" } else { "STALE_KV" }, slab, toks)
+            } else {
+                ("NO_KV", "", 0usize)
+            };
+            kv_mounts.push(format!(
+                "{{\"path\":{},\"access\":{},\"content_hash\":{},\"kv_status\":{},\"kv_slab\":{},\"kv_tokens\":{}}}",
+                json_esc(path),
+                json_esc(access),
+                json_esc(&cur_h),
+                json_esc(kv_status),
+                json_esc(kv_slab),
+                kv_tokens,
+            ));
+        }
+        let mut l2_handles = Vec::new();
+        for (k, v) in &g.meta {
+            if let Some(hk) = k.strip_prefix("l2:") {
+                if s.editable.iter().any(|f| hk.contains(f.as_str()) || v.contains(f.as_str()))
+                    || hk == s.name
+                {
+                    l2_handles.push(format!("{{\"handle\":{},\"summary\":{}}}", json_esc(hk), json_esc(v)));
+                }
+            }
+        }
+        slice_objs.push(format!(
+            "{{\"slice\":{},\"wave\":{},\"name\":{},\"depends_on\":{},\"editable\":{},\"readonly_deps\":{},\"obligations\":[{}],\"kv_mounts\":[{}],\"l2_handles\":[{}]}}",
+            s.slice,
+            s.wave,
+            json_esc(&s.name),
+            json_str_arr(&s.depends_on),
+            json_str_arr(&s.editable),
+            json_str_arr(&s.readonly_deps),
+            obligations.join(","),
+            kv_mounts.join(","),
+            l2_handles.join(","),
+        ));
+    }
+
+    format!(
+        "{{\"schema_version\":1,\"mode\":\"builder_handoff\",\"workspace_revision\":{},\"root_contracts\":[{}],\"slices\":[{}]}}",
+        json_esc(rev),
+        root_arr.join(","),
+        slice_objs.join(","),
+    )
+}
+
 fn compute_boundary_cut_and_unmatched(
     g: &OntologyGraph,
     targets: &[String],
@@ -5527,6 +6460,10 @@ pub fn format_boundary_cut_bounded(g: &OntologyGraph, targets: &[String], max_by
     if !unmatched.is_empty() {
         let cap = meta_rem(&out);
         push_capped_line(&mut out, &format!("  UNMATCHED_TARGETS: {unmatched:?}\n"), cap);
+        for hint in infer_proposed_new_file_hints(g, &unmatched) {
+            let cap = meta_rem(&out);
+            push_capped_line(&mut out, &hint, cap);
+        }
     }
     if !diag.is_empty() {
         let cap = meta_rem(&out);
@@ -5574,10 +6511,11 @@ pub fn format_boundary_cut_bounded(g: &OntologyGraph, targets: &[String], max_by
     let mut append_section = |items: Vec<String>, total: usize, cap_bytes: usize, label: &str| {
         let note_reserve = if max_bytes == usize::MAX { 0 } else { 44 };
         let eff_cap = cap_bytes.saturating_sub(note_reserve);
+        let row_cap = if max_bytes == usize::MAX { 60 } else { 25 };
         let mut used = 0usize;
         let mut shown = 0usize;
         for line in items {
-            if shown >= 25 {
+            if shown >= row_cap {
                 break;
             }
             let fits_cap = max_bytes == usize::MAX || (used + line.len() <= eff_cap) || (shown == 0 && line.len() <= cap_bytes);
@@ -5622,6 +6560,140 @@ pub fn format_boundary_cut_bounded(g: &OntologyGraph, targets: &[String], max_by
     out
 }
 
+fn infer_proposed_new_file_hints(g: &OntologyGraph, unmatched: &[String]) -> Vec<String> {
+    let mut hints = Vec::new();
+    let mut sym_file: BTreeMap<&str, String> = BTreeMap::new();
+    for n in g.nodes.values() {
+        if n.kind == "symbol" {
+            let base = n.anchor.split(":L").next().unwrap_or(&n.anchor).to_string();
+            sym_file.insert(n.id.as_str(), base);
+        }
+    }
+    for raw in unmatched {
+        let norm = crate::native_graph::normalize_anchor_path(raw);
+        let p = Path::new(&norm);
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !is_code_ext(ext) || is_test_path(&norm) {
+            continue;
+        }
+        let parent = p.parent().and_then(|d| d.to_str()).unwrap_or("");
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let parts: Vec<&str> = stem.split(|c| c == '_' || c == '-').filter(|s| !s.is_empty()).collect();
+        let first_tok = parts.first().copied().unwrap_or("");
+        let last_tok = parts.last().copied().unwrap_or("");
+
+        let same_ext_non_test: Vec<&String> = g
+            .anchors
+            .keys()
+            .filter(|k| {
+                !is_test_path(k)
+                    && Path::new(k.as_str()).extension().and_then(|s| s.to_str()) == Some(ext)
+            })
+            .collect();
+        let in_same_dir: Vec<&String> = same_ext_non_test
+            .iter()
+            .copied()
+            .filter(|k| Path::new(k.as_str()).parent().and_then(|d| d.to_str()).unwrap_or("") == parent)
+            .collect();
+        let pool = if !in_same_dir.is_empty() { in_same_dir } else { same_ext_non_test };
+
+        let mut analogs: Vec<String> = pool
+            .iter()
+            .filter(|k| {
+                let kstem = Path::new(k.as_str()).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                let kparts: Vec<&str> = kstem.split(|c| c == '_' || c == '-').filter(|s| !s.is_empty()).collect();
+                (first_tok.len() >= 2 && kparts.first().copied() == Some(first_tok))
+                    || (last_tok.len() >= 3 && kparts.last().copied() == Some(last_tok))
+            })
+            .map(|k| (*k).clone())
+            .collect();
+        if analogs.is_empty() && pool.len() <= 12 {
+            analogs = pool.iter().map(|k| (*k).clone()).collect();
+        }
+        if analogs.is_empty() {
+            continue;
+        }
+        analogs.sort();
+        let analog_set: BTreeSet<&str> = analogs.iter().map(String::as_str).collect();
+
+        // Find non-test files wired to multiple analog siblings (registration / dispatch hubs)
+        // and test files covering analog siblings.
+        let mut hub_hits: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut test_hits: BTreeMap<String, usize> = BTreeMap::new();
+        for e in &g.edges {
+            let (sf, df) = if matches!(e.rel.as_str(), "imports" | "async_boundary") {
+                (
+                    e.src.strip_prefix("file:").unwrap_or(&e.src),
+                    e.dst.strip_prefix("file:").unwrap_or(&e.dst),
+                )
+            } else if matches!(e.rel.as_str(), "calls" | "references")
+                && !crate::native_graph::speculative_call(e)
+            {
+                (
+                    sym_file.get(e.src.as_str()).map(String::as_str).unwrap_or(""),
+                    sym_file.get(e.dst.as_str()).map(String::as_str).unwrap_or(""),
+                )
+            } else {
+                continue;
+            };
+            if sf.is_empty() || df.is_empty() || sf == df {
+                continue;
+            }
+            let (analog_f, other_f) = if analog_set.contains(sf) && !analog_set.contains(df) {
+                (sf, df)
+            } else if analog_set.contains(df) && !analog_set.contains(sf) {
+                (df, sf)
+            } else {
+                continue;
+            };
+            if !g.anchors.contains_key(other_f) {
+                continue;
+            }
+            if is_test_path(other_f) {
+                *test_hits.entry(other_f.to_string()).or_default() += 1;
+            } else if sf == other_f && df == analog_f {
+                // True wiring/registration hubs CALL or IMPORT the analog siblings (`linter.go -> rule_*.go`),
+                // whereas shared utility callees (`rule_*.go -> quotes.go`) are dependencies, not wiring hubs.
+                hub_hits.entry(other_f.to_string()).or_default().insert(analog_f.to_string());
+            }
+        }
+        // Also pick up direct sibling test files in the same directory and extension (`rule_*_test.go`, `test_rule_*.py`).
+        for k in g.anchors.keys().filter(|k| is_test_path(k)) {
+            let kp = Path::new(k.as_str());
+            let kext = kp.extension().and_then(|s| s.to_str()).unwrap_or("");
+            let kparent = kp.parent().and_then(|d| d.to_str()).unwrap_or("");
+            if kext != ext || kparent != parent {
+                continue;
+            }
+            let kstem = kp.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if first_tok.len() >= 2 && (kstem.starts_with(first_tok) || kstem.starts_with(&format!("test_{first_tok}"))) {
+                *test_hits.entry(k.clone()).or_default() += 1;
+            }
+        }
+
+        let mut hubs: Vec<(String, usize)> = hub_hits
+            .into_iter()
+            .map(|(f, set)| (f, set.len()))
+            .collect();
+        hubs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top_hubs: Vec<String> = hubs
+            .iter()
+            .take(4)
+            .map(|(f, n)| format!("{f}({n})"))
+            .collect();
+
+        let mut tests: Vec<(String, usize)> = test_hits.into_iter().collect();
+        tests.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top_tests: Vec<String> = tests.into_iter().take(4).map(|(f, _)| f).collect();
+        let top_analogs: Vec<&str> = analogs.iter().take(4).map(String::as_str).collect();
+        hints.push(format!(
+            "  PROPOSED_NEW_FILE {raw} | analogs({})={top_analogs:?} | wiring_hubs={top_hubs:?} | test_analogs={top_tests:?}\n",
+            analogs.len()
+        ));
+    }
+    hints
+}
+
 fn matches_pipe_filter(haystack: &str, pat: &str) -> bool {
     if pat.is_empty() {
         return true;
@@ -5633,6 +6705,7 @@ fn matches_pipe_filter(haystack: &str, pat: &str) -> bool {
     })
 }
 
+#[allow(dead_code)]
 fn cmd_query(g: &mut OntologyGraph, sub: &str, rest: &[String]) -> bool {
     cmd_query_with_source(g, sub, rest, None, false)
 }
@@ -6323,9 +7396,23 @@ fn cmd_query_with_source(
         }
         "plan" => {
             let as_json = rest.iter().any(|f| f == "--json");
-            let (slices, wave_idx, uncovered_siblings) = compute_plan_slices(g);
-            if as_json {
-                println!("{}", format_plan_json(&slices));
+            let output_mode = rest
+                .windows(2)
+                .find(|w| w[0] == "--output")
+                .map(|w| w[1].as_str());
+            let slice_filter = rest
+                .windows(2)
+                .find(|w| w[0] == "--slice")
+                .map(|w| w[1].as_str());
+            let (slices, wave_idx, uncovered_siblings) = compute_plan_slices_with_source(g, source);
+            if output_mode == Some("builder") {
+                if !quiet {
+                    println!("{}", format_builder_handoff_json(g, &slices, slice_filter, source));
+                }
+            } else if as_json {
+                if !quiet {
+                    println!("{}", format_plan_json(&slices));
+                }
             } else {
                 println!("=== BISECTABLE COMMIT PLAN ({} atomic slices, {} topological waves) ===", slices.len(), wave_idx);
                 for s in &slices {
@@ -6932,21 +8019,32 @@ pub fn dispatch_with_source(
                     cmd_find(g, q, false, false, None, word_only, case_sens);
                 }
             } else {
-                // Code vault auto-route: if q matches an anchor, symbol, or working node -> 1-shot worker packet + blast; else text search
+                // Code vault auto-route: if q matches an anchor, symbol, working node, or field provenance -> 1-shot worker packet; else source-aware text search
                 let ql = q.to_lowercase();
+                let ident_candidate = !q.contains('|')
+                    && !word_only
+                    && !case_sens
+                    && q.len() >= 4
+                    && q.chars().all(is_ident_char)
+                    && !is_common_kw(&ql);
                 let matches_graph = !q.contains('|') && !word_only && !case_sens
                     && (g.anchors.keys().any(|k| k.to_lowercase().contains(&ql))
                         || g.nodes.keys().any(|k| k.to_lowercase().contains(&ql)));
-                if matches_graph {
+                let matches_field_prov = !matches_graph
+                    && ident_candidate
+                    && !collect_field_provenance(g, q, source).is_empty();
+                if matches_graph || matches_field_prov {
                     let explicit_budget = args[i..].iter().any(|a| a == "--budget");
-                    let pkt = format_worker_packet(g, q, budget);
-                    print!("{pkt}");
+                    let pkt = format_worker_packet_with_source(g, q, budget, source);
+                    if !quiet {
+                        print!("{pkt}");
+                    }
                     // When `--budget` is explicitly specified, NEVER append an unbudgeted blast trailer!
-                    if !explicit_budget {
-                        let _ = cmd_query(g, "blast", &[q.to_string(), "--depth".into(), "1".into()]);
+                    if !explicit_budget && matches_graph && !quiet {
+                        let _ = cmd_query_with_source(g, "blast", &[q.to_string(), "--depth".into(), "1".into()], source, quiet);
                     }
                 } else {
-                    cmd_find(g, q, false, false, None, word_only, case_sens);
+                    cmd_find_with_source(g, q, false, false, None, word_only, case_sens, source, quiet);
                     dirty = true;
                 }
             }
@@ -8332,5 +9430,145 @@ mod tests {
         dispatch(&mut g, &["check".into(), "--json".into()]).unwrap();
 
         let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn v013_astra_oracle_friction_closures() {
+        // 1. C++ call-site misclassification fix + [FIELD_PROVENANCE] card on struct & field queries.
+        let mut cpp_src = crate::MemorySourceView::new("mem://cpp_prov");
+        cpp_src.insert(
+            "include/snapshot_context.h",
+            "namespace mvcc {\nstruct SnapshotContext {\n  std::vector<uint64_t> snapshot_boundaries;\n  uint64_t published_frontier = 0;\n};\nclass SnapshotContextBuilder {\npublic:\n  static SnapshotContext Build(uint64_t last_sequence, uint64_t last_published);\n};\n}\n",
+        );
+        cpp_src.insert(
+            "src/snapshot_context.cc",
+            "#include \"snapshot_context.h\"\nnamespace mvcc {\nSnapshotContext SnapshotContextBuilder::Build(uint64_t last_sequence, uint64_t last_published) {\n  (void)last_sequence;\n  SnapshotContext context;\n  context.published_frontier = last_published;\n  return context;\n}\n}\n",
+        );
+        cpp_src.insert(
+            "src/flush_builder.cc",
+            "#include \"snapshot_context.h\"\nvoid Flush(const mvcc::SnapshotContext& ctx) {\n  if (ctx.published_frontier == 0) {\n    return;\n  }\n}\n",
+        );
+        cpp_src.insert(
+            "tests/regression_test.cc",
+            "#include \"snapshot_context.h\"\nvoid TestZero() {\n  const auto context = mvcc::SnapshotContextBuilder::Build(\n      0, 0);\n  Require(context.published_frontier == 0);\n}\n",
+        );
+        let mut g_cpp = OntologyGraph::default();
+        ingest_code_from_source(&mut g_cpp, &cpp_src, true).unwrap();
+        // Regression check: tests/regression_test.cc call site must NOT be indexed as a Build definition!
+        assert!(
+            !g_cpp.nodes.keys().any(|k| k.contains("regression_test") && k.contains("Build")),
+            "call site misclassified as definition: {:?}",
+            g_cpp.nodes.keys().filter(|k| k.contains("regression_test")).collect::<Vec<_>>()
+        );
+        let pkt = format_worker_packet_with_source(&g_cpp, "SnapshotContext", 600, Some(&cpp_src));
+        assert!(pkt.contains("[FIELD_PROVENANCE]"), "missing provenance card:\n{pkt}");
+        assert!(pkt.contains("DECL    include/snapshot_context.h:L4"), "missing default decl:\n{pkt}");
+        assert!(pkt.contains("WRITE   src/snapshot_context.cc:L6"), "missing writer:\n{pkt}");
+        assert!(pkt.contains("DISCARD src/snapshot_context.cc:L4"), "missing discarded param:\n{pkt}");
+        assert!(pkt.contains("GUARD   src/flush_builder.cc:L3"), "missing flush guard:\n{pkt}");
+        assert!(pkt.contains("TEST    tests/regression_test.cc:L5"), "missing test assert:\n{pkt}");
+
+        // 2. Go package-level var/const indexing + cross-file reference edges + proposed new-file wiring closure.
+        let mut go_src = crate::MemorySourceView::new("mem://go_prov");
+        go_src.insert(
+            "popular_actions.go",
+            "package actionlint\n\nvar PopularActions = map[string]int{\n\t\"a\": 1,\n}\n",
+        );
+        go_src.insert(
+            "linter.go",
+            "package actionlint\n\nfunc NewLinter() {\n\tNewRuleAction()\n\tNewRuleCron()\n}\n",
+        );
+        go_src.insert(
+            "rule_action.go",
+            "package actionlint\n\nfunc NewRuleAction() int {\n\treturn PopularActions[\"a\"]\n}\n",
+        );
+        go_src.insert(
+            "rule_cron.go",
+            "package actionlint\n\nfunc NewRuleCron() int {\n\treturn 1\n}\n",
+        );
+        go_src.insert(
+            "rule_action_test.go",
+            "package actionlint\n\nfunc TestRuleAction() {\n\t_ = NewRuleAction()\n}\n",
+        );
+        let mut g_go = OntologyGraph::default();
+        ingest_code_from_source(&mut g_go, &go_src, true).unwrap();
+        assert!(
+            g_go.nodes.contains_key("sym:popular_actions::PopularActions"),
+            "Go package var not indexed"
+        );
+        assert!(
+            g_go.edges
+                .iter()
+                .any(|e| e.rel == "references" && e.dst == "sym:popular_actions::PopularActions"),
+            "missing Go package var reference edge"
+        );
+        let cut_txt = format_boundary_cut(&g_go, &["linter.go".into(), "rule_action_pinning.go".into()]);
+        assert!(cut_txt.contains("PROPOSED_NEW_FILE rule_action_pinning.go"), "missing new-file hint:\n{cut_txt}");
+        assert!(cut_txt.contains("wiring_hubs=[\"linter.go(2)\"]"), "utility callee leaked into wiring_hubs:\n{cut_txt}");
+        assert!(cut_txt.contains("rule_action_test.go"), "missing test analog:\n{cut_txt}");
+
+        // 3. Astra P1 regressions: UTF-8 safety, C++ template return types, direct-field DECL vs WRITE, .erase(), Go var(...) blocks.
+        assert!(!contains_whole_ident("café_foo", "foo"));
+        assert!(contains_whole_ident("café foo", "foo"));
+        assert!(!line_writes_field("café_foo = 1", "foo"));
+        assert!(line_writes_field("ctx.snapshot_boundaries.erase(it);", "snapshot_boundaries"));
+        assert_eq!(
+            extract_symbol("cc", "std::pair<int, int> GetPair(int a) {"),
+            Some(("GetPair".into(), true))
+        );
+        assert_eq!(
+            extract_symbol("cc", "std::vector<std::vector<int>> BuildMatrix() {"),
+            Some(("BuildMatrix".into(), true))
+        );
+        let direct_pkt = format_worker_packet_with_source(&g_cpp, "published_frontier", 600, Some(&cpp_src));
+        assert!(direct_pkt.contains("DECL    include/snapshot_context.h:L4"), "direct field decl mislabeled:\n{direct_pkt}");
+        assert!(direct_pkt.contains("WRITE   src/snapshot_context.cc:L6"), "direct field write missing:\n{direct_pkt}");
+
+        // 4. Astra v2 P1 regressions: Go grouped var(...) first entry + function-scoped local shadowing.
+        let mut go_blk = crate::MemorySourceView::new("mem://go_blk");
+        go_blk.insert(
+            "globals.go",
+            "package p\n\nvar (\n\tFirstGlobal = 1\n\tSecondGlobal = 2\n)\n",
+        );
+        go_blk.insert(
+            "shadow.go",
+            "package p\n\nfunc UsesShadow() int {\n\tFirstGlobal := 42\n\treturn FirstGlobal\n}\nfunc UsesReal() int {\n\treturn SecondGlobal\n}\n",
+        );
+        let mut g_blk = OntologyGraph::default();
+        ingest_code_from_source(&mut g_blk, &go_blk, true).unwrap();
+        assert!(g_blk.nodes.contains_key("sym:globals::FirstGlobal"), "first var in var(...) skipped");
+        assert!(g_blk.nodes.contains_key("sym:globals::SecondGlobal"), "second var in var(...) skipped");
+        assert!(
+            !g_blk.edges.iter().any(|e| e.src == "sym:shadow::UsesShadow" && e.dst == "sym:globals::FirstGlobal"),
+            "shadowed local created false package reference"
+        );
+        assert!(
+            g_blk.edges.iter().any(|e| e.src == "sym:shadow::UsesReal" && e.dst == "sym:globals::SecondGlobal"),
+            "real package global reference missing"
+        );
+
+        // 5. Builder Handoff mode (`ask plan --output builder --slice ...`) combines scoped plan + KV mount digests + L2 handles.
+        let mut g_h = OntologyGraph::default();
+        ingest_code_from_source(&mut g_h, &cpp_src, true).unwrap();
+        dispatch_with_source(&mut g_h, &["note".into(), "@inv_1 = invariant(\"neutral default compacts\", include/snapshot_context.h:L1)\n@p_1 = plan(\"update flush guard\", src/flush_builder.cc:L1)\n@p_1 -satisfies-> @inv_1".into()], Some(&cpp_src), true).unwrap();
+        let (_, cur_h) = compute_target_hash_with_source(&g_h, "src/flush_builder.cc", Some(&cpp_src)).unwrap();
+        g_h.meta.insert("kv:src/flush_builder.cc".into(), format!("/kv/flush.slab|{cur_h}|320"));
+        g_h.meta.insert("l2:flush_builder".into(), "dead_end:tried_zero_guard".into());
+        let (slices, _, _) = compute_plan_slices_with_source(&g_h, Some(&cpp_src));
+        let hj = format_builder_handoff_json(&g_h, &slices, Some("flush_builder"), Some(&cpp_src));
+        assert!(hj.contains("\"mode\":\"builder_handoff\""), "missing mode:\n{hj}");
+        assert!(hj.contains("\"kv_status\":\"FRESH_KV\""), "missing FRESH_KV:\n{hj}");
+        assert!(hj.contains("\"kv_tokens\":320"), "missing kv_tokens:\n{hj}");
+        assert!(hj.contains("dead_end:tried_zero_guard"), "missing l2_handle:\n{hj}");
+
+        // 6. Case-insensitive unique symbol anchor fallback (catches Drizzle SQLiteSelectQueryBuilderBase vs SqliteSelectQueryBuilderBase).
+        let mut ts_src = crate::MemorySourceView::new("mem://ts_ci");
+        ts_src.insert("select.ts", "export class SQLiteSelectQueryBuilderBase {\n  limit() {}\n}\n");
+        let mut g_ts = OntologyGraph::default();
+        ingest_code_from_source(&mut g_ts, &ts_src, true).unwrap();
+        assert_eq!(
+            resolve_symbol_anchor(&g_ts, "select.ts::SqliteSelectQueryBuilderBase"),
+            Some("select.ts:L1".into())
+        );
     }
 }
