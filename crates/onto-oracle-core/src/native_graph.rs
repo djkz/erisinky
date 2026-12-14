@@ -1798,6 +1798,52 @@ pub fn compute_boundary_cut(g: &OntologyGraph, core_files: &BTreeSet<String>, is
         }
     }
 
+    // Crystal #16: deterministic bounded 2-hop shared-hub expansion (core -> hub <- outside_sibling).
+    // Only traverse specific hubs (fan-out <= 12) so ubiquitous utility/type hubs don't flood the cut.
+    let one_hop_files: BTreeSet<String> = outside_reasons.keys().cloned().collect();
+    if !one_hop_files.is_empty() {
+        let mut hub_neighbors: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for e in &g.edges {
+            let (sf, df) = if e.rel == "imports" || e.rel == "async_boundary" {
+                (
+                    e.src.strip_prefix("file:").unwrap_or(&e.src),
+                    e.dst.strip_prefix("file:").unwrap_or(&e.dst),
+                )
+            } else if (e.rel == "calls" && !speculative_call(e)) || e.rel == "references" {
+                (
+                    sym_file.get(e.src.as_str()).map(String::as_str).unwrap_or(""),
+                    sym_file.get(e.dst.as_str()).map(String::as_str).unwrap_or(""),
+                )
+            } else {
+                continue;
+            };
+            if sf.is_empty() || df.is_empty() || sf == df {
+                continue;
+            }
+            if one_hop_files.contains(sf) && !core_files.contains(df) && !one_hop_files.contains(df) && g.anchors.contains_key(df) {
+                hub_neighbors.entry(sf.to_string()).or_default().insert(df.to_string());
+            } else if one_hop_files.contains(df) && !core_files.contains(sf) && !one_hop_files.contains(sf) && g.anchors.contains_key(sf) {
+                hub_neighbors.entry(df.to_string()).or_default().insert(sf.to_string());
+            }
+        }
+        let mut two_hop_added: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (hub, sibs) in hub_neighbors {
+            if sibs.len() > 12 {
+                continue;
+            }
+            for sib in sibs {
+                two_hop_added.entry(sib).or_default().insert(hub.clone());
+            }
+        }
+        for (sib, hubs) in two_hop_added {
+            let entry = outside_reasons.entry(sib).or_default();
+            entry.0 += 1;
+            for h in hubs.into_iter().take(2) {
+                entry.1.insert(format!("2hop_via:{h}"));
+            }
+        }
+    }
+
     let mut outside: Vec<(String, usize, String)> = outside_reasons
         .into_iter()
         .map(|(f, (cnt, rs))| {
@@ -1876,5 +1922,42 @@ mod ts_index_tests {
             assert_eq!(n.anchor, format!("z.ts:L{line}"));
             assert_eq!(n.proof.contains("PUBLIC_ENTRY"), public);
         }
+    }
+
+    #[test]
+    fn compute_boundary_cut_expands_bounded_two_hop_shared_hubs() {
+        let mut g = OntologyGraph::default();
+        for f in ["campaign.ts", "account.ts", "tag.ts"] {
+            g.anchors.insert(f.into(), crate::store::Anchor {
+                id: f.into(),
+                path: f.into(),
+                raw_date: String::new(),
+                iso_date: String::new(),
+            });
+        }
+        g.edges.push(crate::store::Edge {
+            src: "file:campaign.ts".into(),
+            rel: "imports".into(),
+            dst: "file:account.ts".into(),
+            anchor: "campaign.ts:L1".into(),
+            note: String::new(),
+            raw_code: false,
+        });
+        g.edges.push(crate::store::Edge {
+            src: "file:tag.ts".into(),
+            rel: "imports".into(),
+            dst: "file:account.ts".into(),
+            anchor: "tag.ts:L1".into(),
+            note: String::new(),
+            raw_code: false,
+        });
+        let core: BTreeSet<String> = ["campaign.ts".into()].into_iter().collect();
+        let rep = compute_boundary_cut(&g, &core, |_| false);
+        assert!(rep.outside_boundaries.iter().any(|(f, _, r)| f == "account.ts" && r.contains("imported_by:campaign.ts")));
+        assert!(
+            rep.outside_boundaries.iter().any(|(f, _, r)| f == "tag.ts" && r.contains("2hop_via:account.ts")),
+            "2-hop shared hub sibling tag.ts must appear in boundary cut: {:?}",
+            rep.outside_boundaries
+        );
     }
 }
