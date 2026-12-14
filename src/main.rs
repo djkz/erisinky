@@ -19,7 +19,6 @@ commands:
   chat              interactive multi-turn chat (--fast ON by default; use --slow for exact baseline)
   run -p TEXT       one prompt, streamed (--fast ON by default; use --slow for exact baseline)
   download          pre-download Inkling-2-Mini-Q4_K_M.gguf (16.3 GiB) & mtp.safetensors (606 MiB) into ~/.inkling/models/
-  setup             alias for `download`
   multistream       run 7-channel Multi-Stream inference with an .imsa adapter (-a PATH -p TEXT)
   serve             launch interactive 7-channel Multi-Stream WebUI (--adapter PATH --port 8765)
                     (for an OpenAI-compatible HTTP API endpoint, run `inkling-ikv serve --port 8080`)
@@ -52,7 +51,7 @@ models (auto-downloaded on first run into ~/.inkling/models/ or $INKLING_MODELS_
 options:
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
   --fast            flagship faster interp'd preset (DEFAULT ON for chat/run): DSpark + --turbo ws3p + L17-Coda 5.0
-  --slow, --no-fast disable --fast and run the unmodified exact 3-pass lossless Inkling 2 Mini baseline
+  --slow            disable --fast and run the unmodified exact lossless reference baseline
   --spec            enable lossless DSpark + SAM speculative decoding (default models/mtp.safetensors)
   --dspark PATH     path to DSpark mtp.safetensors drafter (implies --spec)
   --spec-k N        speculative draft tokens per step: 0 = M5 Pro cost-aware auto (default), 1..=7 = fixed
@@ -171,10 +170,10 @@ fn parse() -> (String, Opts) {
             "--kv-bits" => o.kv_bits = v().parse().expect("kv-bits"),
             "--topk-pages" => o.topk_pages = v().parse().expect("topk-pages"),
             "--fast" => { o.fast = true; o.fast_explicit = true; }
-            "--slow" | "--no-fast" => { o.fast = false; o.fast_explicit = false; }
+            "--slow" => { o.fast = false; o.fast_explicit = false; }
             "--dspark" => { o.dspark = v(); o.dspark_on = true; o.dspark_set = true; o.spec_explicit = true; }
             "--spec" => { o.dspark_on = true; o.spec_explicit = true; }
-            "--no-spec" => { o.dspark_on = false; o.spec_explicit = false; o.no_spec = true; }
+            "--no-spec" => { o.dspark_on = false; o.spec_explicit = true; o.no_spec = true; }
             "--spec-k" => o.spec_k = v().parse().expect("spec-k"),
             "--dspark-bf16" => o.dspark_bf16 = true,
             "--turbo" => { o.turbo = v(); o.dspark_on = true; o.spec_explicit = true; }
@@ -206,11 +205,11 @@ fn parse() -> (String, Opts) {
             "--stride" => o.stride = v().parse().expect("stride"),
             "--out" => o.out = v(),
             "--dump-draft" => o.dump_draft = true,
-            "--loop-cd" | "--loopcd" => o.loop_cd = v(),
-            "--loop-cd-omega" | "--loopcd-omega" => o.loop_cd_omega = v().parse().expect("loop-cd-omega"),
-            "--loop-cd-alpha" | "--loopcd-alpha" => o.loop_cd_alpha = v().parse().expect("loop-cd-alpha"),
-            "--loop-cd-pass" | "--loopcd-pass" => o.loop_cd_pass = v().parse().expect("loop-cd-pass"),
-            "--loop-cd-no-coda" | "--loopcd-no-coda" => o.loop_cd_no_coda = true,
+            "--loop-cd" => o.loop_cd = v(),
+            "--loop-cd-omega" => o.loop_cd_omega = v().parse().expect("loop-cd-omega"),
+            "--loop-cd-alpha" => o.loop_cd_alpha = v().parse().expect("loop-cd-alpha"),
+            "--loop-cd-pass" => o.loop_cd_pass = v().parse().expect("loop-cd-pass"),
+            "--loop-cd-no-coda" => o.loop_cd_no_coda = true,
             "--port" => o.port = v().parse().expect("port"),
             "--ticks" => o.ticks = v().parse().expect("ticks"),
             "--max-kv" => o.max_kv = v().parse().expect("max-kv"),
@@ -1102,7 +1101,7 @@ fn main() {
         println!("inkling {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    if matches!(cmd.as_str(), "download" | "setup") {
+    if cmd == "download" {
         let model_path = models::ensure_base_model(if o.model_set { Some(o.model.as_str()) } else { None })
             .unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1); });
         println!("base model: {model_path}");

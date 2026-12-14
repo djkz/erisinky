@@ -85,18 +85,6 @@ struct SessState {
 }
 
 fn main() {
-    // Default verified stacking wins (+6.5% @ 38K 4L, +31.8% @ 66K, +68.4% @ 142K, 32/32 exact, KL<1e-3)
-    // unless caller explicitly overrides via env (e.g. INK_VSKIP_TAU=0 INK_KPACK_INT8=0).
-    for (k, v) in [
-        ("INK_VSKIP_TAU", "1e-4"),
-        ("INK_VSKIP_RENORM", "1"),
-        ("INK_KPACK_INT8", "1"),
-    ] {
-        if std::env::var_os(k).is_none() {
-            unsafe { std::env::set_var(k, v); }
-        }
-    }
-
     let model = arg("--model", "/Users/tima/erisinky/models/TML-d24-varloop-research-Q8_HYBRID.gguf");
     let dspark = arg("--dspark", "/Users/tima/erisinky/models/varloop-mtp.safetensors");
     let ctx: usize = arg("--ctx", "32768").parse().unwrap_or(32768);

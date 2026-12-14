@@ -783,6 +783,22 @@ pub struct Pass0State {
     pub post_cs_snap: Vec<u8>,
 }
 
+/// Parse a boolean environment flag with uniform truthy/falsy semantics
+/// (`0`, `false`, `off` => `false`; empty/unset => `default`).
+pub fn env_flag(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(v) => {
+            let s = v.trim();
+            if s.is_empty() {
+                default
+            } else {
+                !matches!(s, "0" | "false" | "FALSE" | "off" | "OFF")
+            }
+        }
+        Err(_) => default,
+    }
+}
+
 impl Engine {
     pub fn load(path: &str, max_ctx: usize) -> Engine { Engine::load_with_passes(path, max_ctx, KV8.load(std::sync::atomic::Ordering::Relaxed), None) }
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
@@ -922,15 +938,6 @@ impl Engine {
                         plan: RefCell::new(Vec::new()), execs: RefCell::new(Vec::new()), loaded: Cell::new(usize::MAX),
                         read_bytes: Cell::new(0), read_time: Cell::new(Default::default()), unaligned: Cell::new(false) })
         } else { None };
-        let env_flag = |name: &str, default: bool| -> bool {
-            match std::env::var(name) {
-                Ok(v) => {
-                    let s = v.trim();
-                    if s.is_empty() { default } else { !matches!(s, "0" | "false" | "FALSE" | "off" | "OFF") }
-                }
-                Err(_) => default,
-            }
-        };
         let tensor_on = !env_flag("INK_NO_TENSOR", false);
         let hgemm_on = !env_flag("INK_NO_HGEMM", false) && tensor_on;
         let kpack_on = env_flag("INK_KPACK_INT8", true);
@@ -3148,7 +3155,7 @@ impl Engine {
                 || j.hout.iter().any(|&h| h >= 0)
                 || j.hcopy.iter().flatten().any(|&h| h >= 0)
         });
-        if (t > 1 && std::env::var("INK_OLD_MIXB").is_err()) || need_fp16 {
+        if t > 1 || need_fp16 {
             // independent jobs run concurrently (no barrier between them)
             if t <= 8 {
                 e.pso(&self.gpu.pso("k_mix_verify"));
@@ -3586,9 +3593,7 @@ impl Engine {
                 std::env::var("INK_VSKIP_CERT").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)
             });
             static VSKIP_RENORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let renorm = *VSKIP_RENORM.get_or_init(|| {
-                std::env::var("INK_VSKIP_RENORM").map(|v| v != "0" && !v.is_empty()).unwrap_or(true)
-            });
+            let renorm = *VSKIP_RENORM.get_or_init(|| env_flag("INK_VSKIP_RENORM", true));
             let tau = self.vskip_tau.get();
             let (vs_mode, vs_param) = if cert_eps > 0.0 {
                 (3u32, cert_eps)
@@ -5048,9 +5053,7 @@ impl Engine {
             std::env::var("INK_VSKIP_CERT").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)
         });
         static VER_VSKIP_RENORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let ver_vskip_renorm = *VER_VSKIP_RENORM.get_or_init(|| {
-            std::env::var("INK_VSKIP_RENORM").map(|v| v != "0" && !v.is_empty()).unwrap_or(true)
-        });
+        let ver_vskip_renorm = *VER_VSKIP_RENORM.get_or_init(|| env_flag("INK_VSKIP_RENORM", true));
         let ver_vskip_tau = self.vskip_tau.get();
         // Match decode precedence: an explicit positive `INK_VSKIP_CERT` suppresses relative mode 2/4.
         let use_ver_vskip = |r: &VerRow| !is_swa && ver_cert_eps <= 0.0 && ver_vskip_tau > 0.0 && r.p0 > EXT + 1024;

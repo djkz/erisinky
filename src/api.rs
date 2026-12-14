@@ -735,15 +735,6 @@ pub fn preset_ws5p(pass0_top2: bool) -> [VerifyMoeOpt; 7] {
     [m(85, 4), p0, m(70, 3), m(70, 3), m(75, 3), m(80, 4), m(85, 4)]
 }
 
-fn is_harness_flag(f: &str) -> bool {
-    const NAMES: &[&str] = &[
-        "tool", "fast_emit", "swe_pi", "swe_oracle", "swe_sheriff", "swe_dyn_cap", "exec_cap", "wave",
-        "ramp", "frontload", "sample_check",
-    ];
-    let name = f.split(':').next().unwrap_or(f);
-    NAMES.contains(&name)
-}
-
 impl Inkling {
     /// Load model, tokenizer and DSpark as `varloop-bench` does, then apply `cfg.policy`.
     pub fn load(cfg: &LoadCfg) -> Result<(Inkling, PolicyInfo), String> {
@@ -889,22 +880,28 @@ impl Inkling {
 
         let explicit_no_ds = flags.contains(&"no_dspark");
         let explicit_ds = flags.contains(&"dspark");
+        if explicit_ds && explicit_no_ds {
+            return Err("contradictory policy flags: both +dspark and +no_dspark were specified".into());
+        }
         if explicit_ds && self.ds.is_none() {
             return Err("policy has +dspark but no DSpark model was loaded".into());
         }
         // Auto-enable lossless DSpark whenever a drafter is loaded unless explicitly opted out (`+no_dspark`).
         let want_ds = !explicit_no_ds && (explicit_ds || self.ds.is_some());
-        let mut ignored = Vec::new();
+        let mut unknown = Vec::new();
         for &f in flags {
             let engine_flag = matches!(f, "dnq4" | "full" | "full_safe" | "ws5p" | "ws5p_safe" | "dspark" | "no_dspark" | "loopcd" | "loopcd_adapt" | "dyn_think" | "coda" | "l17_ctrl")
                 || ["dyn_think:", "coda:", "loopcd:", "loopcd_adapt:", "l17_ctrl:"].iter().any(|p| f.starts_with(p));
             if engine_flag {
                 applied(f);
             } else {
-                ignored.push(if is_harness_flag(f) { f.to_string() } else { format!("{f} (unknown)") });
+                unknown.push(f.to_string());
             }
         }
-        info.ignored = ignored;
+        if !unknown.is_empty() {
+            return Err(format!("unknown or retired policy flag(s): {}", unknown.join(", ")));
+        }
+        info.ignored = Vec::new();
         info.dspark = want_ds;
         self.use_dspark = want_ds;
         // `run_policy_dspark_inner`: l17_ctrl turns the L17 probe on for the whole run.
@@ -1658,7 +1655,7 @@ impl Inkling {
     /// sink), summed over the queries. On the GPU (the CPU when `INK_BANK_CPU` is set). Frees the capture.
     pub fn score_last(&mut self, n_last: usize, keys: &BankKeys) -> Result<Vec<f32>, String> {
         let res = self.captured(n_last).and_then(|(buf, ncap, row0)| {
-            if std::env::var_os("INK_BANK_CPU").is_some() {
+            if crate::engine::env_flag("INK_BANK_CPU", false) {
                 Ok(keys.score_cpu(&Self::queries(&buf, ncap, row0, n_last)))
             } else {
                 keys.score_gpu(&self.eng, &buf, ncap, row0, n_last)

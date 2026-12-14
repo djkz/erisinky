@@ -4107,7 +4107,7 @@ impl<'a> Kv256kPool<'a> {
             }
         }
 
-        let allow_chunk_topk = std::env::var("INK_KV256K_NO_CHUNK_TOPK").is_err();
+        let allow_chunk_topk = !crate::engine::env_flag("INK_KV256K_NO_CHUNK_TOPK", false);
         let mut off = 0usize;
         while off < toks.len() {
             let t = (toks.len() - off).min(chunk_lim);
@@ -6132,7 +6132,7 @@ impl<'a> Kv256kPool<'a> {
 
     #[inline]
     fn use_b1_mv() -> bool {
-        std::env::var("INK_KV256K_NO_MV").is_err()
+        !crate::engine::env_flag("INK_KV256K_NO_MV", false)
     }
 
     /// High-throughput `B = 1` streaming matvec fast path for `Kv256kPool` decode!
