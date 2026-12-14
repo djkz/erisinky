@@ -4432,14 +4432,14 @@ kernel void k_gemm_u_4l(device const uchar * W [[buffer(0)]], device const uchar
             device const block_q8_0 * bq = (device const block_q8_0 *) rowp + ib;
             const float d = float(bq->d);
             device const packed_char4 * q = (device const packed_char4 *) bq->qs;
-            const char4 qv0 = char4(q[0]), qv1 = char4(q[1]), qv2 = char4(q[2]), qv3 = char4(q[3]);
-            const char4 qv4 = char4(q[4]), qv5 = char4(q[5]), qv6 = char4(q[6]), qv7 = char4(q[7]);
+            const float4 qv0 = float4(char4(q[0])), qv1 = float4(char4(q[1])), qv2 = float4(char4(q[2])), qv3 = float4(char4(q[3]));
+            const float4 qv4 = float4(char4(q[4])), qv5 = float4(char4(q[5])), qv6 = float4(char4(q[6])), qv7 = float4(char4(q[7]));
             #define GQ8_ACC(ti, sf) do { \
                 device const half4 * xp = (device const half4 *) (X + (ulong) (ti) * K + (ulong) ib * 32ul); \
-                const float s = ((dot(float4(xp[0]), float4(qv0)) + dot(float4(xp[1]), float4(qv1))) \
-                              +  (dot(float4(xp[2]), float4(qv2)) + dot(float4(xp[3]), float4(qv3)))) \
-                              + ((dot(float4(xp[4]), float4(qv4)) + dot(float4(xp[5]), float4(qv5))) \
-                              +  (dot(float4(xp[6]), float4(qv6)) + dot(float4(xp[7]), float4(qv7)))); \
+                const float s = ((dot(float4(xp[0]), qv0) + dot(float4(xp[1]), qv1)) \
+                              +  (dot(float4(xp[2]), qv2) + dot(float4(xp[3]), qv3))) \
+                              + ((dot(float4(xp[4]), qv4) + dot(float4(xp[5]), qv5)) \
+                              +  (dot(float4(xp[6]), qv6) + dot(float4(xp[7]), qv7))); \
                 (sf) = precise::fma(s, d, (sf)); \
             } while (0)
             GQ8_ACC(0u, s0);
