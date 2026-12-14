@@ -334,7 +334,7 @@ pub fn format_receipt_json(g: &OntologyGraph, r: &ReceiptReport, relocated: usiz
     let mut obs = String::from("[");
     let mut first = true;
     for n in &working {
-        if !matches!(n.kind.as_str(), "constraint" | "invariant" | "bug" | "edit" | "mutant" | "assumption" | "plan") {
+        if !matches!(n.kind.as_str(), "constraint" | "invariant" | "bug" | "edit" | "mutant" | "assumption" | "plan" | "obligation") {
             continue;
         }
         if !first { obs.push(','); }
@@ -354,7 +354,7 @@ pub fn format_receipt_json(g: &OntologyGraph, r: &ReceiptReport, relocated: usiz
             "CERTIFIED" => "CERTIFIED",
             "TESTED_DYNAMIC" => "TESTED_DYNAMIC",
             "KILLED_IN_TEST" => "KILLED_IN_TEST",
-            "DISPROVED" | "REFUTED" | "RED_CONFIRMED" => n.status.as_str(),
+            "DISPROVED" | "REFUTED" | "RED_CONFIRMED" | "RESOLVED" | "COVERED_BY_WITNESS" | "OPEN" => n.status.as_str(),
             "WAIVED" => "WAIVED",
             "PROVED" => "LEGACY_UNVERIFIED",
             _ => "UNVERIFIED",
@@ -3018,6 +3018,9 @@ pub fn record_swarm_episode(
 }
 
 /// Apply an explicit mandatory disposition to a Sheriff obligation node (`kind == "obligation"`).
+///
+/// Honesty Lattice invariant (P0-1): textual dispositions can NEVER manufacture `CERTIFIED` status;
+/// only the verifier (`check`) may certify an obligation.
 pub fn dispose_sheriff_obligation(
     g: &mut OntologyGraph,
     id: &str,
@@ -3026,12 +3029,17 @@ pub fn dispose_sheriff_obligation(
 ) -> Result<(), String> {
     let clean_id = id.trim().trim_start_matches('@');
     let disp = disposition.trim().to_ascii_uppercase();
+    if disp == "CERTIFIED" {
+        return Err(
+            "Honesty Lattice violation: textual `dispose` cannot manufacture CERTIFIED status (use OPEN|RESOLVED|REFUTED|COVERED_BY_WITNESS; only verifier `check` can certify)".into()
+        );
+    }
     if !matches!(
         disp.as_str(),
-        "OPEN" | "RESOLVED" | "REFUTED" | "COVERED_BY_WITNESS" | "CERTIFIED"
+        "OPEN" | "RESOLVED" | "REFUTED" | "COVERED_BY_WITNESS"
     ) {
         return Err(format!(
-            "invalid obligation disposition `{disposition}` (expected OPEN|RESOLVED|REFUTED|COVERED_BY_WITNESS|CERTIFIED)"
+            "invalid obligation disposition `{disposition}` (expected OPEN|RESOLVED|REFUTED|COVERED_BY_WITNESS)"
         ));
     }
     let Some(node) = g.nodes.get_mut(clean_id) else {
@@ -5491,6 +5499,12 @@ pub fn compute_receipt_with_source(
     for p in &unaccounted {
         digest_in.push_str(&format!("P|{p}\n"));
     }
+    // P1-1: include Swarm Bus episodes, branch witnesses, and L2 handles in evidence identity.
+    for (k, v) in &g.meta {
+        if k.starts_with("ep:") || k.starts_with("wit:") || k.starts_with("l2:") {
+            digest_in.push_str(&format!("M|{k}|{v}\n"));
+        }
+    }
     let receipt_hash = fnv1a_12(&digest_in);
     ReceiptReport { receipt_hash, verdict, spec_lines, proof_lines, trust_items, unaccounted, taints, unknowns }
 }
@@ -7000,6 +7014,32 @@ fn compute_boundary_cut_and_unmatched(
                     matched_any = true;
                 }
             }
+            // DX-2: resolve symbols / qualified symbols / working node IDs to their owning files.
+            if !matched_any {
+                let raw_clean = raw.trim().trim_start_matches('@');
+                let suffix = format!("::{raw_clean}");
+                let mut sym_files: BTreeSet<String> = BTreeSet::new();
+                for n in g.nodes.values() {
+                    let is_match = if n.kind == "symbol" {
+                        let sym_name = n.id.strip_prefix("sym:").unwrap_or(&n.id);
+                        sym_name == raw_clean
+                            || sym_name.ends_with(&suffix)
+                            || n.id == raw_clean
+                    } else {
+                        n.id == raw_clean
+                    };
+                    if is_match && !n.anchor.is_empty() {
+                        let (base, _) = parse_line_anchor(&n.anchor);
+                        if let Some(a) = resolve_anchor(g, &base) {
+                            sym_files.insert(a.id.clone());
+                        }
+                    }
+                }
+                for f in sym_files {
+                    core_set.insert(f);
+                    matched_any = true;
+                }
+            }
         }
         if !matched_any {
             unmatched.push(raw.clone());
@@ -7681,6 +7721,9 @@ fn cmd_query_with_source(
                 } else if matches!(n.kind.as_str(), "candidate" | "theorem") && !matches!(n.status.as_str(), "PROVED" | "REFUTED" | "WAIVED") {
                     println!("  [OPEN_CANDIDATE|{}] {} ({}) [{}] = {}", n.status, n.id, n.kind, n.anchor, n.value);
                     issues += 1;
+                } else if n.kind == "obligation" && !matches!(n.status.as_str(), "CERTIFIED" | "RESOLVED" | "REFUTED" | "COVERED_BY_WITNESS") {
+                    println!("  [OPEN_OBLIGATION|{}] {} (obligation) [{}] = {}", n.status, n.id, n.anchor, n.value);
+                    issues += 1;
                 } else if matches!(n.kind.as_str(), "constraint" | "invariant" | "bug" | "edit" | "mutant") && !matches!(n.status.as_str(), "PROVED" | "WAIVED") {
                     println!("  [OPEN|{}] {} ({}) [{}] = {}", n.status, n.id, n.kind, n.anchor, n.value);
                     issues += 1;
@@ -7729,11 +7772,11 @@ fn cmd_query_with_source(
             relocated > 0 || staled > 0
         }
         "checklist" => {
-            let track_kinds = |k: &str| matches!(k, "invariant" | "bug" | "constraint" | "plan" | "edit" | "lemma" | "mutant");
+            let track_kinds = |k: &str| matches!(k, "invariant" | "bug" | "constraint" | "plan" | "edit" | "lemma" | "mutant" | "obligation");
             let mut open = Vec::new();
             let mut proved = Vec::new();
             for n in g.nodes.values().filter(|n| track_kinds(&n.kind)) {
-                if n.status == "PROVED" {
+                if matches!(n.status.as_str(), "PROVED" | "CERTIFIED" | "TESTED_DYNAMIC" | "KILLED_IN_TEST" | "WAIVED" | "RESOLVED" | "REFUTED" | "COVERED_BY_WITNESS") {
                     proved.push(n);
                 } else {
                     open.push(n);
@@ -8336,12 +8379,28 @@ pub fn cmd_dsl_with_source(
                     if kind == "witness" {
                         // Format: `@w = witness("branch|witness_name|PASS|detail")` (or `branch=b2|witness=W1|verdict=PASS|detail=...`)
                         let parts: Vec<&str> = val.splitn(4, '|').collect();
-                        fn strip_kv(s: &str) -> &str {
-                            s.split_once('=').map(|(_, v)| v).unwrap_or(s).trim()
+                        fn strip_named_kv<'a>(s: &'a str, key: &str) -> &'a str {
+                            let t = s.trim();
+                            if let Some((k, v)) = t.split_once('=') {
+                                if k.trim().eq_ignore_ascii_case(key) {
+                                    return v.trim();
+                                }
+                            }
+                            t
                         }
                         let (br, wit, verdict, detail) = match parts.as_slice() {
-                            [b, w, v, d] => (strip_kv(b), strip_kv(w), strip_kv(v), strip_kv(d)),
-                            [b, w, v] => (strip_kv(b), strip_kv(w), strip_kv(v), ""),
+                            [b, w, v, d] => (
+                                strip_named_kv(b, "branch"),
+                                strip_named_kv(w, "witness"),
+                                strip_named_kv(v, "verdict"),
+                                strip_named_kv(d, "detail"),
+                            ),
+                            [b, w, v] => (
+                                strip_named_kv(b, "branch"),
+                                strip_named_kv(w, "witness"),
+                                strip_named_kv(v, "verdict"),
+                                "",
+                            ),
                             _ => return Err(format!("could not parse witness (expected `branch|witness|PASS/FAIL|detail`): {t}")),
                         };
                         let wkey = record_branch_witness(g, br, wit, verdict, detail)?;
@@ -8679,6 +8738,57 @@ pub fn dispatch_with_source(
                     k += 1;
                 }
                 if dispatch_with_source(g, &r_args, source, quiet)? { dirty = true; }
+            } else if matches!(q, "outline" | "show" | "synthesis" | "date") {
+                if q == "synthesis" && is_memory {
+                    return Err("onto-oracle `ask synthesis` is only available on code vaults".into());
+                }
+                if q == "date" && !is_memory {
+                    return Err("onto-oracle `ask date` is only available on memory-bank vaults".into());
+                }
+                let mut sub_args: Vec<String> = Vec::new();
+                let mut k = i;
+                while k < args.len() {
+                    if args[k] == "--repo" {
+                        if k + 1 >= args.len() {
+                            return Err("ask: --repo requires a directory path".into());
+                        }
+                        k += 2;
+                        continue;
+                    }
+                    sub_args.push(args[k].clone());
+                    k += 1;
+                }
+                if dispatch_with_source(g, &sub_args, source, quiet)? { dirty = true; }
+            } else if q == "find" {
+                let mut q_parts: Vec<String> = Vec::new();
+                let mut find_args: Vec<String> = vec!["find".into()];
+                let mut k = i + 1;
+                while k < args.len() {
+                    if args[k] == "--repo" {
+                        if k + 1 >= args.len() {
+                            return Err("ask: --repo requires a directory path".into());
+                        }
+                        k += 2;
+                        continue;
+                    }
+                    let tok = &args[k];
+                    find_args.push(tok.clone());
+                    if !matches!(tok.as_str(), "--user-only" | "--all" | "--word" | "--case") {
+                        q_parts.push(tok.clone());
+                    }
+                    k += 1;
+                }
+                if q_parts.is_empty() {
+                    return Err("ask find requires a literal or OR-pipe pattern".into());
+                }
+                if !is_memory {
+                    let out = find_swarm_memory(g, &q_parts.join(" "), case_sens);
+                    if !quiet {
+                        print!("{out}");
+                    }
+                } else if dispatch_with_source(g, &find_args, source, quiet)? {
+                    dirty = true;
+                }
             } else if matches!(q, "locks" | "files" | "symbols" | "timeline" | "latest" | "absent" | "checklist" | "assumptions" | "render" | "plan" | "diff" | "unused" | "research" | "draft" | "boundaries") {
                 if matches!(q, "timeline" | "absent") && !is_memory {
                     return Err(format!("onto-oracle `ask {q}` is only available on memory-bank vaults"));
@@ -10601,5 +10711,61 @@ mod tests {
         cmd_dsl(&mut g, "@w5 = witness(\"b4_synth|W1_repro|PASS|ok\")\n@w6 = witness(\"b4_synth|W2_budget|PASS|total_versions=8\")").unwrap();
         let dom = format_branch_synthesis_packet(&g);
         assert!(dom.contains("DOMINATING_BRANCH (b4_synth)"), "expected dominating branch:\n{dom}");
+    }
+
+    #[test]
+    fn p0_honesty_lattice_dx1_ask_router_dx2_symbol_boundary_and_p1_fixes() {
+        let td = std::env::temp_dir().join(format!("onto_p0_rsi_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(td.join("src")).unwrap();
+        std::fs::write(
+            td.join("src/coord.rs"),
+            "pub struct ForkJoinCoordinator {\n    pub count: usize,\n}\nimpl ForkJoinCoordinator {\n    pub fn step(&mut self) { self.count += 1; }\n}\n",
+        )
+        .unwrap();
+        let src = crate::FsSourceView::new(&td);
+        let mut g = OntologyGraph::default();
+        ingest_code_from_source(&mut g, &src, true).unwrap();
+
+        // P0-1: textual `dispose` must NEVER manufacture CERTIFIED status.
+        cmd_dsl_with_source(&mut g, "@ob_sec = obligation('Must verify nonce', src/coord.rs:1)", Some(&src), true).unwrap();
+        let err = dispose_sheriff_obligation(&mut g, "ob_sec", "CERTIFIED", "trust me").unwrap_err();
+        assert!(err.contains("Honesty Lattice"), "expected Honesty Lattice error, got: {err}");
+        assert_eq!(g.nodes["ob_sec"].status, "OPEN");
+
+        // P1-2: Receipt JSON `obligations` array must include `obligation` nodes.
+        let r_before = compute_receipt_with_source(&g, None, Some(&src));
+        let rjson = format_receipt_json(&g, &r_before, 0, 0);
+        assert!(rjson.contains("\"id\":\"ob_sec\""), "Receipt JSON missing obligation:\n{rjson}");
+        assert!(rjson.contains("\"kind\":\"obligation\""), "Receipt JSON missing kind=obligation:\n{rjson}");
+
+        // P1-1: Recording an episode or witness must change receipt_hash.
+        cmd_dsl_with_source(
+            &mut g,
+            "@ep_1 = episode('sheriff|REJECT|src/coord.rs|Check overflow|count += 1')\n@w_eq = witness('b2|W_eq|PASS|total_versions=8 <= 16')",
+            Some(&src),
+            true,
+        )
+        .unwrap();
+        let r_after = compute_receipt_with_source(&g, None, Some(&src));
+        assert_ne!(r_before.receipt_hash, r_after.receipt_hash, "Swarm Bus / witness changes must alter receipt_hash");
+
+        // P1-6: Witness positional detail containing `=` must NOT be truncated!
+        let wit_val = g.meta.get("wit:b2:W_eq").expect("missing witness entry");
+        assert!(wit_val.contains("total_versions=8 <= 16"), "witness detail truncated around '=': {wit_val}");
+
+        // DX-1: `dispatch_with_source` `ask outline|show|find|synthesis` must route properly (not text-search "outline"!).
+        dispatch_with_source(&mut g, &["ask".into(), "outline".into()], Some(&src), true).unwrap();
+        dispatch_with_source(&mut g, &["ask".into(), "show".into(), "ep_1".into()], Some(&src), true).unwrap();
+        dispatch_with_source(&mut g, &["ask".into(), "find".into(), "overflow".into()], Some(&src), true).unwrap();
+        dispatch_with_source(&mut g, &["ask".into(), "synthesis".into()], Some(&src), true).unwrap();
+        assert!(g.searches.is_empty(), "ask outline/show/find/synthesis should not fall through to raw search");
+
+        // DX-2: `ask boundaries ForkJoinCoordinator` must resolve symbol -> owning file `src/coord.rs`!
+        let (rep, unmatched) = compute_boundary_cut_and_unmatched(&g, &["ForkJoinCoordinator".into()]);
+        assert!(unmatched.is_empty(), "expected symbol to resolve cleanly, unmatched={unmatched:?}");
+        assert!(rep.core_files.iter().any(|f| f == "src/coord.rs"), "expected src/coord.rs in core_files: {:?}", rep.core_files);
+
+        let _ = std::fs::remove_dir_all(&td);
     }
 }

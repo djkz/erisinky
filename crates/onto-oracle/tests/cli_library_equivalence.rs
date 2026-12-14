@@ -233,3 +233,103 @@ fn cli_memory_bank_ask_receipt_json_and_code_vault_timeline_absent_gates() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn cli_binary_four_verb_swarm_bus_parity_and_honesty_lattice() {
+    let base = std::env::temp_dir().join(format!(
+        "onto_cli_dx1_parity_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/coord.rs"),
+        "pub struct ForkJoinCoordinator {\n    pub n: usize,\n}\n",
+    )
+    .unwrap();
+    let state = base.join("state.onto");
+    let bin = env!("CARGO_BIN_EXE_onto-oracle");
+
+    // 1. `--help` must succeed with exit code 0.
+    let help = Command::new(bin).arg("--help").output().unwrap();
+    assert!(help.status.success(), "--help must exit 0: {:?}", help.status);
+
+    // 2. Init + note episode, obligation, and witnesses.
+    let init = Command::new(bin)
+        .args(["--state", state.to_str().unwrap(), "init", repo.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "init failed: {}", String::from_utf8_lossy(&init.stderr));
+
+    let note = Command::new(bin)
+        .args([
+            "--state",
+            state.to_str().unwrap(),
+            "note",
+            "@ob_1 = obligation('Check frontier', src/coord.rs:1)\n\
+             @ep_1 = episode('sheriff|REJECT|src/coord.rs|Missing guard|detail x=1')\n\
+             @w1 = witness('b2|W1|PASS|x=1')\n\
+             @w2 = witness('b2|W2|FAIL|y=2')\n\
+             @w3 = witness('b3|W1|FAIL|x=0')\n\
+             @w4 = witness('b3|W2|PASS|y=1')",
+        ])
+        .output()
+        .unwrap();
+    assert!(note.status.success(), "note failed: {}", String::from_utf8_lossy(&note.stderr));
+
+    // 3. P0-1: textual dispose CERTIFIED must fail non-zero!
+    let bad_disp = Command::new(bin)
+        .args(["--state", state.to_str().unwrap(), "note", "dispose @ob_1 CERTIFIED 'fake'"])
+        .output()
+        .unwrap();
+    assert!(!bad_disp.status.success(), "dispose CERTIFIED must fail!");
+
+    // 4. DX-1: `ask outline`, `ask show`, `ask find`, `ask synthesis` must match library output!
+    let oracle = Oracle::load(&state).unwrap();
+    let cli_outline = Command::new(bin)
+        .args(["--state", state.to_str().unwrap(), "ask", "outline"])
+        .output()
+        .unwrap();
+    assert!(cli_outline.status.success());
+    let cli_outline_s = String::from_utf8_lossy(&cli_outline.stdout);
+    assert_eq!(cli_outline_s.as_ref(), oracle.ask_swarm_outline(80, 220));
+    assert!(cli_outline_s.contains("ep_1"), "outline missing ep_1:\n{cli_outline_s}");
+
+    let cli_show = Command::new(bin)
+        .args(["--state", state.to_str().unwrap(), "ask", "show", "ep_1"])
+        .output()
+        .unwrap();
+    assert!(cli_show.status.success());
+    assert_eq!(String::from_utf8_lossy(&cli_show.stdout).as_ref(), oracle.ask_swarm_show("ep_1", None).unwrap());
+
+    let cli_find = Command::new(bin)
+        .args(["--state", state.to_str().unwrap(), "ask", "find", "Missing"])
+        .output()
+        .unwrap();
+    assert!(cli_find.status.success());
+    assert_eq!(String::from_utf8_lossy(&cli_find.stdout).as_ref(), oracle.ask_swarm_find("Missing", false));
+
+    let cli_synth = Command::new(bin)
+        .args(["--state", state.to_str().unwrap(), "ask", "synthesis"])
+        .output()
+        .unwrap();
+    assert!(cli_synth.status.success());
+    assert_eq!(String::from_utf8_lossy(&cli_synth.stdout).as_ref(), oracle.ask_branch_synthesis());
+    assert!(String::from_utf8_lossy(&cli_synth.stdout).contains("COMPLEMENTARY_SYNTHESIS_REQUIRED"));
+
+    // 5. DX-2: `ask boundaries ForkJoinCoordinator` resolves symbol -> src/coord.rs.
+    let cli_bnd = Command::new(bin)
+        .args(["--state", state.to_str().unwrap(), "ask", "boundaries", "ForkJoinCoordinator"])
+        .output()
+        .unwrap();
+    assert!(cli_bnd.status.success());
+    let bnd_s = String::from_utf8_lossy(&cli_bnd.stdout);
+    assert!(bnd_s.contains("src/coord.rs") && !bnd_s.contains("UNMATCHED_TARGETS"), "bad boundaries:\n{bnd_s}");
+
+    let _ = fs::remove_dir_all(&base);
+}
