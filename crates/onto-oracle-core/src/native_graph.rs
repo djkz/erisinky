@@ -41,12 +41,18 @@ pub struct BoundaryCutReport {
     pub async_boundaries: Vec<String>,
 }
 
-/// Normalize mount/leading prefixes (`/app/`, `/workspace/`, `/work/`, `./`, `/`) on an anchor path.
+/// Normalize mount/leading prefixes (`path:`, `file:`, `/app/`, `/workspace/`, `/work/`, `./`, `/`) on an anchor path.
 pub fn normalize_anchor_path(raw: &str) -> String {
     let mut s = raw.trim();
-    for prefix in ["/app/", "/workspace/", "/work/", "./"] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest;
+    loop {
+        let before = s;
+        for prefix in ["path:", "file:", "/app/", "/workspace/", "/work/", "./"] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim();
+            }
+        }
+        if s == before {
+            break;
         }
     }
     s.trim_start_matches('/').to_string()
