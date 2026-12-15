@@ -2381,6 +2381,8 @@ pub struct Ride<'a> {
     temp: f32,
     top_p: f32,
     top_k: usize,
+    json_vocab: Option<&'a crate::json_mask::JsonVocab>,
+    json_fsms: Vec<crate::json_mask::JsonObjectFsm>,
     keep: &'a mut dyn FnMut(usize, u32) -> bool,
 }
 
@@ -2397,12 +2399,25 @@ impl<'a> Ride<'a> {
         temp: f32,
         top_p: f32,
         top_k: usize,
+        json_mask: Option<(&'a crate::json_mask::JsonVocab, Vec<crate::json_mask::JsonObjectFsm>)>,
         keep: &'a mut dyn FnMut(usize, u32) -> bool,
     ) -> Self {
         let n = seqs.len();
         assert!(n == hooks.len() && n == starts.len() && n == rngs.len(), "ride: one hook, start and RNG per rider");
         for (st, &(p0, a, _)) in seqs.iter().zip(starts) {
             st.set_tokens(p0, &[a]);
+        }
+        let (json_vocab, mut json_fsms) = match json_mask {
+            Some((v, fsms)) => {
+                assert_eq!(fsms.len(), n, "ride: one json FSM per rider");
+                (Some(v), fsms)
+            }
+            None => (None, vec![crate::json_mask::JsonObjectFsm::inactive(); n]),
+        };
+        if let Some(v) = json_vocab {
+            for (r, &(_, a, _)) in starts.iter().enumerate() {
+                json_fsms[r].observe_token(v, a);
+            }
         }
         let done = starts.iter().enumerate().map(|(r, &(_, a, m))| !keep(r, a) || m <= 1).collect();
         Ride {
@@ -2420,6 +2435,8 @@ impl<'a> Ride<'a> {
             temp,
             top_p,
             top_k,
+            json_vocab,
+            json_fsms,
             keep,
         }
     }
@@ -2469,7 +2486,18 @@ impl<'a> Ride<'a> {
         let softcap = eng.effective_decode_softcap();
         let no_draft = DraftProposal { tokens: Vec::new(), dists: None };
         for (a, &r) in self.rows.iter().enumerate() {
-            let row = &top[self.w + a];
+            let raw_row = &top[self.w + a];
+            let masked_row;
+            let row = if let Some(v) = self.json_vocab {
+                if self.json_fsms[r].is_active() {
+                    masked_row = self.json_fsms[r].mask_topk(v, raw_row);
+                    &masked_row
+                } else {
+                    raw_row
+                }
+            } else {
+                raw_row
+            };
             let tok = if self.temp <= 0.0 {
                 crate::spec::greedy_best_token(row)
             } else {
@@ -2478,10 +2506,13 @@ impl<'a> Ride<'a> {
                 );
                 o.next_token
             };
+            if let Some(v) = self.json_vocab {
+                self.json_fsms[r].observe_token(v, tok);
+            }
             self.seqs[r].set_tokens(self.pos[r] + 1, &[tok]);
             self.out[r].push(tok);
             if let Some((cfg, dts)) = self.think.as_mut() {
-                dts[r].observe(cfg, true, tok, low_margin(row));
+                dts[r].observe(cfg, true, tok, low_margin(raw_row));
             }
             if !(self.keep)(r, tok) || self.out[r].len() >= self.max[r] {
                 self.done[r] = true;
@@ -2680,7 +2711,7 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
 ) -> (Vec<u32>, SpecStats) {
     generate_spec_dense_varloop(
         eng, dspark, sam, p0, anchor_tok, max_new_toks, n_spec,
-        temp, top_p, top_k, rng, None, None, None, None, on_token,
+        temp, top_p, top_k, rng, None, None, None, None, None, on_token,
     )
 }
 
@@ -2690,6 +2721,8 @@ pub fn generate_spec_dense<F: FnMut(u32) -> bool>(
 ///   and stops early whenever uncertainty spikes or generation exceeds `max_probe_toks` (zero KV poisoning!).
 /// - `ride = Some(..)`: riders take one row each in every verify block after main's (`Ride`); fixed `n_spec` only, no
 ///   `emargin_cfg` or `probe_cfg` (the paths that leave the fused verify). `None`: the single path, unchanged.
+/// - `json_mask = Some((vocab, init_fsm))`: applies exact RFC 8259 JSON-object logit masking exclusively inside
+///   `<|content_invoke_tool_json|>` (zero overhead outside tool JSON).
 #[allow(clippy::too_many_arguments)]
 pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
     eng: &Engine,
@@ -2707,6 +2740,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
     probe_cfg: Option<(usize, usize, f32)>,
     mut l17_ctrl: Option<(L17CtrlCfg, &mut L17CtrlState)>,
     mut ride: Option<&mut Ride>,
+    json_mask: Option<(&crate::json_mask::JsonVocab, crate::json_mask::JsonObjectFsm)>,
     mut on_token: F,
 ) -> (Vec<u32>, SpecStats) {
     assert!(ride.is_none() || (n_spec > 0 && emargin_cfg.is_none() && probe_cfg.is_none()), "ride: fixed K, no emargin or probe");
@@ -2714,6 +2748,13 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
         eng.set_loops(min_l);
     }
     let t_wall = Instant::now();
+    let (json_vocab, mut json_fsm) = match json_mask {
+        Some((v, f)) => (Some(v), f),
+        None => (None, crate::json_mask::JsonObjectFsm::inactive()),
+    };
+    if let Some(v) = json_vocab {
+        json_fsm.observe_token(v, anchor_tok);
+    }
     let mut out = vec![anchor_tok];
     let mut stats = SpecStats { end_pos: p0, pending_tok: Some(anchor_tok), ..Default::default() };
     if let Some(s) = sam.as_deref_mut() { s.observe_committed(anchor_tok); }
@@ -2797,7 +2838,18 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
     while out.len() < max_new_toks {
         let k_act = cur_prop.tokens.len();
         let rep_mask = sam.as_deref().map_or(0u32, |s| s.repeat_mask_for_draft(&cur_prop.tokens));
-        let outcome = verify_draft_topk_with_policy_masked(&cur_top64, &cur_prop, temp, top_p, top_k, eng.effective_decode_softcap(), dspark.accept_policy, rep_mask, rng);
+        let outcome = crate::spec::verify_draft_topk_with_policy_json(
+            &cur_top64,
+            &cur_prop,
+            temp,
+            top_p,
+            top_k,
+            eng.effective_decode_softcap(),
+            dspark.accept_policy,
+            rep_mask,
+            rng,
+            json_vocab.map(|v| (v, json_fsm)),
+        );
         let n_commit_full = outcome.n_acc;
         let n_draft_acc = n_commit_full - 1;
         adapt.observe(k_act, n_draft_acc, cur_ver_ms, cur_used_sam);
@@ -2826,6 +2878,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                         if tok == ts_cfg.think_id { dt.in_think = true; }
                         else if tok == ts_cfg.end_msg_id || tok == ts_cfg.text_id { dt.in_think = false; }
                     }
+                    if let Some(v) = json_vocab { json_fsm.observe_token(v, tok); }
                     if let Some(s) = sam.as_deref_mut() { s.observe_committed(tok); }
                     if !on_token(tok) || out.len() >= max_new_toks {
                         stop = true;
@@ -2863,14 +2916,20 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
             if let Some(h) = dspark.harvest.as_deref_mut() {
                 h.rows(p0, &top64_hi[..1], eng.effective_decode_softcap(), max_l);
             }
-            let tok_hi = if temp <= 0.0 {
-                crate::spec::greedy_best_token(&top64_hi[0])
+            let hi_row = if let Some(v) = json_vocab {
+                if json_fsm.is_active() { json_fsm.mask_topk(v, &top64_hi[0]) } else { top64_hi[0].clone() }
             } else {
-                let mut tk = top64_hi[0].clone();
+                top64_hi[0].clone()
+            };
+            let tok_hi = if temp <= 0.0 {
+                crate::spec::greedy_best_token(&hi_row)
+            } else {
+                let mut tk = hi_row;
                 tk.k = top_k.clamp(1, 64);
                 let dist = filtered_target_dist(&tk, temp, top_p, tk.k, eng.effective_decode_softcap());
                 sample_dist(&dist, rng)
             };
+            if let Some(v) = json_vocab { json_fsm.observe_token(v, tok_hi); }
             out.push(tok_hi);
             if ts_on {
                 if tok_hi == ts_cfg.think_id { dt.in_think = true; }
@@ -2989,6 +3048,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
             emit_count += 1;
             last_emitted = tok;
             dt.observe(&ts_cfg, has_l17, tok, tok_low_m);
+            if let Some(v) = json_vocab { json_fsm.observe_token(v, tok); }
             if let Some(s) = sam.as_deref_mut() { s.observe_committed(tok); }
             if !on_token(tok) || out.len() >= max_new_toks {
                 stop = true;

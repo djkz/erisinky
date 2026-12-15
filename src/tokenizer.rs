@@ -60,6 +60,8 @@ impl Tokenizer {
 
     pub fn is_special(&self, id: u32) -> bool { self.tok_type.get(id as usize) == Some(&3) }
 
+    pub fn vocab_size(&self) -> usize { self.id_to_tok.len() }
+
     /// Build a high-coverage, 100%-lossless draft shortlist for English/Code workloads:
     /// includes all 256 raw byte tokens, all special tokens (`eos`, chat markers), all unique tokens
     /// from `prompt_toks`, and the top `max_ascii` pure-ASCII tokens ranked by exact BPE merge frequency!

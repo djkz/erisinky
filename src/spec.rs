@@ -743,6 +743,114 @@ pub fn verify_draft_topk_with_policy_masked(
     }
 }
 
+/// Linear-chain verification with optional in-engine JSON-object FSM masking inside `<|content_invoke_tool_json|>`.
+/// When `json_ctx` is `None` or inactive throughout the draft block, fast-paths directly to
+/// `verify_draft_topk_with_policy_masked` with zero overhead.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_draft_topk_with_policy_json(
+    target_top64: &[TopKLogits],
+    draft: &DraftProposal,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    softcap_val: f32,
+    policy: AcceptPolicy,
+    sam_repeat_mask: u32,
+    rng_state: &mut u64,
+    json_ctx: Option<(&crate::json_mask::JsonVocab, crate::json_mask::JsonObjectFsm)>,
+) -> VerifyOutcome {
+    let Some((vocab, mut fsm)) = json_ctx else {
+        return verify_draft_topk_with_policy_masked(
+            target_top64, draft, temp, top_p, top_k, softcap_val, policy, sam_repeat_mask, rng_state,
+        );
+    };
+    let touches_json = fsm.is_active() || draft.tokens.contains(&vocab.tool_json_id);
+    if !touches_json {
+        return verify_draft_topk_with_policy_masked(
+            target_top64, draft, temp, top_p, top_k, softcap_val, policy, sam_repeat_mask, rng_state,
+        );
+    }
+
+    let k = draft.tokens.len();
+    assert_eq!(target_top64.len(), k + 1, "expected K+1 target logit rows");
+
+    if temp <= 0.0 {
+        for i in 0..k {
+            let row = if fsm.is_active() { fsm.mask_topk(vocab, &target_top64[i]) } else { target_top64[i].clone() };
+            let t_best = greedy_best_token(&row);
+            if draft.tokens[i] != t_best {
+                return VerifyOutcome { n_acc: i + 1, next_token: t_best };
+            }
+            fsm.observe_token(vocab, t_best);
+        }
+        let bonus_row = if fsm.is_active() { fsm.mask_topk(vocab, &target_top64[k]) } else { target_top64[k].clone() };
+        return VerifyOutcome { n_acc: k + 1, next_token: greedy_best_token(&bonus_row) };
+    }
+
+    for i in 0..k {
+        let d_tok = draft.tokens[i];
+        let active_here = fsm.is_active();
+        let row = if active_here { fsm.mask_topk(vocab, &target_top64[i]) } else { target_top64[i].clone() };
+        let q = filtered_target_dist(&row, temp, top_p, top_k, softcap_val);
+        assert!(!q.is_empty(), "spec json verify: masked target_top64[{i}] has zero valid finite tokens");
+        let q_d = q.iter().find(|&&(id, _)| id == d_tok).map_or(0.0f32, |&(_, p)| p);
+        let p_dist = draft.dists.as_ref().and_then(|ds| ds.get(i));
+        let p_d = match p_dist {
+            Some(pd) => pd.iter().find(|&&(id, _)| id == d_tok).map_or(0.0f32, |&(_, p)| p),
+            None => 1.0f32,
+        };
+        // Always use exact rejection sampling while inside JSON mask so illegal drafts (`q_d == 0`) are strictly rejected.
+        let force_exact = active_here
+            || policy.is_exact()
+            || p_dist.is_none()
+            || (policy.sam_anti_loop && i < 32 && ((sam_repeat_mask >> i) & 1 != 0));
+        let accepted = if force_exact {
+            let accept_prob = if q_d <= 0.0 {
+                0.0
+            } else if p_d <= 0.0 {
+                1.0
+            } else {
+                (q_d / p_d).min(1.0)
+            };
+            next_u01(rng_state) <= accept_prob
+        } else {
+            should_accept_relaxed(&q, q_d, p_d, policy, rng_state)
+        };
+        if accepted {
+            fsm.observe_token(vocab, d_tok);
+            continue;
+        }
+        let mut res: Vec<(u32, f32)> = Vec::with_capacity(q.len());
+        let mut r_sum = 0.0f32;
+        for &(id, qx) in &q {
+            let px = match p_dist {
+                Some(pd) => pd.iter().find(|&&(tid, _)| tid == id).map_or(0.0f32, |&(_, p)| p),
+                None => if id == d_tok { 1.0 } else { 0.0 },
+            };
+            let diff = (qx - px).max(0.0);
+            if diff > 0.0 {
+                res.push((id, diff));
+                r_sum += diff;
+            }
+        }
+        let u2 = next_u01(rng_state);
+        let corr = if r_sum > 1e-20 {
+            for r in &mut res {
+                r.1 /= r_sum;
+            }
+            sample_categorical(&res, u2)
+        } else {
+            sample_categorical(&q, u2)
+        };
+        return VerifyOutcome { n_acc: i + 1, next_token: corr };
+    }
+
+    let bonus_row = if fsm.is_active() { fsm.mask_topk(vocab, &target_top64[k]) } else { target_top64[k].clone() };
+    let q_bonus = filtered_target_dist(&bonus_row, temp, top_p, top_k, softcap_val);
+    let u_bonus = next_u01(rng_state);
+    VerifyOutcome { n_acc: k + 1, next_token: sample_categorical(&q_bonus, u_bonus) }
+}
+
 // =============================================================================
 // Zero-Training `.ikv`-Aware Dual Suffix Automaton (SAM-Decoding)
 // =============================================================================

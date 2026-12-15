@@ -12,6 +12,7 @@
 pub use crate::bank::{BankIndexMode, BankKeys, BlockRef, PAGE as BANK_PAGE};
 use crate::dspark::{self, DSpark, DsSeq, DynThink, L17CtrlCfg, L17CtrlState, L17Event};
 use crate::engine::{slot_of, Engine, SeqState, ThinkSteerCfg, VerifyMoeOpt, E, EXT, HD, LOOP_END, LOOP_START, NKV, N_PHYS};
+use crate::json_mask::{JsonObjectFsm, JsonVocab};
 use crate::kv_share::{self, ZeroRopeKvCache};
 use crate::loopcd::LoopCdCfg;
 use crate::metal::{Buf, CmdBuf, Enc};
@@ -264,6 +265,10 @@ pub struct Inkling {
     splice_debug: SpliceDebug,
     /// While a query capture is armed (`capture_next`): the engine's tail-trimming switch to put back after it.
     capture_tail: Option<bool>,
+    /// Pre-decoded vocabulary table for optional in-engine JSON-object FSM masking inside `<|content_invoke_tool_json|>`.
+    json_vocab: Option<std::sync::Arc<JsonVocab>>,
+    /// When true, constrain token selection exclusively inside `<|content_invoke_tool_json|>` across all decode paths.
+    json_tool_mask: bool,
     /// The current session; its sequence is `eng.seq` and its drafter context is in `ds`.
     cur: Sess,
     /// The other sessions by id: `None` for the current one and for dropped ones.
@@ -546,13 +551,26 @@ fn decode_many(
     keep: &mut dyn FnMut(usize, u32) -> bool,
     rngs: &mut [u64],
     mut think: Option<(&ThinkSteerCfg, &mut [DynThink])>,
+    json_mask: Option<(&JsonVocab, Vec<JsonObjectFsm>)>,
 ) -> Vec<ManyOut> {
     let n = seqs.len();
     assert!(n == starts.len() && n == rngs.len() && n == hooks.len() && (1..=8).contains(&n), "decode_many: {n} sequences");
     assert!(think.as_ref().is_none_or(|t| t.1.len() == n), "decode_many: a think state per sequence");
+    let (json_vocab, mut json_fsms) = match json_mask {
+        Some((v, fsms)) => {
+            assert_eq!(fsms.len(), n, "decode_many: one json FSM per sequence");
+            (Some(v), fsms)
+        }
+        None => (None, vec![JsonObjectFsm::inactive(); n]),
+    };
+    if let Some(v) = json_vocab {
+        for (b, &(_, a, _)) in starts.iter().enumerate() {
+            json_fsms[b].observe_token(v, a);
+        }
+    }
     let greedy = s.temp <= 0.0;
     let steered = think.is_some();
-    let depth = if greedy && !steered { 2 } else { 1 };
+    let depth = if greedy && !steered && json_vocab.is_none() { 2 } else { 1 };
     let softcap = eng.effective_decode_softcap();
     let no_draft = DraftProposal { tokens: Vec::new(), dists: None };
     let mut out: Vec<ManyOut> = starts.iter().map(|&(_, a, _)| ManyOut { toks: vec![a], fed: 0, steps: 0 }).collect();
@@ -626,8 +644,8 @@ fn decode_many(
             }
         }
         crate::metal::wait_ok(&cb, "batch_decode_step");
-        // one step in flight (sampled or steered), so the block's top-64 rows are still this step's
-        let top = if greedy && !steered { Vec::new() } else { eng.read_verify_topk(rows.len()) };
+        // one step in flight (sampled, steered, or json-masked), so the block's top-64 rows are still this step's
+        let top = if greedy && !steered && json_vocab.is_none() { Vec::new() } else { eng.read_verify_topk(rows.len()) };
         for (a, &(b, p)) in rows.iter().enumerate() {
             out[b].fed += 1;
             out[b].steps += 1;
@@ -635,16 +653,36 @@ fn decode_many(
             if done[b] {
                 continue;
             }
+            let masked_row;
+            let active_json = json_vocab.is_some() && json_fsms[b].is_active();
             let tok = if greedy {
-                seqs[b].token_at(p + 1)
+                if active_json {
+                    let v = json_vocab.expect("checked");
+                    masked_row = json_fsms[b].mask_topk(v, &top[a]);
+                    let t = crate::spec::greedy_best_token(&masked_row);
+                    seqs[b].set_tokens(p + 1, &[t]);
+                    t
+                } else {
+                    seqs[b].token_at(p + 1)
+                }
             } else {
-                let rows1 = &top[a..a + 1];
+                let row_ref = if active_json {
+                    let v = json_vocab.expect("checked");
+                    masked_row = json_fsms[b].mask_topk(v, &top[a]);
+                    &masked_row
+                } else {
+                    &top[a]
+                };
+                let rows1 = std::slice::from_ref(row_ref);
                 let o = verify_draft_topk_with_policy_masked(
                     rows1, &no_draft, s.temp, s.top_p, s.top_k, softcap, AcceptPolicy::exact(), 0, &mut rngs[b],
                 );
                 seqs[b].set_tokens(p + 1, &[o.next_token]);
                 o.next_token
             };
+            if let Some(v) = json_vocab {
+                json_fsms[b].observe_token(v, tok);
+            }
             out[b].toks.push(tok);
             if let Some((cfg, dts)) = think.as_mut() {
                 dts[b].observe(cfg, true, tok, dspark::low_margin(&top[a]));
@@ -748,6 +786,7 @@ impl Inkling {
         // copies every position before it (~48 KB each): 3.3 GB at 68K, on every paste that crosses the capacity.
         eng.reserve(eng.max_ctx, false);
         let tk = Tokenizer::load(&eng.g);
+        let json_vocab = JsonVocab::from_tokenizer(&tk).map(std::sync::Arc::new);
         let ds = match &cfg.dspark {
             Some(p) => Some(DSpark::load(&eng, p, ctx, true)?),
             None => None,
@@ -773,6 +812,8 @@ impl Inkling {
             seam_cap: EXT,
             splice_debug: SpliceDebug::default(),
             capture_tail: None,
+            json_vocab,
+            json_tool_mask: false,
         };
         let info = ink.apply_policy(&cfg.policy)?;
         Ok((ink, info))
@@ -1327,7 +1368,17 @@ impl Inkling {
                 self.eng.ensure_verify_buf_of(st);
             }
             let think = steered.then_some((&ts_cfg, &mut thinks[..]));
-            decode_many(&self.eng, &seqs, hooks, &starts, s, &mut |b, t| on_token(jobs[b].0, t) && t != eos, &mut rngs, think)
+            let json_mask = self.active_json_vocab().map(|v| {
+                let fsms = jobs
+                    .iter()
+                    .map(|&(id, _)| {
+                        let hist = self.sess(id.0).map(|ss| ss.hist.as_slice()).unwrap_or(&[]);
+                        JsonObjectFsm::from_history(v, hist)
+                    })
+                    .collect();
+                (v, fsms)
+            });
+            decode_many(&self.eng, &seqs, hooks, &starts, s, &mut |b, t| on_token(jobs[b].0, t) && t != eos, &mut rngs, think, json_mask)
         };
         let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
         let mut res = Vec::with_capacity(jobs.len());
@@ -1462,6 +1513,14 @@ impl Inkling {
             let think = dspark::think_steer_on(&ts_cfg)
                 .then(|| (ts_cfg, taken.iter().zip(riders).map(|(p, r)| DynThink::start(Some(&p.sess.think), &ts_cfg, r.1)).collect()));
             let mut keep = |r: usize, t: u32| (*on.borrow_mut())(riders[r].0, t) && t != eos;
+            let ride_json = if self.json_tool_mask {
+                self.json_vocab.clone().map(|v| {
+                    let fsms: Vec<JsonObjectFsm> = taken.iter().map(|p| JsonObjectFsm::from_history(&v, &p.sess.hist)).collect();
+                    (v, fsms)
+                })
+            } else {
+                None
+            };
             let mut ride = dspark::Ride::new(
                 taken.iter().map(|p| &p.seq).collect(),
                 riders.iter().map(|r| r.2).collect(),
@@ -1471,6 +1530,7 @@ impl Inkling {
                 s.temp,
                 s.top_p,
                 s.top_k,
+                ride_json.as_ref().map(|(v, fsms)| (v.as_ref(), fsms.clone())),
                 &mut keep,
             );
             let g = self.gen_once(main.1, max, s, &mut |t| (*on.borrow_mut())(main.0, t) && t != eos, Some(&mut ride));
@@ -1974,6 +2034,22 @@ impl Inkling {
     /// The first token after a prefill, chosen as `prefill_dense_append_with_dspark` does: the GPU argmax at
     /// temp 0, else `sample_full_logits` on the prefill logits with this session's RNG.
     pub fn first_token(&mut self, fed: &Fed, s: &Sampling) -> u32 {
+        if let Some(v) = self.active_json_vocab() {
+            let fsm = JsonObjectFsm::from_history(v, &self.cur.hist);
+            if fsm.is_active() {
+                let masked = fsm.mask_full_logits(v, &fed.logits);
+                return if s.temp <= 0.0 {
+                    masked
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, x)| x.is_finite())
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .map_or(fsm.fallback_token(v), |(i, _)| i as u32)
+                } else {
+                    dspark::sample_full_logits(&masked, self.eng.softcap, s.temp, s.top_p, s.top_k, &mut self.cur.rng)
+                };
+            }
+        }
         if s.temp <= 0.0 {
             fed.greedy
         } else {
@@ -1986,6 +2062,15 @@ impl Inkling {
     /// the step boundaries, and through dyn_think the output, can vary between identical runs.
     pub fn set_spec_k(&mut self, k: usize) {
         self.spec_k = k.min(dspark::DS_MAX_SPEC);
+    }
+
+    /// Enable or disable in-engine RFC 8259 JSON-object FSM masking exclusively inside `<|content_invoke_tool_json|>`.
+    pub fn set_json_tool_mask(&mut self, on: bool) {
+        self.json_tool_mask = on;
+    }
+
+    fn active_json_vocab(&self) -> Option<&JsonVocab> {
+        if self.json_tool_mask { self.json_vocab.as_deref() } else { None }
     }
 
     // ----------------------------------------------------------------------------------------------- generate
@@ -2135,6 +2220,8 @@ impl Inkling {
                 },
             };
             self.eng.enable_l17_probe(self.l17.is_some());
+            let jv = if self.json_tool_mask { self.json_vocab.clone() } else { None };
+            let jfsm = jv.as_deref().map(|v| JsonObjectFsm::from_history(v, &self.cur.hist));
             let (out, st) = dspark::generate_spec_dense_varloop(
                 &self.eng,
                 ds,
@@ -2151,6 +2238,7 @@ impl Inkling {
                 None,
                 Some((cfg, &mut self.cur.think)),
                 ride,
+                jv.as_deref().zip(jfsm),
                 |t| on_token(t),
             );
             (out, st.end_pos, st.pending_tok, st.steps, st.l17_event)
@@ -2179,6 +2267,12 @@ impl Inkling {
         s: &Sampling,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> (Vec<u32>, usize, Option<u32>, usize) {
+        let jv = if self.json_tool_mask { self.json_vocab.clone() } else { None };
+        let mut jfsm = jv.as_deref().map(|v| {
+            let mut f = JsonObjectFsm::from_history(v, &self.cur.hist);
+            f.observe_token(v, anchor);
+            f
+        });
         let eng = &self.eng;
         eng.reserve(p0 + max + 16, true);
         let greedy = s.temp <= 0.0;
@@ -2189,15 +2283,31 @@ impl Inkling {
         if on_token(anchor) && out.len() < max {
             loop {
                 eng.set_tokens(pos, &[cur]);
-                let cb = eng.step(pos, true, greedy);
+                let need_full_logits = !greedy || jfsm.as_ref().is_some_and(|f| f.is_active());
+                let cb = eng.step(pos, true, !need_full_logits);
                 crate::metal::wait_ok(&cb, "generate_decode_step");
                 steps += 1;
                 pos += 1;
-                cur = if greedy {
+                cur = if let (Some(v), Some(f)) = (jv.as_deref(), jfsm.as_ref().filter(|f| f.is_active())) {
+                    let masked = f.mask_full_logits(v, &eng.logits());
+                    if greedy {
+                        masked
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, x)| x.is_finite())
+                            .max_by(|a, b| a.1.total_cmp(b.1))
+                            .map_or(f.fallback_token(v), |(i, _)| i as u32)
+                    } else {
+                        dspark::sample_full_logits(&masked, eng.softcap, s.temp, s.top_p, s.top_k, &mut self.cur.rng)
+                    }
+                } else if greedy {
                     eng.token_at(pos)
                 } else {
                     dspark::sample_full_logits(&eng.logits(), eng.softcap, s.temp, s.top_p, s.top_k, &mut self.cur.rng)
                 };
+                if let (Some(v), Some(f)) = (jv.as_deref(), jfsm.as_mut()) {
+                    f.observe_token(v, cur);
+                }
                 out.push(cur);
                 if !on_token(cur) || out.len() >= max {
                     break;

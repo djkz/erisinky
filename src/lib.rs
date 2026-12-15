@@ -4,6 +4,7 @@ pub mod batch;
 pub mod engine;
 pub mod gguf;
 pub mod harvest;
+pub mod json_mask;
 pub mod kv256k;
 pub mod kv_probe;
 pub mod kv_share;
