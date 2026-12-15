@@ -594,7 +594,7 @@ impl BankKeys {
         }
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "bank_score_gpu_mode");
         let out = unsafe { std::slice::from_raw_parts(score.contents().as_ptr() as *const f32, pages) };
         Ok(out.to_vec())
     }
@@ -645,7 +645,7 @@ impl BankKeys {
         e.dispatch((pages.div_ceil(256), 1, 1), 256);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "bank_score_gpu_mode");
         let out = unsafe { std::slice::from_raw_parts(score.contents().as_ptr() as *const f32, pages) };
         Ok(out.to_vec())
     }

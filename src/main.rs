@@ -508,7 +508,10 @@ fn apply_fast_defaults(o: &mut Opts) {
     }
     if !o.spec_explicit {
         o.dspark_on = true;
-        o.turbo = "ws3p".to_string();
+        // Lossless default: do not silently turn on retired lossy Q4 down-proj (`ws3p`).
+        if o.turbo.is_empty() {
+            o.turbo = "ws5p".to_string();
+        }
     }
     if !o.think_compress_set {
         o.think_compress = 5.0;

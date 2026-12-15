@@ -81,14 +81,14 @@ pub(crate) const C_MIXF: u32 = 6; pub(crate) const C_ROUTER: u32 = 7; pub(crate)
 pub(crate) const C_OMIX: u32 = 12; pub(crate) const C_LMHEAD: u32 = 13; pub(crate) const C_ARGMAX: u32 = 14;
 
 pub const KERNELS: &[&str] = &[
-    "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine", "k_pack_k_i8", "k_attn_far_kpack_i8",
+    "k_embed", "k_mix", "k_mv", "k_ctrl_apply", "k_attn", "k_attn_combine", "k_pack_k_i8", "k_attn_far_kpack_i8",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
-    "k_topk", "k_norm",
+    "k_topk",
     "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
     "k_touch",
     "k_moe_route4", "k_moe_dir_gu1", "k_moe_dir_gu2", "k_moe_dir_dn1", "k_moe_dir_dn2",
     "k_wo_post_sg8", "k_wo_post_sg4", "k_moe_comb_post_b", "k_p0_bridge_sg8", "k_p0_bridge_sg4",
-    "k_steer_batch_f32", "k_spec_cs_stash", "k_spec_cs_commit",
+    "k_steer_batch_f32", "k_spec_cs_commit",
     "k_spec_kvprep_b", "k_spec_attn_gqa_h", "k_spec_postconv_b",
     "k_attn_paged_b", "k_attn_combine_b", "k_kvprep_dec_b", "k_attn_prefix_h", "k_attn_suffix_paged_b",
     "k_lmhead_argmax_sg8", "k_lmhead_argmax_sg4", "k_argmax_batch",
@@ -109,18 +109,16 @@ pub const KERNELS: &[&str] = &[
     "k_swa_compress_outer", "k_swa_load_from_engine", "k_attn_swa_tiered_b",
     "k_swa_prep_chunk", "k_attn_swa_tiered_chunk", "k_swa_commit_chunk",
     "k_attn_master_diff_b", "k_kv_diff_extract", "k_kvcomm_apply_offset",
-    "k_mv_t", "k_mv_t_q4k_4", "k_mv_t_q4k_8", "k_mv_t_q6k_4", "k_mv_t_q6k_8", "k_mv_t_bf16_4", "k_mv_t_bf16_8",
-    "k_moe_route_v",
-    "k_cs_stash_f32", "k_cs_stash_hcs", "k_cs_commit_f32", "k_cs_commit_hcs",
-    "k_swa_stash_dense", "k_swa_commit_dense", "k_tap_capture_f16",
-    "k_attn_verify_dense_4", "k_attn_verify_dense_8", "k_attn_combine_verify",
-    "k_attn_wht_verify_4", "k_attn_wht_verify_8", "k_attn_wht_combine_verify",
-    "k_swa_prep_verify_sparse", "k_attn_swa_tiered_verify_4", "k_attn_swa_tiered_verify_8", "k_swa_commit_verify_sparse",
+    "k_mv_t_q6k_4", "k_mv_t_q6k_8", "k_mv_t_bf16_4", "k_mv_t_bf16_8",
+    "k_cs_commit_f32", "k_cs_commit_hcs",
+    "k_swa_commit_dense", "k_tap_capture_f16",
+    "k_attn_verify_dense_4", "k_attn_combine_verify",
+    "k_swa_prep_verify_sparse", "k_swa_commit_verify_sparse",
     "k_mix_verify", "k_kvprep_verify_dense",
     "k_postconv_stash_verify_f32", "k_moe_comb_post_verify_f32",
     "k_postconv_stash_verify_hcs", "k_moe_comb_post_verify_hcs",
     "k_ctrl_gf_verify", "k_ver_topk_part", "k_ver_topk_final",
-    "k_gemm_tc16_bk64_4l", "k_gemm_u_4l", "k_moe_u_gu_p", "k_moe_u_dn_p", "k_router_topk_route_verify",
+    "k_gemm_tc16_bk64_4l", "k_moe_u_gu_p", "k_moe_u_dn_p", "k_router_topk_route_verify",
     "k_score_chunk_pages_wht2_s1", "k_score_chunk_pages_wht2_s2",
     "k_attn_swa_tiered_verify_sk_4", "k_attn_swa_tiered_verify_sk_6", "k_attn_swa_tiered_verify_sk_8", "k_attn_swa_combine_verify",
     "k_attn_wht_verify_sk_4", "k_attn_wht_verify_sk_6", "k_attn_wht_verify_sk_8", "k_attn_wht_combine_verify_sg",
@@ -132,7 +130,7 @@ pub const KERNELS: &[&str] = &[
     "k_steer_fout_masked",
     "k_loopcd_hidden", "k_coda_cs_copy_f32", "k_coda_cs_copy_hcs", "k_buf_copy_f32",
     "k_lmhead_q6k_dual_f32", "k_lmhead_q8_dual_f32", "k_loopcd_logits_stats", "k_loopcd_logits_reduce", "k_loopcd_logits_apply",
-    "k_ver_lmhead_q6k_dual_4", "k_ver_lmhead_q6k_dual", "k_ver_lmhead_q8_dual_4", "k_ver_lmhead_q8_dual", "k_ver_topk_part_ext", "k_loopcd_ver_apply_topk_part",
+    "k_ver_lmhead_q6k_dual_4", "k_ver_lmhead_q6k_dual", "k_ver_lmhead_q8_dual_4", "k_ver_lmhead_q8_dual", "k_loopcd_ver_apply_topk_part",
 ];
 
 // ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
@@ -772,15 +770,6 @@ pub fn stage7_of_slot(slot: usize) -> usize {
         let p = 1 + (slot - N_PHYS) / (LOOP_END - LOOP_START);
         (1 + p).min(5)
     }
-}
-
-/// Saved arena indices from Pass-0 probe so deep passes resume with zero recomputation of prelude/Pass 0.
-#[derive(Clone)]
-pub struct Pass0State {
-    pub prelude: usize,
-    pub prelude_blocks: Vec<usize>,
-    pub bank: (usize, usize),
-    pub post_cs_snap: Vec<u8>,
 }
 
 /// Parse a boolean environment flag with uniform truthy/falsy semantics
@@ -4862,7 +4851,7 @@ impl Engine {
         self.encode_verify_tokens_dense(&e, p0, t, capture_taps);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "verify_tokens_dense");
         let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
         (self.read_verify_topk(t), gpu_ms)
     }
@@ -4907,7 +4896,7 @@ impl Engine {
         self.encode_commit_verify_dense(&e, p0, n_acc);
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "commit_verify_dense");
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5310,101 +5299,6 @@ impl Engine {
         (best, cap(m1) - cap(m2), 0.0)
     }
 
-    pub fn step_pass0_probe(&self, pos: usize) -> (u32, f32, f32, Pass0State) {
-        assert!(!self.tier_on() && pos < self.kv_capacity());
-        let post_off_bytes = LOOP_END * NCH * 3 * 4;
-        let post_len_bytes = (N_PHYS - LOOP_END) * NCH * 3 * 4;
-        let mut post_cs_snap = vec![0u8; post_len_bytes];
-        unsafe {
-            std::ptr::copy_nonoverlapping((self.cs.contents().as_ptr() as *const u8).add(post_off_bytes), post_cs_snap.as_mut_ptr(), post_len_bytes);
-        }
-
-        let cb1 = self.gpu.cmd();
-        let mut cx = Cx { e: Enc::new(&cb1), cb: None };
-        self.bind(&cx.e);
-        let ar = self.ar;
-        let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
-                             norm_off: self.tok_norm, out0: Arena::vec(0), out1: Arena::vec(0), tok_index: pos as u32, eps: self.eps };
-        self.go(&cx.e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
-
-        self.done.set(0);
-        let mut va = VecAlloc { next: 1, n: N_VEC };
-        let mut blocks: Vec<usize> = Vec::new();
-        let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.layer(&mut cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
-        let prelude = cur;
-        let prelude_blocks = blocks.clone();
-        let pinned_p0 = vec![prelude];
-        for ip in LOOP_START..LOOP_END {
-            cur = self.layer(&mut cx, pos, slot_of(0, ip), ip, cur, &mut blocks, None, &mut va, &pinned_p0);
-        }
-        let bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
-
-        let mut pinned_post = prelude_blocks.clone();
-        pinned_post.push(prelude); pinned_post.push(bank.0); pinned_post.push(bank.1);
-        for ip in LOOP_END..N_PHYS {
-            cur = self.layer(&mut cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &pinned_post);
-        }
-        let e = &cx.e;
-        let mut st = blocks.clone(); st.push(cur);
-        let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
-        self.mix(e, C_OMIX, &[j]);
-        self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
-        cx.e.end();
-        cb1.commit();
-        cb1.waitUntilCompleted();
-
-        let (top1, margin, p_max) = self.logits_top1_margin();
-        (top1, margin, p_max, Pass0State { prelude, prelude_blocks, bank, post_cs_snap })
-    }
-
-    pub fn propagate_kv_cs_from_pass(&self, pos: usize, src_pass: usize, target_loops: usize) {
-        if src_pass + 1 >= target_loops { return; }
-        let row_bytes = HD * self.kvb;
-        let swa_buf = self.kv_swa.borrow();
-        let full_buf = self.kv_full.borrow();
-        let swa_ptr = swa_buf.contents().as_ptr() as *mut u8;
-        let full_ptr = full_buf.contents().as_ptr() as *mut u8;
-        let cs_ptr = self.cs.contents().as_ptr() as *mut f32;
-        for ip in LOOP_START..LOOP_END {
-            let src_slot = slot_of(src_pass, ip);
-            let (is_swa, _) = self.slot_kind[src_slot];
-            let (skb, svb, cap) = self.kv_slot(src_slot);
-            let cap_u = cap as usize;
-            let ridx = if is_swa { pos % cap_u } else { pos };
-            let base_ptr = if is_swa { swa_ptr } else { full_ptr };
-            for pass in (src_pass + 1)..target_loops {
-                let dst_slot = slot_of(pass, ip);
-                let (dkb, dvb, _) = self.kv_slot(dst_slot);
-                for g in 0..NKV {
-                    let gk_s = (skb as usize + (g * cap_u + ridx) * HD) * self.kvb;
-                    let gv_s = (svb as usize + (g * cap_u + ridx) * HD) * self.kvb;
-                    let gk_d = (dkb as usize + (g * cap_u + ridx) * HD) * self.kvb;
-                    let gv_d = (dvb as usize + (g * cap_u + ridx) * HD) * self.kvb;
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(base_ptr.add(gk_s), base_ptr.add(gk_d), row_bytes);
-                        std::ptr::copy_nonoverlapping(base_ptr.add(gv_s), base_ptr.add(gv_d), row_bytes);
-                    }
-                }
-                let src_cs_base = src_slot * NCH * 3;
-                let dst_cs_base = dst_slot * NCH * 3;
-                unsafe {
-                    for c in 0..NCH {
-                        let d = dst_cs_base + c * 3;
-                        let s = src_cs_base + c * 3;
-                        *cs_ptr.add(d) = *cs_ptr.add(d + 1);
-                        *cs_ptr.add(d + 1) = *cs_ptr.add(d + 2);
-                        *cs_ptr.add(d + 2) = *cs_ptr.add(s + 2);
-                    }
-                }
-            }
-        }
-    }
-
-    pub fn propagate_kv_cs_from_pass0(&self, pos: usize, target_loops: usize) {
-        self.propagate_kv_cs_from_pass(pos, 0, target_loops);
-    }
-
     /// Mirror `count` newly committed positions `[p0 .. p0 + count)` of K/V (and optionally the 3-tap
     /// `cs` state when `copy_cs == true`) from `src_pass` into passes `(src_pass + 1)..target_loops`.
     pub fn mirror_pass_kv_cs_range(&self, p0: usize, count: usize, src_pass: usize, target_loops: usize, copy_cs: bool) {
@@ -5449,215 +5343,6 @@ impl Engine {
                 }
             }
         }
-    }
-
-    pub fn step_resume_loops(&self, pos: usize, target_loops: usize, st0: &Pass0State) -> u32 {
-        assert!(target_loops >= 2 && target_loops <= self.max_passes);
-        if !st0.post_cs_snap.is_empty() {
-            let post_off_bytes = LOOP_END * NCH * 3 * 4;
-            unsafe {
-                std::ptr::copy_nonoverlapping(st0.post_cs_snap.as_ptr(), (self.cs.contents().as_ptr() as *mut u8).add(post_off_bytes), st0.post_cs_snap.len());
-            }
-        }
-        let cb = self.gpu.cmd();
-        let mut cx = Cx { e: Enc::new(&cb), cb: None };
-        self.bind(&cx.e);
-        let ar = self.ar;
-        self.done.set(0);
-        let mut va = VecAlloc { next: 1, n: N_VEC };
-        let prelude = st0.prelude;
-        let prelude_blocks = st0.prelude_blocks.clone();
-        let mut bank = st0.bank;
-        let mut cur = prelude;
-        let mut blocks = prelude_blocks.clone();
-        for pass in 1..target_loops {
-            cur = prelude; blocks = prelude_blocks.clone();
-            let msg = Some(bank);
-            let mut pinned = prelude_blocks.clone();
-            pinned.push(prelude); pinned.push(bank.0); pinned.push(bank.1);
-            for ip in LOOP_START..LOOP_END {
-                cur = self.layer(&mut cx, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
-            }
-            bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
-        }
-        for ip in LOOP_END..N_PHYS { cur = self.layer(&mut cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
-        let e = &cx.e;
-        let mut st = blocks.clone(); st.push(cur);
-        let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
-        self.mix(e, C_OMIX, &[j]);
-        self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
-        let nparts = 128u32;
-        let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts, out_index: pos as u32 + 1, pad: [0; 3] };
-        self.go(e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
-        self.go(e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
-        cx.e.end();
-        cb.commit();
-        cb.waitUntilCompleted();
-        unsafe { *(self.toks.contents().as_ptr() as *const u32).add(pos + 1) }
-    }
-
-    pub fn step_resume_escalate(&self, pos: usize, mid_loops: usize, max_loops: usize, margin_thr: f32, st0: &Pass0State) -> (u32, usize) {
-        assert!(mid_loops >= 2 && mid_loops <= max_loops && max_loops <= self.max_passes);
-        let post_off_bytes = LOOP_END * NCH * 3 * 4;
-        let restore_post_cs = || {
-            if !st0.post_cs_snap.is_empty() {
-                unsafe { std::ptr::copy_nonoverlapping(st0.post_cs_snap.as_ptr(), (self.cs.contents().as_ptr() as *mut u8).add(post_off_bytes), st0.post_cs_snap.len()); }
-            }
-        };
-        restore_post_cs();
-        let cb1 = self.gpu.cmd();
-        let mut cx1 = Cx { e: Enc::new(&cb1), cb: None };
-        self.bind(&cx1.e);
-        let ar = self.ar;
-        self.done.set(0);
-        let mut va = VecAlloc { next: 1, n: N_VEC };
-        let prelude = st0.prelude;
-        let prelude_blocks = st0.prelude_blocks.clone();
-        let mut bank = st0.bank;
-        let mut cur = prelude;
-        let mut blocks = prelude_blocks.clone();
-        for pass in 1..mid_loops {
-            cur = prelude; blocks = prelude_blocks.clone();
-            let msg = Some(bank);
-            let mut pinned = prelude_blocks.clone();
-            pinned.push(prelude); pinned.push(bank.0); pinned.push(bank.1);
-            for ip in LOOP_START..LOOP_END { cur = self.layer(&mut cx1, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned); }
-            bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
-        }
-        let mut pinned_post = prelude_blocks.clone();
-        pinned_post.push(prelude); pinned_post.push(bank.0); pinned_post.push(bank.1);
-        let mut p_blocks = blocks.clone();
-        let mut p_cur = cur;
-        for ip in LOOP_END..N_PHYS { p_cur = self.layer(&mut cx1, pos, ip, ip, p_cur, &mut p_blocks, None, &mut va, &pinned_post); }
-        let e = &cx1.e;
-        let mut st = p_blocks.clone(); st.push(p_cur);
-        let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
-        self.mix(e, C_OMIX, &[j]);
-        self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
-        cx1.e.end();
-        cb1.commit();
-        cb1.waitUntilCompleted();
-
-        let (mut top1, mut margin, _) = self.logits_top1_margin();
-        let mut used_loops = mid_loops;
-        while margin < margin_thr && used_loops < max_loops {
-            restore_post_cs();
-            let pass = used_loops;
-            let cb_p = self.gpu.cmd();
-            let mut cxp = Cx { e: Enc::new(&cb_p), cb: None };
-            self.bind(&cxp.e);
-            self.done.set(0);
-            cur = prelude; blocks = prelude_blocks.clone();
-            let msg = Some(bank);
-            let mut pinned = prelude_blocks.clone();
-            pinned.push(prelude); pinned.push(bank.0); pinned.push(bank.1);
-            for ip in LOOP_START..LOOP_END { cur = self.layer(&mut cxp, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned); }
-            bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
-            used_loops += 1;
-
-            let mut pinned_post2 = prelude_blocks.clone();
-            pinned_post2.push(prelude); pinned_post2.push(bank.0); pinned_post2.push(bank.1);
-            let mut pb2 = blocks.clone();
-            let mut pc2 = cur;
-            for ip in LOOP_END..N_PHYS { pc2 = self.layer(&mut cxp, pos, ip, ip, pc2, &mut pb2, None, &mut va, &pinned_post2); }
-            let e = &cxp.e;
-            let mut st2 = pb2.clone(); st2.push(pc2);
-            let j2 = self.mix_job(&st2, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
-            self.mix(e, C_OMIX, &[j2]);
-            self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
-            cxp.e.end();
-            cb_p.commit();
-            cb_p.waitUntilCompleted();
-            let (t_new, m_new, _) = self.logits_top1_margin();
-            top1 = t_new; margin = m_new;
-        }
-        self.set_tokens(pos + 1, &[top1]);
-        if used_loops < max_loops { self.propagate_kv_cs_from_pass(pos, used_loops - 1, max_loops); }
-        (top1, used_loops)
-    }
-
-    pub fn step_deep_escalate(&self, pos: usize, min_loops: usize, max_loops: usize, margin_thr: f32) -> (u32, usize, f32) {
-        assert!(!self.tier_on() && min_loops >= 1 && min_loops <= max_loops && max_loops <= self.max_passes && pos < self.kv_capacity());
-        let post_off_bytes = LOOP_END * NCH * 3 * 4;
-        let post_len_bytes = (N_PHYS - LOOP_END) * NCH * 3 * 4;
-        let mut post_cs_snap = vec![0u8; post_len_bytes];
-        unsafe { std::ptr::copy_nonoverlapping((self.cs.contents().as_ptr() as *const u8).add(post_off_bytes), post_cs_snap.as_mut_ptr(), post_len_bytes); }
-
-        let cb1 = self.gpu.cmd();
-        let mut cx = Cx { e: Enc::new(&cb1), cb: None };
-        self.bind(&cx.e);
-        let ar = self.ar;
-        let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
-                             norm_off: self.tok_norm, out0: Arena::vec(0), out1: Arena::vec(0), tok_index: pos as u32, eps: self.eps };
-        self.go(&cx.e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
-
-        self.done.set(0);
-        let mut va = VecAlloc { next: 1, n: N_VEC };
-        let mut blocks: Vec<usize> = Vec::new();
-        let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.layer(&mut cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
-        let prelude = cur;
-        let prelude_blocks = blocks.clone();
-        let mut bank = (0usize, 0usize);
-        for pass in 0..min_loops {
-            if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
-            let msg = if pass > 0 { Some(bank) } else { None };
-            let mut pinned = prelude_blocks.clone();
-            pinned.push(prelude);
-            if pass > 0 { pinned.push(bank.0); pinned.push(bank.1); }
-            for ip in LOOP_START..LOOP_END { cur = self.layer(&mut cx, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned); }
-            bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
-        }
-        let mut pinned_post = prelude_blocks.clone();
-        pinned_post.push(prelude); pinned_post.push(bank.0); pinned_post.push(bank.1);
-        let mut post_blocks = blocks.clone();
-        let mut post_cur = cur;
-        for ip in LOOP_END..N_PHYS { post_cur = self.layer(&mut cx, pos, ip, ip, post_cur, &mut post_blocks, None, &mut va, &pinned_post); }
-        let e = &cx.e;
-        let mut st = post_blocks.clone(); st.push(post_cur);
-        let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
-        self.mix(e, C_OMIX, &[j]);
-        self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
-        cx.e.end();
-        cb1.commit();
-        cb1.waitUntilCompleted();
-
-        let (mut top1, mut margin, _) = self.logits_top1_margin();
-        let mut used_loops = min_loops;
-        while margin < margin_thr && used_loops < max_loops {
-            unsafe { std::ptr::copy_nonoverlapping(post_cs_snap.as_ptr(), (self.cs.contents().as_ptr() as *mut u8).add(post_off_bytes), post_len_bytes); }
-            let pass = used_loops;
-            let cb_p = self.gpu.cmd();
-            let mut cxp = Cx { e: Enc::new(&cb_p), cb: None };
-            self.bind(&cxp.e);
-            self.done.set(0);
-            cur = prelude; blocks = prelude_blocks.clone();
-            let msg = Some(bank);
-            let mut pinned = prelude_blocks.clone();
-            pinned.push(prelude); pinned.push(bank.0); pinned.push(bank.1);
-            for ip in LOOP_START..LOOP_END { cur = self.layer(&mut cxp, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned); }
-            bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
-            used_loops += 1;
-
-            let mut pinned_post2 = prelude_blocks.clone();
-            pinned_post2.push(prelude); pinned_post2.push(bank.0); pinned_post2.push(bank.1);
-            let mut pb2 = blocks.clone();
-            let mut pc2 = cur;
-            for ip in LOOP_END..N_PHYS { pc2 = self.layer(&mut cxp, pos, ip, ip, pc2, &mut pb2, None, &mut va, &pinned_post2); }
-            let e = &cxp.e;
-            let mut st2 = pb2.clone(); st2.push(pc2);
-            let j2 = self.mix_job(&st2, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
-            self.mix(e, C_OMIX, &[j2]);
-            self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
-            cxp.e.end();
-            cb_p.commit();
-            cb_p.waitUntilCompleted();
-            let (t_new, m_new, _) = self.logits_top1_margin();
-            top1 = t_new; margin = m_new;
-        }
-        self.set_tokens(pos + 1, &[top1]);
-        if used_loops < max_loops { self.propagate_kv_cs_from_pass(pos, used_loops - 1, max_loops); }
-        (top1, used_loops, margin)
     }
 }
 

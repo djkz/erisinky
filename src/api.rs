@@ -1294,6 +1294,12 @@ impl Inkling {
                 ));
             }
         }
+        if let Some(h) = hooks.iter().flatten().find(|h| h.has_moe_lora()) {
+            return Err(format!(
+                "step_many_with: adapter `{}` contains MoE LoRA weights, which dense multi-verify does not apply",
+                h.ad0.name
+            ));
+        }
         let ids: Vec<(SessionId, u32)> = jobs.iter().map(|j| (j.0, j.1)).collect();
         self.step_many_in(&ids, &hooks, max, s, on_token)
     }
@@ -1471,6 +1477,9 @@ impl Inkling {
         }
         if let Some(h) = riders.iter().filter_map(|r| r.2).find(|h| h.merges_router()) {
             return Err(format!("step_ride: adapter `{}` merges a router LoRA, which batches with no other adapter (main's row is under none)", h.ad0.name));
+        }
+        if let Some(h) = riders.iter().filter_map(|r| r.2).find(|h| h.has_moe_lora()) {
+            return Err(format!("step_ride: adapter `{}` contains MoE LoRA weights, which dense verify does not apply", h.ad0.name));
         }
         let ms = self.sess(main.0 .0).ok_or_else(|| format!("step_ride: no session {}", main.0 .0))?;
         let (loops, p0) = (ms.loops, ms.hist.len());
@@ -2065,7 +2074,14 @@ impl Inkling {
     }
 
     /// Enable or disable in-engine RFC 8259 JSON-object FSM masking exclusively inside `<|content_invoke_tool_json|>`.
+    /// Fails closed if masking is requested when the tokenizer lacked the required special tokens (`json_vocab` is `None`).
     pub fn set_json_tool_mask(&mut self, on: bool) {
+        if on {
+            assert!(
+                self.json_vocab.is_some(),
+                "set_json_tool_mask(true) requested, but JsonVocab failed to initialize from tokenizer"
+            );
+        }
         self.json_tool_mask = on;
     }
 
@@ -2220,6 +2236,10 @@ impl Inkling {
                 },
             };
             self.eng.enable_l17_probe(self.l17.is_some());
+            assert!(
+                !self.eng.persona.borrow().as_ref().is_some_and(|p| p.has_moe_lora()),
+                "dense speculative verify does not support MoE-LoRA adapters; disable +dspark or strip MoE LoRA weights"
+            );
             let jv = if self.json_tool_mask { self.json_vocab.clone() } else { None };
             let jfsm = jv.as_deref().map(|v| JsonObjectFsm::from_history(v, &self.cur.hist));
             let (out, st) = dspark::generate_spec_dense_varloop(
@@ -2234,8 +2254,6 @@ impl Inkling {
                 s.top_p,
                 s.top_k,
                 &mut self.cur.rng,
-                None,
-                None,
                 Some((cfg, &mut self.cur.think)),
                 ride,
                 jv.as_deref().zip(jfsm),

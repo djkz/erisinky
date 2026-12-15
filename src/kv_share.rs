@@ -1193,7 +1193,7 @@ pub fn gpu_kv_diff_extract(
     e.dispatch((args.n_tok as usize, 1, 1), HD);
     e.end();
     cb.commit();
-    cb.waitUntilCompleted();
+    crate::metal::wait_ok(&cb, "kv_share");
 }
 
 /// Dispatch `k_kvcomm_apply_offset` in-place on GPU to align a staged KV slice with KVCOMM offsets.
@@ -1214,7 +1214,7 @@ pub fn gpu_kvcomm_apply_offset(
     e.dispatch((args.n_tok as usize, NKV, 1), HD);
     e.end();
     cb.commit();
-    cb.waitUntilCompleted();
+    crate::metal::wait_ok(&cb, "kv_share");
 }
 
 /// Dispatch `k_attn_master_diff_b` (and `k_attn_combine_b` if `args.nsplit > 1`) on GPU; returns GPU duration (seconds).
@@ -1256,7 +1256,7 @@ pub fn gpu_attn_master_diff_b(
     }
     e.end();
     cb.commit();
-    cb.waitUntilCompleted();
+    crate::metal::wait_ok(&cb, "kv_share");
     cb.GPUEndTime() - cb.GPUStartTime()
 }
 
@@ -1271,7 +1271,7 @@ fn prefill_range(eng: &Engine, toks: &[u32], p0: usize, logits_end: bool) {
         let cb = eng.gpu.cmd();
         eng.encode_prefill(&cb, p0 + off, t, logits_end && (off + t == toks.len()), false);
         cb.commit();
-        cb.waitUntilCompleted();
+        crate::metal::wait_ok(&cb, "kv_share");
         off += t;
     }
 }
@@ -1935,7 +1935,7 @@ fn apply_kvcomm_offsets_on_gpu(
 
     e.end();
     cb.commit();
-    cb.waitUntilCompleted();
+    crate::metal::wait_ok(&cb, "kv_share");
     drop(skv);
     drop(fkv);
 }
@@ -1975,7 +1975,7 @@ fn eval_patched_decode(
             let cb = eng.gpu.cmd();
             eng.encode_step(&cb, pos, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            crate::metal::wait_ok(&cb, "kv_share");
         }
         let lg: Vec<f32> = eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect();
         let kl = kl_div(&gt_logits[step], &lg);
@@ -3287,7 +3287,7 @@ pub fn run_kv_share_probe(eng: &Engine, tk: &Tokenizer, decode_steps: usize) {
                 let cb = eng.gpu.cmd();
                 eng.encode_step(&cb, pos, true, false);
                 cb.commit();
-                cb.waitUntilCompleted();
+                crate::metal::wait_ok(&cb, "kv_share");
             }
             let lg: Vec<f32> = eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect();
             let tok = argmax(&lg) as u32;
