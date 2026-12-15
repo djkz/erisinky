@@ -1196,6 +1196,25 @@ impl DSpark {
         if let Some(h) = self.harvest.as_deref_mut() {
             h.taps(taps, tap_stride, row_off..row_off + n_toks, p0);
         }
+        self.encode_ingest_context_kv_chunk_gpu(e, taps, tap_stride, row_off, n_toks, p0, update_frnn);
+    }
+
+    /// GPU-only half of `encode_ingest_context_kv_chunk` (does not read `taps` on CPU).
+    /// Used when `taps` is produced earlier in the SAME Metal command buffer (fused prefill + ingest),
+    /// where any CPU harvest/copy of `taps` must happen strictly after `wait_ok(&cb, ...)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_ingest_context_kv_chunk_gpu(
+        &mut self,
+        e: &Enc,
+        taps: &Buf,
+        tap_stride: usize,
+        row_off: usize,
+        n_toks: usize,
+        p0: usize,
+        update_frnn: bool,
+    ) {
+        if n_toks == 0 { return; }
+        assert!(n_toks <= self.ctx_chunk_cap, "encode_ingest_context_kv_chunk_gpu exceeds ctx_chunk_cap");
         if self.first_ingested_pos == usize::MAX || p0 > self.ingested_pos || p0 < self.first_ingested_pos {
             self.first_ingested_pos = p0;
         }
@@ -2620,7 +2639,7 @@ pub fn prefill_dense_append_with_dspark_taps(
     let total = ptoks.len();
     let end = p0 + total;
     eng.reserve(end + 64, p0 > 0);
-    let chunk_cap = eng.chunk.min(256);
+    let chunk_cap = eng.chunk.min(dspark.ctx_chunk_cap);
     eng.ensure_batch(chunk_cap);
     eng.set_tokens(p0, ptoks);
     if let Some(h) = dspark.harvest.as_deref_mut() {
@@ -2645,8 +2664,19 @@ pub fn prefill_dense_append_with_dspark_taps(
             logits_end && is_last && temp <= 0.0,
             Some((&taps_buf, t)),
         );
+        // Single-CB fusion: `encode_prefill_with_taps` ended its compute encoder above, so opening a new
+        // encoder on the same `cb` guarantees Metal write->read ordering on `taps_buf` with 1 wait/chunk
+        // instead of 2 (identical 256-token geometry, zero change to computed state).
+        {
+            let e = Enc::new(&cb);
+            dspark.encode_ingest_context_kv_chunk_gpu(&e, &taps_buf, t, 0, t, p0 + cur, logits_end && is_last);
+            e.end();
+        }
         cb.commit();
-        crate::metal::wait_ok(&cb, "dspark_prefill_chunk");
+        crate::metal::wait_ok(&cb, "dspark_prefill_fused");
+        if let Some(h) = dspark.harvest.as_deref_mut() {
+            h.taps(&taps_buf, t, 0..t, p0 + cur);
+        }
         if let Some(ref mut out) = taps_out {
             let src = taps_buf.contents().as_ptr() as *const u16;
             for tap in 0..4usize {
@@ -2659,7 +2689,6 @@ pub fn prefill_dense_append_with_dspark_taps(
                 }
             }
         }
-        dspark.ingest_context_kv(eng, &taps_buf, t, 0, t, p0 + cur, logits_end && is_last);
         cur += t;
     }
     if !logits_end {
@@ -4946,5 +4975,220 @@ mod tests {
         a_dense.alpha_ema = 0.72;
         a_sparse.alpha_ema = 0.72;
         assert!(a_sparse.choose_k(DS_MAX_SPEC) >= a_dense.choose_k(DS_MAX_SPEC));
+    }
+
+    /// Reference 2-CB unfused prefill (control) for exact Metal parity & ABBA wall-time verification.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_unfused_control(
+        eng: &Engine,
+        dspark: &mut DSpark,
+        p0: usize,
+        ptoks: &[u32],
+        logits_end: bool,
+        temp: f32,
+        top_p: f32,
+        top_k: usize,
+        rng: &mut u64,
+        mut taps_out: Option<&mut Vec<u16>>,
+    ) -> Option<u32> {
+        if ptoks.is_empty() { return None; }
+        let total = ptoks.len();
+        let end = p0 + total;
+        eng.reserve(end + 64, p0 > 0);
+        let chunk_cap = eng.chunk.min(dspark.ctx_chunk_cap);
+        eng.ensure_batch(chunk_cap);
+        eng.set_tokens(p0, ptoks);
+        let taps_buf = eng.gpu.buffer(4 * chunk_cap * E * 2);
+        if let Some(ref mut out) = taps_out {
+            out.clear();
+            out.resize(4 * total * E, 0u16);
+        }
+        let mut cur = 0usize;
+        while cur < total {
+            let t = (total - cur).min(chunk_cap);
+            let is_last = cur + t == total;
+            let cb = eng.gpu.cmd();
+            eng.encode_prefill_with_taps(
+                &cb, p0 + cur, t,
+                logits_end && is_last,
+                logits_end && is_last && temp <= 0.0,
+                Some((&taps_buf, t)),
+            );
+            cb.commit();
+            crate::metal::wait_ok(&cb, "dspark_prefill_chunk_ctrl");
+            if let Some(ref mut out) = taps_out {
+                let src = taps_buf.contents().as_ptr() as *const u16;
+                for tap in 0..4usize {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src.add(tap * t * E),
+                            out.as_mut_ptr().add((tap * total + cur) * E),
+                            t * E,
+                        );
+                    }
+                }
+            }
+            dspark.ingest_context_kv(eng, &taps_buf, t, 0, t, p0 + cur, logits_end && is_last);
+            cur += t;
+        }
+        if !logits_end { return None; }
+        if temp <= 0.0 {
+            Some(eng.token_at(end))
+        } else {
+            let lg = eng.logits();
+            Some(sample_full_logits(&lg, eng.softcap, temp, top_p, top_k, rng))
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn test_prefill_fuse_parity_and_ab() {
+        let model = "/Users/tima/erisinky/models/TML-d24-varloop-research-Q8_HYBRID.gguf";
+        let ds_path = "/Users/tima/erisinky/models/varloop-mtp.safetensors";
+        let max_ctx = 20_480usize;
+        let eng = Engine::load(model, max_ctx);
+        eng.set_loops(4);
+        eng.skip_pass0.set(true);
+        let mut ds = DSpark::load(&eng, ds_path, max_ctx, false).expect("load dspark");
+
+        // Snapshot helper: target logits, draft KV (used prefix), f_rnn, taps_out, and 32 generated tokens.
+        let snap_frnn = |d: &DSpark| -> Vec<u16> {
+            let ptr = d.act_h.contents().as_ptr() as *const u16;
+            unsafe { std::slice::from_raw_parts(ptr.add(d.off_frnn), E).to_vec() }
+        };
+        let zero_ds_kv = |d: &DSpark| {
+            for l in &d.layers {
+                unsafe {
+                    std::ptr::write_bytes(l.kv_cache.contents().as_ptr() as *mut u8, 0, l.kv_cache.length());
+                }
+            }
+        };
+        let snap_ds_kv = |d: &DSpark| -> Vec<u64> {
+            // Exact FNV-1a hash of all 3 draft layers' full KV cache buffers
+            let mut hashes = Vec::with_capacity(d.layers.len());
+            for l in &d.layers {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(l.kv_cache.contents().as_ptr() as *const u8, l.kv_cache.length())
+                };
+                let mut h = 0xcbf29ce484222325u64;
+                for &b in bytes { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
+                hashes.push(h);
+            }
+            hashes
+        };
+
+        // 1. Exact parity across short (128), non-aligned medium (1100), cached append (1100+333), and long (4200)
+        for &(base_len, append_len) in &[(128usize, 0usize), (1100, 0), (1100, 333), (4200, 0)] {
+            let p1: Vec<u32> = (0..base_len).map(|i| 100 + ((i * 7919 + 17) % 30_000) as u32).collect();
+            let p2: Vec<u32> = (0..append_len).map(|i| 500 + ((i * 6151 + 31) % 30_000) as u32).collect();
+
+            // Control (unfused 2-CB)
+            eng.reset();
+            ds.reset();
+            zero_ds_kv(&ds);
+            let mut taps_c1 = Vec::new();
+            let mut taps_c2 = Vec::new();
+            let mut rng_c = 42u64;
+            let t0_c = prefill_unfused_control(&eng, &mut ds, 0, &p1, append_len == 0, 0.0, 1.0, 64, &mut rng_c, Some(&mut taps_c1));
+            let tok_c = if append_len > 0 {
+                prefill_unfused_control(&eng, &mut ds, base_len, &p2, true, 0.0, 1.0, 64, &mut rng_c, Some(&mut taps_c2)).unwrap()
+            } else {
+                t0_c.unwrap()
+            };
+            let logits_c = eng.logits().to_vec();
+            let frnn_c = snap_frnn(&ds);
+            let dskv_c = snap_ds_kv(&ds);
+            let mut sam_c = crate::spec::DualSamDrafter::new(4, DS_MAX_SPEC);
+            for &tk in p1.iter().chain(p2.iter()) { sam_c.observe_committed(tk); }
+            let (gen_c_fixed, _) = generate_spec_dense(&eng, &mut ds, Some(&mut sam_c), base_len + append_len, tok_c, 32, 4, 0.0, 1.0, 64, &mut rng_c, |_| true);
+
+            // Challenger (fused 1-CB)
+            eng.reset();
+            ds.reset();
+            zero_ds_kv(&ds);
+            let mut taps_f1 = Vec::new();
+            let mut taps_f2 = Vec::new();
+            let mut rng_f = 42u64;
+            let t0_f = prefill_dense_append_with_dspark_taps(&eng, &mut ds, 0, &p1, append_len == 0, 0.0, 1.0, 64, &mut rng_f, Some(&mut taps_f1));
+            let tok_f = if append_len > 0 {
+                prefill_dense_append_with_dspark_taps(&eng, &mut ds, base_len, &p2, true, 0.0, 1.0, 64, &mut rng_f, Some(&mut taps_f2)).unwrap()
+            } else {
+                t0_f.unwrap()
+            };
+            let logits_f = eng.logits().to_vec();
+            let frnn_f = snap_frnn(&ds);
+            let dskv_f = snap_ds_kv(&ds);
+            let mut sam_f = crate::spec::DualSamDrafter::new(4, DS_MAX_SPEC);
+            for &tk in p1.iter().chain(p2.iter()) { sam_f.observe_committed(tk); }
+            let (gen_f_fixed, _) = generate_spec_dense(&eng, &mut ds, Some(&mut sam_f), base_len + append_len, tok_f, 32, 4, 0.0, 1.0, 64, &mut rng_f, |_| true);
+
+            // Production AdaptiveK (spec_k=0) check on fused
+            eng.reset();
+            ds.reset();
+            let mut rng_a = 42u64;
+            let t0_a = prefill_dense_append_with_dspark_taps(&eng, &mut ds, 0, &p1, append_len == 0, 0.0, 1.0, 64, &mut rng_a, None);
+            let tok_a = if append_len > 0 {
+                prefill_dense_append_with_dspark_taps(&eng, &mut ds, base_len, &p2, true, 0.0, 1.0, 64, &mut rng_a, None).unwrap()
+            } else {
+                t0_a.unwrap()
+            };
+            let mut sam_a = crate::spec::DualSamDrafter::new(4, DS_MAX_SPEC);
+            for &tk in p1.iter().chain(p2.iter()) { sam_a.observe_committed(tk); }
+            let (gen_a_adapt, _) = generate_spec_dense(&eng, &mut ds, Some(&mut sam_a), base_len + append_len, tok_a, 32, 0, 0.0, 1.0, 64, &mut rng_a, |_| true);
+
+            let max_logit_diff = logits_c.iter().zip(logits_f.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert_eq!(tok_c, tok_f, "first token mismatch for ({base_len},{append_len})");
+            assert_eq!(taps_c1, taps_f1, "taps1 byte mismatch for ({base_len},{append_len})");
+            assert_eq!(taps_c2, taps_f2, "taps2 byte mismatch for ({base_len},{append_len})");
+            assert_eq!(frnn_c, frnn_f, "f_rnn byte mismatch for ({base_len},{append_len})");
+            assert_eq!(dskv_c, dskv_f, "dspark kv_cache hash mismatch for ({base_len},{append_len})");
+            assert_eq!(max_logit_diff, 0.0, "logit diff={max_logit_diff} for ({base_len},{append_len})");
+            assert_eq!(gen_c_fixed, gen_f_fixed, "fixed-K continuation mismatch for ({base_len},{append_len})");
+            assert_eq!(gen_c_fixed, gen_a_adapt, "AdaptiveK greedy continuation mismatch for ({base_len},{append_len})");
+            println!(
+                "PARITY_OK ({base_len}+{append_len}): max_logit_diff={max_logit_diff:.1e} taps_eq=true frnn_eq=true dskv_eq=true fixedK_32_eq=true adaptK_32_eq=true"
+            );
+        }
+
+        // 2. Interleaved ABBA timing across lengths (including 16,384 = 128 -> 64 waits)
+        for &len in &[1100usize, 4200, 8300, 16_384] {
+            let p: Vec<u32> = (0..len).map(|i| 100 + ((i * 7919 + 17) % 30_000) as u32).collect();
+            // Warmup once
+            eng.reset(); ds.reset();
+            let mut rng = 1u64;
+            let _ = prefill_dense_append_with_dspark_taps(&eng, &mut ds, 0, &p, true, 0.0, 1.0, 64, &mut rng, None);
+
+            let mut ctrl_ms = Vec::new();
+            let mut fuse_ms = Vec::new();
+            for &is_fused in &[false, true, true, false, false, true] {
+                eng.reset();
+                ds.reset();
+                let mut r = 42u64;
+                let t0 = Instant::now();
+                let tok = if is_fused {
+                    prefill_dense_append_with_dspark_taps(&eng, &mut ds, 0, &p, true, 0.0, 1.0, 64, &mut r, None)
+                } else {
+                    prefill_unfused_control(&eng, &mut ds, 0, &p, true, 0.0, 1.0, 64, &mut r, None)
+                };
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                assert!(tok.is_some());
+                if is_fused { fuse_ms.push(ms); } else { ctrl_ms.push(ms); }
+            }
+            ctrl_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            fuse_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let c_med = ctrl_ms[1];
+            let f_med = fuse_ms[1];
+            let pct = (c_med - f_med) / c_med * 100.0;
+            let waits_c = len.div_ceil(256) * 2;
+            let waits_f = len.div_ceil(256);
+            println!(
+                "TIMING_AB len={len:5} waits={waits_c}->{waits_f}: ctrl_med={c_med:.2}ms ({:.1} tok/s) | fused_med={f_med:.2}ms ({:.1} tok/s) | delta={:+.2}% | raw_ctrl={:?} raw_fused={:?}",
+                len as f64 / (c_med / 1e3),
+                len as f64 / (f_med / 1e3),
+                pct,
+                ctrl_ms.iter().map(|x| (x * 10.0).round() / 10.0).collect::<Vec<_>>(),
+                fuse_ms.iter().map(|x| (x * 10.0).round() / 10.0).collect::<Vec<_>>(),
+            );
+        }
     }
 }
