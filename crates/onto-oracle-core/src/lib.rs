@@ -1587,6 +1587,28 @@ mod tests {
         assert_eq!(o.graph().nodes["n_ok"].status, "STALE");
         let (slices, _, _) = o.ask_plan_with_source(&mem);
         assert!(!slices.iter().any(|s| s.nodes.iter().any(|id| id == "n_ok")), "P1-E: STALE node must NOT be scheduled in ask_plan");
+        // Multi-line C++ method declaration ending in `) const;` must NEVER be parsed as a public struct field (`LsmDb.const`)!
+        mem.insert(
+            "include/lsm_db.h",
+            "class LsmDb {\n public:\n  bool Get(const char* key, char* value) const;\n};\n",
+        );
+        let mut o2 = Oracle::new();
+        o2.init_from_source(&mem).unwrap();
+        mem.insert(
+            "include/lsm_db.h",
+            "class LsmDb {\n public:\n  bool Get(const char* key, char* value,\n           int snapshot) const;\n  int real_added_field = 0;\n};\n",
+        );
+        let r_cpp_ml = o2.ask_receipt_with_source(None, &mem);
+        assert!(
+            !r_cpp_ml.taints.iter().any(|t| t.contains("LsmDb.const") || t.contains("LsmDb.snapshot")),
+            "multi-line C++ method must NOT emit bogus LsmDb.const/snapshot taint: {:?}",
+            r_cpp_ml.taints
+        );
+        assert!(
+            r_cpp_ml.taints.iter().any(|t| t == "untested_public_struct_field_added:include/lsm_db.h::LsmDb.real_added_field"),
+            "real C++ public field addition must still taint: {:?}",
+            r_cpp_ml.taints
+        );
     }
 
     #[test]

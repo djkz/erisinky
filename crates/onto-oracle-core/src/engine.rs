@@ -4062,6 +4062,7 @@ fn extract_public_struct_fields(
     let mut cur_type: Option<String> = None;
     let mut cur_public: bool = true;
     let mut brace_depth: i32 = 0;
+    let mut paren_depth: i32 = 0;
     let mut waiting_open_brace: Option<(String, bool)> = None;
 
     for raw in no_block.lines() {
@@ -4072,6 +4073,8 @@ fn extract_public_struct_fields(
         }
         let opens = code.chars().filter(|&c| c == '{').count() as i32;
         let closes = code.chars().filter(|&c| c == '}').count() as i32;
+        let p_opens = code.chars().filter(|&c| c == '(').count() as i32;
+        let p_closes = code.chars().filter(|&c| c == ')').count() as i32;
 
         if cur_type.is_none() {
             if let Some((pending, is_pub)) = waiting_open_brace.take() {
@@ -4080,6 +4083,7 @@ fn extract_public_struct_fields(
                     cur_type = Some(pending);
                     cur_public = is_pub;
                     brace_depth = opens - closes;
+                    paren_depth = 0;
                     if brace_depth <= 0 {
                         cur_type = None;
                         brace_depth = 0;
@@ -4124,6 +4128,7 @@ fn extract_public_struct_fields(
                     cur_type = Some(name);
                     cur_public = is_pub;
                     brace_depth = opens - closes;
+                    paren_depth = 0;
                     if brace_depth <= 0 {
                         cur_type = None;
                         brace_depth = 0;
@@ -4135,21 +4140,25 @@ fn extract_public_struct_fields(
             continue;
         }
 
+        let prev_paren = paren_depth;
         if brace_depth == 1 {
             if is_c_like {
                 if code == "public:" || code.starts_with("public:") {
                     cur_public = true;
                     brace_depth += opens - closes;
+                    paren_depth = 0;
                     continue;
                 } else if code == "private:" || code.starts_with("private:") || code == "protected:" || code.starts_with("protected:") {
                     cur_public = false;
                     brace_depth += opens - closes;
+                    paren_depth = 0;
                     continue;
                 }
             }
             if let Some(ref tname) = cur_type {
                 let field: Option<&str> = if is_c_like {
                     if cur_public
+                        && prev_paren == 0
                         && code.ends_with(';')
                         && !code.ends_with(':')
                         && !code.starts_with("using ")
@@ -4158,10 +4167,27 @@ fn extract_public_struct_fields(
                         && !code.starts_with("static ")
                     {
                         let lhs = code.split('=').next().unwrap_or(code).trim_end_matches(';').trim();
-                        if !lhs.contains('(') {
+                        if !lhs.contains('(') && !lhs.contains(')') {
                             lhs.split(|c: char| !(c.is_alphanumeric() || c == '_'))
                                 .rev()
                                 .find(|s| !s.is_empty())
+                                .filter(|s| {
+                                    !matches!(
+                                        *s,
+                                        "const"
+                                            | "volatile"
+                                            | "mutable"
+                                            | "override"
+                                            | "final"
+                                            | "noexcept"
+                                            | "default"
+                                            | "delete"
+                                            | "virtual"
+                                            | "explicit"
+                                            | "return"
+                                            | "inline"
+                                    )
+                                })
                         } else {
                             None
                         }
@@ -4201,6 +4227,11 @@ fn extract_public_struct_fields(
             }
         }
         brace_depth += opens - closes;
+        paren_depth = if code.ends_with(';') || brace_depth <= 0 {
+            0
+        } else {
+            (paren_depth + p_opens - p_closes).max(0)
+        };
         if brace_depth <= 0 {
             cur_type = None;
             brace_depth = 0;
@@ -5778,6 +5809,7 @@ fn extract_struct_fields_from_lines(lines: &[&str], start_idx: usize, ext: &str)
     let mut fields = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut depth: i32 = 0;
+    let mut paren_depth: i32 = 0;
     let mut entered = false;
     let is_c_like = matches!(ext, "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh");
     for (off, raw) in lines.iter().skip(start_idx).take(80).enumerate() {
@@ -5786,12 +5818,20 @@ fn extract_struct_fields_from_lines(lines: &[&str], start_idx: usize, ext: &str)
         let st = stripped.trim();
         let opens = st.chars().filter(|&c| c == '{').count() as i32;
         let closes = st.chars().filter(|&c| c == '}').count() as i32;
+        let p_opens = st.chars().filter(|&c| c == '(').count() as i32;
+        let p_closes = st.chars().filter(|&c| c == ')').count() as i32;
         let prev_depth = depth;
+        let prev_paren = paren_depth;
         if opens > 0 {
             entered = true;
         }
         depth += opens - closes;
-        if off > 0 && prev_depth == 1 && !st.is_empty() && !st.starts_with('}') {
+        paren_depth = if st.ends_with(';') || depth <= 0 {
+            0
+        } else {
+            (paren_depth + p_opens - p_closes).max(0)
+        };
+        if off > 0 && prev_depth == 1 && prev_paren == 0 && !st.is_empty() && !st.starts_with('}') {
             let trimmed_raw = raw.trim();
             if st.ends_with(':')
                 || st.starts_with("using ")
@@ -5809,10 +5849,31 @@ fn extract_struct_fields_from_lines(lines: &[&str], start_idx: usize, ext: &str)
                 let candidate: Option<&str> = if is_c_like {
                     let before_eq = st.split('=').next().unwrap_or(st).trim();
                     let before_semi = before_eq.trim_end_matches(';').trim();
-                    if st.ends_with(';') && !before_eq.contains('(') && before_semi.split_whitespace().count() >= 2 {
+                    if st.ends_with(';')
+                        && !before_eq.contains('(')
+                        && !before_eq.contains(')')
+                        && before_semi.split_whitespace().count() >= 2
+                    {
                         before_semi
                             .split(|c: char| !is_ident_char(c))
-                            .filter(|t| !t.is_empty() && !matches!(*t, "const" | "volatile" | "mutable"))
+                            .filter(|t| {
+                                !t.is_empty()
+                                    && !matches!(
+                                        *t,
+                                        "const"
+                                            | "volatile"
+                                            | "mutable"
+                                            | "override"
+                                            | "final"
+                                            | "noexcept"
+                                            | "default"
+                                            | "delete"
+                                            | "virtual"
+                                            | "explicit"
+                                            | "return"
+                                            | "inline"
+                                    )
+                            })
                             .next_back()
                     } else {
                         None
