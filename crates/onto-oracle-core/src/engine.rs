@@ -8850,7 +8850,7 @@ pub fn dispatch_with_source(
                 } else if dispatch_with_source(g, &find_args, source, quiet)? {
                     dirty = true;
                 }
-            } else if matches!(q, "locks" | "files" | "symbols" | "timeline" | "latest" | "absent" | "checklist" | "assumptions" | "render" | "plan" | "diff" | "unused" | "research" | "draft" | "boundaries") {
+            } else if matches!(q, "locks" | "files" | "symbols" | "timeline" | "latest" | "absent" | "checklist" | "assumptions" | "render" | "plan" | "diff" | "unused" | "research" | "draft" | "boundaries" | "blast" | "receipt" | "links") {
                 if matches!(q, "timeline" | "absent") && !is_memory {
                     return Err(format!("onto-oracle `ask {q}` is only available on memory-bank vaults"));
                 }
