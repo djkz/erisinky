@@ -621,7 +621,7 @@ impl JsonObjectFsm {
                     false
                 }
             }
-            JsonState::Done => Self::is_ws(b),
+            JsonState::Done => false,
         }
     }
 }
@@ -733,5 +733,25 @@ mod tests {
 
         let closed = vec![v.tool_json_id, 258, v.end_msg_id];
         assert!(!JsonObjectFsm::from_history(&v, &closed).is_active());
+    }
+
+    #[test]
+    fn forbids_trailing_whitespace_after_root_close_and_forces_end_message() {
+        let v = test_vocab();
+        let mut fsm = JsonObjectFsm::active_start();
+        assert!(feed_str(&mut fsm, r#"{"name":"onto_oracle","args":{"verb":"note"}}"#));
+        assert!(fsm.is_accepting());
+        assert!(!fsm.can_accept_token(&v, v.byte_to_id[b'\n' as usize]), "trailing newline after root close must be forbidden");
+        assert!(!fsm.can_accept_token(&v, v.byte_to_id[b' ' as usize]), "trailing space after root close must be forbidden");
+        assert!(fsm.can_accept_token(&v, v.end_msg_id), "<|end_message|> must be accepted immediately");
+        let mut row = TopKLogits::default();
+        row.ids[0] = v.byte_to_id[b'\n' as usize];
+        row.vals[0] = 20.0;
+        row.ids[1] = v.byte_to_id[b' ' as usize];
+        row.vals[1] = 18.0;
+        row.k = 2;
+        let masked = fsm.mask_topk(&v, &row);
+        assert_eq!(masked.k, 1);
+        assert_eq!(masked.ids[0], v.end_msg_id, "must force <|end_message|> when top-k is only trailing whitespace");
     }
 }
