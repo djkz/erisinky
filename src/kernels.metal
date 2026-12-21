@@ -546,6 +546,7 @@ struct AttnArgs {
 
 kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
                    device float * CS [[buffer(4)]], constant AttnArgs & a [[buffer(5)]], device atomic_uint * CTR [[buffer(7)]],
+                   device const char * NOPE_BIAS [[buffer(13)]],
                    uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     // one TG = (key split, kv head g) serving q heads 3g..3g+2; 128 threads; keys processed in chunks of 32
@@ -645,8 +646,12 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
         const uint j = jb + kk;
         const bool valid = j < j1;
         const uint p = a.first_pos + min(j, j1 - 1);
+        const char raw_nb = (a.kdyn_off >= 0 && a.pad != 5u && valid) ? NOPE_BIAS[p] : 0;
+        const bool l2_cold = (a.kdyn_off >= 0 && a.pad != 5u && valid && raw_nb == -128 && a.pos >= 1024u && p <= a.pos - 1024u);
+        if (simd_all(!valid || l2_cold)) continue;
         const uint idx = KVIDX(p);
         float acc[3] = {0, 0, 0};
+        if (valid && !l2_cold) {
         if (p == a.pos) {
             for (int c = 0; c < 8; c++) {
                 const float4 kf = *(threadgroup const float4 *) (&kc[pp * 32 + c * 4]);
@@ -670,17 +675,19 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
             }
 #endif
         }
+        }
         const uint d = a.pos - p;
-        if (d < EXT) {
+        if (d < EXT && !l2_cold) {
             const float4 bb = *(device const float4 *) (relb + d * NREL + pp * 4);
             for (int h = 0; h < 3; h++) acc[h] += dot(rl[h], bb);
         }
         if (!(vskip_rel || vskip_cert) && a.lastbias != 0.0f && j == a.nkeys - 1) for (int h = 0; h < 3; h++) acc[h] += a.lastbias * 0.25f;
+        const float nb = (a.kdyn_off >= 0 && a.pad != 5u && d >= 1024u) ? float(raw_nb) * 0.25f : 0.0f;
         float pr[3], pr_u[3], sc_[3], l_prev[3];
         for (int h = 0; h < 3; h++) {
             float t = acc[h];
             t += simd_shuffle_xor(t, 1); t += simd_shuffle_xor(t, 2);
-            t = valid ? t - sink[h] : -INFINITY;
+            t = (valid && !l2_cold) ? (t + nb - sink[h]) : -INFINITY;
             const float mx = max(m[h], simd_max(t));
             sc_[h] = exp(m[h] - mx);
             pr[h] = exp(t - mx);
@@ -1332,6 +1339,7 @@ kernel void k_pack_k_i8(device const kv_t * KV [[buffer(3)]], device uchar * out
 kernel void k_attn_far_kpack_i8(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                                 device const kv_t * KV [[buffer(3)]], constant AttnArgs & a [[buffer(5)]],
                                 device const uchar * PACK [[buffer(12)]],
+                                device const char * NOPE_BIAS [[buffer(13)]],
                                 uint2 tgp [[threadgroup_position_in_grid]],
                                 ushort tid [[thread_index_in_threadgroup]],
                                 ushort sg [[simdgroup_index_in_threadgroup]],
@@ -1385,6 +1393,9 @@ kernel void k_attn_far_kpack_i8(device const uchar * PB [[buffer(1)]], device fl
         const uint j = jb + kk;
         const bool valid = j < j1;
         const uint p = min(j, j1 - 1);
+        const char raw_nb = valid ? NOPE_BIAS[p] : 0;
+        const bool l2_cold = (valid && raw_nb == -128 && a.pos >= 1024u && p <= a.pos - 1024u);
+        if (simd_all(!valid || l2_cold)) continue;
         float acc[3] = {0, 0, 0};
         if (jb + 7u < a.ctr && jb + 7u < j1) {
             device const uchar * tile = PACK + ((ulong) g * a.ring + (jb >> 3)) * 1056ul;
@@ -1394,7 +1405,7 @@ kernel void k_attn_far_kpack_i8(device const uchar * PB [[buffer(1)]], device fl
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], z);
             }
             for (int h = 0; h < 3; h++) acc[h] *= scale;
-        } else {
+        } else if (valid && !l2_cold) {
             device const half4 * kr = (device const half4 *) (KV + (ulong) a.k_base + ((ulong) g * a.cap + p) * HD + pp * 32u);
             for (int c = 0; c < 8; c++) {
                 const float4 kf = float4(kr[c]);
@@ -1402,15 +1413,16 @@ kernel void k_attn_far_kpack_i8(device const uchar * PB [[buffer(1)]], device fl
             }
         }
         const uint d = a.pos - p;
-        if (d < EXT) {
+        if (d < EXT && !l2_cold) {
             const float4 bb = *(device const float4 *) (relb + d * NREL + pp * 4);
             for (int h = 0; h < 3; h++) acc[h] += dot(rl[h], bb);
         }
+        const float nb = (d >= 1024u) ? float(raw_nb) * 0.25f : 0.0f;
         float pr[3], sc_[3], l_prev[3];
         for (int h = 0; h < 3; h++) {
             float t = acc[h];
             t += simd_shuffle_xor(t, 1); t += simd_shuffle_xor(t, 2);
-            t = valid ? t - sink[h] : -INFINITY;
+            t = (valid && !l2_cold) ? (t + nb - sink[h]) : -INFINITY;
             const float mx = max(m[h], simd_max(t));
             sc_[h] = exp(m[h] - mx);
             pr[h] = exp(t - mx);

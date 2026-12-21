@@ -13,6 +13,7 @@ pub mod mechinterp;
 pub mod metal;
 pub mod models;
 pub mod multistream;
+pub mod nope_l2;
 pub mod offload;
 pub mod persona;
 pub mod sampler;

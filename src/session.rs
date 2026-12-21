@@ -86,10 +86,11 @@ impl<'a> Session<'a> {
                 eng.set_tokens(self.n_past, &[tok]);
                 let mut inflight: VecDeque<(usize, CmdBuf)> = VecDeque::new();
                 let step = |pos: usize| (pos, eng.step(pos, true, true));
+                let pipe_depth = if eng.has_nope_think_bias() { 1 } else { 2 };
                 eng.gen_reserve(self.n_past);
                 inflight.push_back(step(self.n_past));
                 loop {
-                    if inflight.len() < 2 {
+                    if inflight.len() < pipe_depth {
                         let pos = inflight.back().unwrap().0 + 1;
                         if pos >= eng.gen_capacity() {
                             // the K/V buffers must grow (or, with --kv-disk, be re-sized): nothing may be in flight meanwhile
@@ -107,10 +108,18 @@ impl<'a> Session<'a> {
                     if stop {
                         // the remaining in-flight step consumes `tok` (a real token): keep it in the context
                         match inflight.pop_front() {
-                            Some((p2, cb2)) => { cb2.waitUntilCompleted(); self.n_past = p2 + 1; self.pending = None; }
+                            Some((p2, cb2)) => { cb2.waitUntilCompleted(); eng.sync_nope_think_bias_range(p2, 1); self.n_past = p2 + 1; self.pending = None; }
                             None => self.pending = Some(tok),
                         }
                         break;
+                    }
+                    if pipe_depth == 1 {
+                        eng.sync_nope_think_bias_range(pos + 1, 1);
+                        let next_pos = pos + 1;
+                        if next_pos >= eng.gen_capacity() {
+                            eng.gen_reserve(next_pos);
+                        }
+                        inflight.push_back(step(next_pos));
                     }
                 }
             }

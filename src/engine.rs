@@ -601,6 +601,11 @@ pub struct ThinkSteerCfg {
 /// reached through `Deref`, so `eng.cs` is `eng.seq.cs`); the multi-sequence dense verify takes several.
 pub struct SeqState {
     pub cs: Buf, pub toks: Buf,
+    /// Per-token signed logit bias (`i8 * 0.25` logits) applied ONLY in global NoPE slots for far keys (`d >= 1024`).
+    /// Managed cleanly by `nope_l2` (`src/nope_l2.rs`): floored token-mass `<think>` decay, aged `<|message_tool|>`
+    /// L1->L2 eviction (`-128` -> K+V DRAM-skipped), MoLA-style Pass-0 L5 cold-L2 recall, and optional spec spotlight.
+    pub nope_bias: Buf,
+    pub nope_l2: RefCell<crate::nope_l2::NopeL2State>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
     /// layers every key. Both buffers are sized to the context and grow with it.
     pub kv_swa: std::cell::RefCell<Buf>, pub kv_full: std::cell::RefCell<Buf>, pub swa_cap: std::cell::Cell<usize>, pub full_cap: std::cell::Cell<usize>,
@@ -610,11 +615,65 @@ pub struct SeqState {
 impl SeqState {
     /// the dense verify taps buffer (`[4][8][E]` fp16) of this sequence
     pub fn taps(&self) -> Buf { self.verify_buf.borrow().as_ref().expect("verify buffers").taps.clone() }
-    pub fn set_tokens(&self, start: usize, toks: &[u32]) {
+    /// Write tokens into `self.toks` without mutating `nope_bias` / `nope_l2`
+    /// (used for speculative unaccepted drafts and chunked prefill before causal sync).
+    pub fn set_tokens_raw(&self, start: usize, toks: &[u32]) {
+        let cap = self.toks.length() / 4;
+        assert!(
+            start.checked_add(toks.len()).is_some_and(|e| e <= cap),
+            "set_tokens out of bounds: start={start} len={} cap={cap}",
+            toks.len()
+        );
         let p = self.toks.contents().as_ptr() as *mut i32;
         for (i, &t) in toks.iter().enumerate() { unsafe { *p.add(start + i) = t as i32; } }
     }
-    pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
+    pub fn set_tokens(&self, start: usize, toks: &[u32]) {
+        self.set_tokens_raw(start, toks);
+        self.sync_nope_think_bias_range(start, toks.len());
+    }
+    #[inline]
+    pub fn has_nope_think_bias(&self) -> bool {
+        self.nope_l2.borrow().is_active()
+    }
+    #[inline]
+    pub fn l2_recall_active(&self) -> bool {
+        self.nope_l2.borrow().cfg.l2_recall_active()
+    }
+    pub fn reset_nope_think_bias(&self) {
+        let cap = self.nope_bias.length();
+        let nb = unsafe { std::slice::from_raw_parts_mut(self.nope_bias.contents().as_ptr() as *mut i8, cap) };
+        self.nope_l2.borrow_mut().reset(nb);
+    }
+    pub fn truncate_nope_think_bias(&self, pos: usize) {
+        let mut l2 = self.nope_l2.borrow_mut();
+        if !l2.is_active() { return; }
+        let cap = self.nope_bias.length().min(self.toks.length() / 4);
+        assert!(pos <= cap, "truncate_nope_think_bias OOB: pos={pos} cap={cap}");
+        let nb = unsafe { std::slice::from_raw_parts_mut(self.nope_bias.contents().as_ptr() as *mut i8, cap) };
+        let toks = unsafe { std::slice::from_raw_parts(self.toks.contents().as_ptr() as *const i32, self.toks.length() / 4) };
+        l2.truncate(toks, nb, pos);
+    }
+    pub fn sync_nope_think_bias_range(&self, start: usize, len: usize) {
+        let mut l2 = self.nope_l2.borrow_mut();
+        if !l2.is_active() || len == 0 { return; }
+        let cap = self.nope_bias.length().min(self.toks.length() / 4);
+        assert!(start.checked_add(len).is_some_and(|e| e <= cap), "sync_nope_think_bias OOB: start={start} len={len} cap={cap}");
+        let nb = unsafe { std::slice::from_raw_parts_mut(self.nope_bias.contents().as_ptr() as *mut i8, cap) };
+        let toks = unsafe { std::slice::from_raw_parts(self.toks.contents().as_ptr() as *const i32, self.toks.length() / 4) };
+        l2.sync_range(toks, nb, start, len);
+    }
+    pub fn set_nope_bias(&self, pos: usize, val_i8: i8) {
+        assert!(pos < self.nope_bias.length(), "set_nope_bias OOB: pos={pos}");
+        unsafe { *(self.nope_bias.contents().as_ptr() as *mut i8).add(pos) = val_i8; }
+    }
+    pub fn clear_nope_bias(&self) {
+        unsafe { std::ptr::write_bytes(self.nope_bias.contents().as_ptr() as *mut u8, 0, self.nope_bias.length()); }
+    }
+    pub fn token_at(&self, i: usize) -> u32 {
+        let cap = self.toks.length() / 4;
+        assert!(i < cap, "token_at out of bounds: i={i} cap={cap}");
+        unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 }
+    }
 }
 
 /// One sequence's rows in a dense verify block: its state and verify buffers, first position, token count, first block
@@ -656,6 +715,10 @@ pub struct Engine {
     pub(crate) qcap: RefCell<Option<(Buf, usize)>>,
     /// first position the query capture holds (`qcap_alloc_at`)
     pub(crate) qcap_base: std::cell::Cell<usize>,
+    /// when true, `qcap` holds only full-attention slot 0 (`fi == 0`) and captures overlapping chunk intersections
+    pub(crate) qcap_slot0_only: std::cell::Cell<bool>,
+    /// half-open row range `[lo, hi)` within `0..ncap` actually written by `qcap_slot0_only`
+    pub(crate) qcap_range: std::cell::Cell<(usize, usize)>,
     pub prune: RefCell<Option<Prune>>,
     pub persona: RefCell<Option<crate::persona::PersonaHook>>,
     /// Optional GPU-repacked Q4_0 moe_down weights (`DnQ4State`) — `None` by default (100% lossless).
@@ -725,6 +788,8 @@ pub struct Engine {
     pub stop: std::cell::Cell<usize>, done: std::cell::Cell<usize>, pub last_out: std::cell::Cell<usize>, pub last_mid: std::cell::Cell<usize>,
     pub max_ctx: usize,
     pub n_vocab: usize,
+    pub nope_l2_cfg: crate::nope_l2::NopeL2Cfg,
+    pub(crate) special_tok_ids: crate::nope_l2::SpecialTokIds,
     pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub(crate) situ_beta: f32, pub(crate) situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
 }
 
@@ -807,7 +872,8 @@ impl Engine {
         let default_passes = g.u(&a("loop.count")) as usize;
         let is_varloop = path.to_ascii_lowercase().contains("varloop")
             || g.kv.get(&a("loop.is_varloop")).is_some_and(|v| matches!(v, Value::B(true) | Value::U(1)));
-        let max_passes = max_passes_opt.unwrap_or(if is_varloop { 5 } else { default_passes }).clamp(1, 5);
+        let native_max = if is_varloop { 5 } else { default_passes };
+        let max_passes = max_passes_opt.map(|p| p.min(native_max)).unwrap_or(native_max).clamp(1, 5);
         let n_slot = N_PHYS + (max_passes - 1) * (LOOP_END - LOOP_START);
         assert_eq!(g.u(&a("attn_res.block_size")) as usize, BLOCK);
         assert_eq!(g.u(&a("attention.sliding_window")) as usize, EXT);
@@ -911,7 +977,23 @@ impl Engine {
         let kv_full = gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb);
         let cs = gpu.buffer(n_slot * NCH * 3 * 4);
         let toks = gpu.buffer((max_ctx + 64) * 4);
+        let nope_bias = gpu.buffer(max_ctx + 128);
+        unsafe { std::ptr::write_bytes(nope_bias.contents().as_ptr() as *mut u8, 0, nope_bias.length()); }
         let ctr = gpu.buffer(4096 * 4);
+        let find_tok = |lit: &str| -> u32 {
+            match g.kv.get("tokenizer.ggml.tokens") {
+                Some(crate::gguf::Value::AS(v)) => v.iter().position(|s| s == lit).map(|i| i as u32).unwrap_or(u32::MAX),
+                _ => u32::MAX,
+            }
+        };
+        let special_tok_ids = crate::nope_l2::SpecialTokIds {
+            think: find_tok("<|content_thinking|>"),
+            end_msg: find_tok("<|end_message|>"),
+            text: find_tok("<|content_text|>"),
+            tool: find_tok("<|message_tool|>"),
+            user: find_tok("<|message_user|>"),
+        };
+        let nope_l2_cfg = crate::nope_l2::NopeL2Cfg::from_env();
         eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params, loops={}/{} varloop={} slots={}) in {:.2?}",
             path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, default_passes, max_passes, is_varloop, n_slot, t0.elapsed());
         let tier = if KV_DISK.load(std::sync::atomic::Ordering::Relaxed) {
@@ -939,9 +1021,9 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act),
-            seq: SeqState { cs, toks, kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
+            seq: SeqState { cs, toks, nope_bias, nope_l2: RefCell::new(crate::nope_l2::NopeL2State::new(nope_l2_cfg, special_tok_ids)), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
                             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), verify_buf: RefCell::new(None) },
-            slot_kind, tier, qcap: RefCell::new(None), qcap_base: std::cell::Cell::new(0), prune: RefCell::new(None), persona: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), moe_sticky_eps_u8: std::cell::Cell::new(0), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), l17_probe_on: std::cell::Cell::new(false), l17_pair: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            slot_kind, tier, qcap: RefCell::new(None), qcap_base: std::cell::Cell::new(0), qcap_slot0_only: std::cell::Cell::new(false), qcap_range: std::cell::Cell::new((usize::MAX, 0)), prune: RefCell::new(None), persona: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), moe_sticky_eps_u8: std::cell::Cell::new(0), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), l17_probe_on: std::cell::Cell::new(false), l17_pair: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: tensor_on,
             hgemm: hgemm_on,
             sep_comb: !env_flag("INK_FUSE_COMB", false), sep_topk: env_flag("INK_SEP_TOPK", false),
@@ -960,6 +1042,8 @@ impl Engine {
             stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx, n_vocab,
+            nope_l2_cfg,
+            special_tok_ids,
         };
         let mut eng = eng;
         eng.ensure_batch(64);
@@ -1764,13 +1848,37 @@ impl Engine {
         self.bind_pb(e, self.persona.borrow().as_ref());
     }
 
-    /// (k_base, v_base, cap) of a slot's K/V inside its buffer (offsets in cache elements: fp16, or bytes with --kv8)
-    pub fn kv_slot(&self, slot: usize) -> (u32, u32, u32) { self.kv_slot_of(&self.seq, slot) }
-    /// `kv_slot` in the cache of sequence `st`
-    pub fn kv_slot_of(&self, st: &SeqState, slot: usize) -> (u32, u32, u32) {
+    /// (k_base, v_base, cap) of a slot's K/V inside its buffer (64-bit element offsets: fp16, or bytes with --kv8)
+    pub fn kv_slot_usize(&self, slot: usize) -> (usize, usize, usize) { self.kv_slot_usize_of(&self.seq, slot) }
+    /// `kv_slot_usize` in the cache of sequence `st`
+    pub fn kv_slot_usize_of(&self, st: &SeqState, slot: usize) -> (usize, usize, usize) {
         let (swa, i) = self.slot_kind[slot];
         let cap = if swa { st.swa_cap.get() } else { st.full_cap.get() };
-        ((i * 2 * NKV * cap * HD) as u32, ((i * 2 + 1) * NKV * cap * HD) as u32, cap as u32)
+        (i * 2 * NKV * cap * HD, (i * 2 + 1) * NKV * cap * HD, cap)
+    }
+    /// Legacy 32-bit `(k_base, v_base, cap)` for callers that bind the whole buffer at offset 0 (asserts no u32 wrap).
+    pub fn kv_slot(&self, slot: usize) -> (u32, u32, u32) { self.kv_slot_of(&self.seq, slot) }
+    pub fn kv_slot_of(&self, st: &SeqState, slot: usize) -> (u32, u32, u32) {
+        let (kb, vb, cap) = self.kv_slot_usize_of(st, slot);
+        assert!(vb + NKV * cap * HD <= u32::MAX as usize, "kv_slot_of overflow at cap={cap}; use kv_bind_slot_of or kv_slot_usize_of");
+        (kb as u32, vb as u32, cap as u32)
+    }
+    /// Bind the K/V buffer for `slot` at buffer 3 and return kernel-local `(k_base, v_base, cap)`.
+    /// Full-attention slots bind `kv_full` at their 64-bit byte offset (`256 KiB`-aligned since `cap % 64 == 0`),
+    /// so `k_base = 0` and `v_base = NKV * cap * HD` support up to `2,097,088` tokens (`> 1M` native) in 32-bit offsets.
+    pub fn kv_bind_slot(&self, e: &Enc, slot: usize) -> (u32, u32, u32) { self.kv_bind_slot_of(e, &self.seq, slot) }
+    pub fn kv_bind_slot_of(&self, e: &Enc, st: &SeqState, slot: usize) -> (u32, u32, u32) {
+        let (swa, i) = self.slot_kind[slot];
+        if swa {
+            let cap = st.swa_cap.get();
+            e.buf(&st.kv_swa.borrow(), 0, 3);
+            ((i * 2 * NKV * cap * HD) as u32, ((i * 2 + 1) * NKV * cap * HD) as u32, cap as u32)
+        } else {
+            let cap = st.full_cap.get();
+            let byte_off = i * 2 * NKV * cap * HD * self.kvb;
+            e.buf(&st.kv_full.borrow(), byte_off, 3);
+            (0u32, (NKV * cap * HD) as u32, cap as u32)
+        }
     }
     /// bind the K/V buffer a layer's kernels address through buffer 3
     fn bind_kv(&self, e: &Enc, swa: bool) { self.bind_kv_of(e, &self.seq, swa) }
@@ -1785,19 +1893,36 @@ impl Engine {
     pub fn kv_bytes(&self) -> usize {
         self.kv_swa.borrow().length() + self.kv_full.borrow().length() + self.tier.as_ref().map_or(0, |t| if t.on.get() { t.stg.borrow().length() } else { 0 })
     }
-    /// Make room for `n` positions in the K/V cache (no-op if they fit). Nothing may be in flight on the GPU.
+    /// Make room for `n` positions in `st`'s K/V cache (no-op if they fit). Nothing may be in flight on the GPU.
     /// Sliding-window layers keep one window (their ring is linear until the context reaches it, so it can grow like the
     /// full-attention rows); `headroom` adds slack for the tokens about to be generated so growth stays rare.
-    pub fn reserve(&self, n: usize, headroom: bool) {
+    pub fn reserve_seq(&self, st: &SeqState, n: usize, headroom: bool) {
         assert!(n <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
+        let max_buf = objc2_metal::MTLDevice::maxBufferLength(&*self.gpu.dev) as usize;
         let grow = |buf: &std::cell::RefCell<Buf>, capc: &std::cell::Cell<usize>, need: usize, limit: usize, nslots: usize| {
             let old = capc.get();
             if need <= old { return; }
             // slack for the tokens about to be generated: INK_HEADROOM=a,b -> need/a (at least b positions)
-            let (hd, hm) = std::env::var("INK_HEADROOM").ok().and_then(|v| v.split_once(',').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))).unwrap_or((16, 0));
+            // Default (4, 4096) = +25% / min +4K positions to avoid O(N^2) regrow thrash under lazy kv_full allocation.
+            let (hd, hm) = std::env::var("INK_HEADROOM").ok().and_then(|v| v.split_once(',').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))).unwrap_or((4, 4096));
             let want = if headroom { need + (need / hd).max(hm) } else { need };
-            let cap = (want.div_ceil(64) * 64).min(limit);
             let eb = self.kvb;
+            let row_bytes = nslots * 2 * NKV * HD * eb;
+            let max_hw_cap = (max_buf / row_bytes / 64) * 64;
+            let eff_limit = limit.min(max_hw_cap);
+            assert!(
+                need <= eff_limit,
+                "dense KV cache ({need} tok, {} bytes) exceeds Metal maxBufferLength ({max_buf} bytes, max {max_hw_cap} tok for {nslots} slots)",
+                need.saturating_mul(row_bytes)
+            );
+            let cap = (want.div_ceil(64) * 64).min(eff_limit);
+            // Full-attention slots bind per-slot at 64-bit byte offset (1 slot addressable in u32: up to 2,097,088 tok);
+            // SWA slots bind at offset 0 (EXT=1024, tiny).
+            let per_bind_slots = if limit == EXT { nslots } else { 1 };
+            assert!(
+                per_bind_slots * 2 * NKV * cap * HD <= u32::MAX as usize,
+                "single-stream dense KV cache (cap={cap} tok, bind_slots={per_bind_slots}) exceeds per-slot 32-bit offsets"
+            );
             let mut laps = crate::kv_share::Laps::new(if limit == EXT { "reserve swa" } else { "reserve full" });
             laps.note(|| format!("need={need} cap={old}->{cap} moved_mb={} new_mb={}",
                                  (nslots * 2 * NKV * old * HD * eb) >> 20, (nslots * 2 * NKV * cap * HD * eb) >> 20));
@@ -1816,13 +1941,57 @@ impl Engine {
         };
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         let n_full = self.n_slot - n_swa;
-        assert!(n_full * 2 * NKV * n * HD < u32::MAX as usize, "single-stream dense KV cache ({n} tok) exceeds 32-bit offsets; use 64-bit Kv256kPool for 256K+");
-        let old_full_cap = self.full_cap.get();
-        grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
-        grow(&self.kv_full, &self.full_cap, n, self.max_ctx, n_full);
-        if self.full_cap.get() != old_full_cap {
-            self.invalidate_far_kpack();
+        // Per-slot 64-bit Metal buffer binding supports up to 2,097,088 tokens per full-attention slot (> 1M native).
+        let max_safe_full = ((u32::MAX as usize) / (2 * NKV * HD) / 64) * 64;
+        assert!(
+            n <= max_safe_full,
+            "single-stream dense KV cache ({n} tok > max {max_safe_full}) exceeds per-slot 32-bit offsets"
+        );
+        grow(&st.kv_swa, &st.swa_cap, n.min(EXT), EXT, n_swa);
+        grow(&st.kv_full, &st.full_cap, n, self.max_ctx.min(max_safe_full), n_full);
+    }
+    /// Make room for `n` positions in the active sequence's K/V cache (and INT8 Far-K tile buffer when active).
+    /// Nothing may be in flight on the GPU.
+    pub fn reserve(&self, n: usize, headroom: bool) {
+        self.reserve_seq(&self.seq, n, headroom);
+        if !self.kv8 && (self.kpack_int8.get() || self.far_kpack.borrow().is_some()) {
+            self.ensure_far_kpack(self.full_cap.get() / 8);
         }
+    }
+    /// Allocate or grow `far_kpack` to hold at least `want_tiles` per `(slot, kv_head)`, preserving already-packed tiles.
+    /// Must ONLY be called when the GPU is idle so unretained in-flight command buffers never observe a dropped buffer.
+    pub fn ensure_far_kpack(&self, want_tiles: usize) {
+        if self.kv8 || want_tiles == 0 { return; }
+        let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
+        let mut guard = self.far_kpack.borrow_mut();
+        if let Some((_, cap_t, _)) = guard.as_ref() {
+            if *cap_t >= want_tiles { return; }
+        }
+        let cap_tiles = (want_tiles + (want_tiles / 4).max(512)).min(self.max_ctx / 8).max(want_tiles);
+        let bytes = n_full * NKV * cap_tiles * 1056;
+        let max_buf = objc2_metal::MTLDevice::maxBufferLength(&*self.gpu.dev) as usize;
+        assert!(bytes <= max_buf, "far_kpack ({bytes} bytes, {cap_tiles} tiles) exceeds Metal maxBufferLength ({max_buf})");
+        let nb = self.gpu.buffer(bytes);
+        let packed = if let Some((old_buf, old_cap, old_packed)) = guard.as_ref() {
+            unsafe {
+                let (src, dst) = (old_buf.contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
+                for (fi, &p) in old_packed.iter().enumerate() {
+                    let keep = p.min(*old_cap).min(cap_tiles);
+                    if keep == 0 { continue; }
+                    for g in 0..NKV {
+                        std::ptr::copy_nonoverlapping(
+                            src.add((fi * NKV + g) * *old_cap * 1056),
+                            dst.add((fi * NKV + g) * cap_tiles * 1056),
+                            keep * 1056,
+                        );
+                    }
+                }
+            }
+            old_packed.iter().map(|&p| p.min(cap_tiles)).collect()
+        } else {
+            vec![0usize; n_full]
+        };
+        *guard = Some((nb, cap_tiles, packed));
     }
     /// Allocate (or enlarge) the batch arena for a prefill of `t` tokens. Nothing may be in flight on the GPU.
     pub fn ensure_batch(&self, t: usize) {
@@ -2242,8 +2411,25 @@ impl Engine {
     /// dev: capture positions `[base, base + n)` only (row `i` of the capture is position `base + i`)
     pub fn qcap_alloc_at(&self, base: usize, n: usize) {
         let nf = self.slot_kind.iter().filter(|k| !k.0).count();
+        let bytes = nf.checked_mul(n).and_then(|v| v.checked_mul((NH * HD / 2 + NH) * 4)).expect("qcap size overflow");
+        let max_buf = objc2_metal::MTLDevice::maxBufferLength(&*self.gpu.dev) as usize;
+        assert!(bytes <= max_buf, "qcap buffer ({bytes} bytes for n={n}, nf={nf}) exceeds Metal maxBufferLength ({max_buf})");
         self.qcap_base.set(base);
-        *self.qcap.borrow_mut() = Some((self.gpu.buffer(nf * n * (NH * HD / 2 + NH) * 4), n));
+        self.qcap_slot0_only.set(false);
+        self.qcap_range.set((0, n));
+        *self.qcap.borrow_mut() = Some((self.gpu.buffer(bytes), n));
+    }
+    /// Lightweight Pass-0 L5 (slot 0 only) query capture for MoLA cold-L2 recall.
+    /// Safe across arbitrary multi-chunk prefills and tail-trimmed chunks (`ts > 0`): captures only the
+    /// overlapping intersection `[max(p0 + ts, base), min(p0 + t, base + n))`.
+    pub fn qcap_alloc_slot0_at(&self, base: usize, n: usize) {
+        let bytes = n.checked_mul((NH * HD / 2 + NH) * 4).expect("qcap slot0 size overflow");
+        let max_buf = objc2_metal::MTLDevice::maxBufferLength(&*self.gpu.dev) as usize;
+        assert!(bytes <= max_buf, "qcap slot0 buffer ({bytes} bytes for n={n}) exceeds Metal maxBufferLength ({max_buf})");
+        self.qcap_base.set(base);
+        self.qcap_slot0_only.set(true);
+        self.qcap_range.set((usize::MAX, 0));
+        *self.qcap.borrow_mut() = Some((self.gpu.buffer(bytes), n));
     }
     /// dev: a copy of the query capture and its position capacity (per full slot: `n x 24 x 128` fp16 queries, then
     /// `n x 24` f32 sinks); `None` without `qcap_alloc`
@@ -2256,8 +2442,69 @@ impl Engine {
     pub fn qcap_buf(&self) -> Option<(Buf, usize)> {
         self.qcap.borrow().as_ref().map(|(b, n)| (b.clone(), *n))
     }
+    /// MoLA-style Pass-0 L5 cold-L2 recall: score cold L2 tool pages in full-attention slot 0
+    /// against the actually captured `(qp, sink)` rows in `self.qcap` and unmask top-K matching pages `-128 -> 0`.
+    pub fn recall_cold_l2_from_qcap(&self) -> (usize, usize) {
+        if self.kv8 || !self.seq.l2_recall_active() {
+            return (0, 0);
+        }
+        let qc = self.qcap.borrow();
+        let Some((ref qbuf, ncap)) = *qc else { return (0, 0); };
+        let (r0, r1) = self.qcap_range.get();
+        if r0 >= r1 || r1 > ncap {
+            return (0, 0);
+        }
+        let nq = r1 - r0;
+        let full_cap = self.seq.full_cap.get();
+        let kv_full = self.seq.kv_full.borrow();
+        let k_elems = NKV * full_cap * HD;
+        if kv_full.length() < k_elems * 2 {
+            return (0, 0);
+        }
+        let q_bytes = ncap * NH * HD * 2;
+        let sink_bytes = ncap * NH * 4;
+        if qbuf.length() < q_bytes + sink_bytes {
+            return (0, 0);
+        }
+        let k_slot0 = unsafe { std::slice::from_raw_parts(kv_full.contents().as_ptr() as *const u16, k_elems) };
+        let q_ptr = qbuf.contents().as_ptr() as *const u8;
+        let q_fp16 = unsafe { std::slice::from_raw_parts((q_ptr as *const u16).add(r0 * NH * HD), nq * NH * HD) };
+        let sinks = unsafe { std::slice::from_raw_parts((q_ptr.add(q_bytes) as *const f32).add(r0 * NH), nq * NH) };
+        let nb_cap = self.seq.nope_bias.length().min(self.seq.toks.length() / 4);
+        let nb = unsafe { std::slice::from_raw_parts_mut(self.seq.nope_bias.contents().as_ptr() as *mut i8, nb_cap) };
+        let t0 = std::time::Instant::now();
+        let res = self.seq.nope_l2.borrow_mut().recall_cold_tools_fp16(nb, k_slot0, full_cap, q_fp16, sinks, nq);
+        if std::env::var_os("INK_NOPE_L2_DEBUG").is_some() {
+            let st = self.seq.nope_l2.borrow();
+            eprintln!(
+                "[nope_l2] recall: nq={} cold_spans={} indexed_pages={} recalled_pages={} recalled_toks={} wall={:.2}ms",
+                nq,
+                st.cold_tool_spans().len(),
+                st.page_index.len(),
+                res.0,
+                res.1,
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        res
+    }
+
+    pub fn nope_recalled_ranges(&self) -> Vec<(usize, usize)> {
+        self.seq.nope_l2.borrow().recalled_ranges.clone()
+    }
+    pub fn restore_nope_recalled_ranges(&self, ranges: &[(usize, usize)]) {
+        if !self.seq.l2_recall_active() {
+            return;
+        }
+        let nb_cap = self.seq.nope_bias.length().min(self.seq.toks.length() / 4);
+        let nb = unsafe { std::slice::from_raw_parts_mut(self.seq.nope_bias.contents().as_ptr() as *mut i8, nb_cap) };
+        self.seq.nope_l2.borrow_mut().restore_recalled_ranges(nb, ranges);
+    }
+
     /// dev: drop the query capture (every later prefill of a full-attention layer would write it)
     pub fn qcap_free(&self) {
+        self.qcap_slot0_only.set(false);
+        self.qcap_range.set((usize::MAX, 0));
         *self.qcap.borrow_mut() = None;
     }
     /// conv state and sliding-window rings, to rerun the same decode steps
@@ -2357,7 +2604,7 @@ impl Engine {
         let b = self.ba.get();
         let slot = N_PHYS - 1;
         assert!(!self.slot_kind[slot].0, "last layer is expected to be a full-attention layer");
-        let (kb, _, cap) = self.kv_slot(slot);
+        let (kb, _, cap) = self.kv_slot_usize(slot);
         let h2f = |h: u16| -> f32 { let sg = if h & 0x8000 != 0 { -1.0f32 } else { 1.0 }; let e = ((h >> 10) & 31) as i32; let m = (h & 1023) as f32;
             if e == 0 { sg * m * 2f32.powi(-24) } else { sg * (1.0 + m / 1024.0) * 2f32.powi(e - 15) } };
         let kv = self.kv_full.borrow();
@@ -2396,17 +2643,18 @@ impl Engine {
                 let mut h = ((exp as u32) << 10 | mant) + if rem > 0x1000 || (rem == 0x1000 && mant & 1 == 1) { 1 } else { 0 };
                 if h >= 0x7c00 { h = 0x7bff; }
                 sign | h as u16 } };
+        self.invalidate_far_kpack();
         for slot in 0..N_SLOT {
             let (is_swa, _) = self.slot_kind[slot];
-            let (kb, vb, cap) = self.kv_slot(slot);
+            let (kb, vb, cap) = self.kv_slot_usize(slot);
             let buf = if is_swa { self.kv_swa.borrow() } else { self.kv_full.borrow() };
             let base = buf.contents().as_ptr() as *mut u16;
             for (b, bits) in [(kb, kbits), (vb, vbits)] {
                 if bits == 0 { continue; }
                 let lv = ((1u32 << (bits - 1)) - 1) as f32;
                 for g in 0..NKV { for pos in from.max(if is_swa { to.saturating_sub(EXT) } else { 0 })..to {
-                    let idx = if is_swa { pos % cap as usize } else { pos };
-                    let row = unsafe { std::slice::from_raw_parts_mut(base.add(b as usize + (g * cap as usize + idx) * HD), HD) };
+                    let idx = if is_swa { pos % cap } else { pos };
+                    let row = unsafe { std::slice::from_raw_parts_mut(base.add(b + (g * cap + idx) * HD), HD) };
                     let v: Vec<f32> = row.iter().map(|&h| h2f(h)).collect();
                     if bits >= 100 {
                         // floating formats: 100 + m = round every value to m mantissa bits; 200 + m = the same with a 3-bit exponent
@@ -2436,12 +2684,12 @@ impl Engine {
         let (mut swa, mut full) = (Vec::new(), Vec::new());
         for slot in 0..N_SLOT {
             let (is_swa, _) = self.slot_kind[slot];
-            let (kb, vb, cap) = self.kv_slot(slot);
+            let (kb, vb, cap) = self.kv_slot_usize(slot);
             let buf = if is_swa { self.kv_swa.borrow() } else { self.kv_full.borrow() };
             let base = buf.contents().as_ptr() as *const u8;
             let rows = if is_swa { n.min(EXT) } else { n };
             for b in [kb, vb] { for g in 0..NKV {
-                let sl = unsafe { std::slice::from_raw_parts(base.add((b as usize + g * cap as usize * HD) * 2), rows * HD * 2) };
+                let sl = unsafe { std::slice::from_raw_parts(base.add((b + g * cap * HD) * 2), rows * HD * 2) };
                 if is_swa { swa.extend_from_slice(sl); } else { full.extend_from_slice(sl); }
             } }
         }
@@ -2451,6 +2699,7 @@ impl Engine {
     pub fn reset(&self) {
         self.tier_reset();
         self.invalidate_far_kpack();
+        self.seq.reset_nope_think_bias();
         unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
     }
 
@@ -2466,17 +2715,11 @@ impl Engine {
     pub fn prepack_far_k(&self, n_far: usize) -> (usize, f64) {
         if self.kv8 || n_far < 8 { return (0, 0.0); }
         let want_tiles = n_far / 8;
-        let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
-        let cap_tiles = (self.max_ctx / 8).max(want_tiles);
+        self.ensure_far_kpack(want_tiles);
         let mut guard = self.far_kpack.borrow_mut();
-        if guard.is_none() || guard.as_ref().unwrap().1 < want_tiles {
-            let bytes = n_full * NKV * cap_tiles * 1056;
-            *guard = Some((self.gpu.buffer(bytes), cap_tiles, vec![0usize; n_full]));
-        }
         let (buf, cap_t, packed) = guard.as_mut().unwrap();
         let cb = self.gpu.cmd();
         let e = Enc::new(&cb);
-        e.buf(&self.kv_full.borrow(), 0, 3);
         e.pso(&self.gpu.pso("k_pack_k_i8"));
         let mut dispatched = false;
         for slot in 0..self.n_slot {
@@ -2485,7 +2728,7 @@ impl Engine {
             if want_tiles < packed[fi] { packed[fi] = 0; }
             let t0 = packed[fi];
             if want_tiles > t0 {
-                let (kb, _, cap) = self.kv_slot(slot);
+                let (kb, _, cap) = self.kv_bind_slot(&e, slot);
                 let nt = want_tiles - t0;
                 e.buf(buf, fi * NKV * *cap_t * 1056, 12);
                 e.bytes(&[kb, cap, t0 as u32, *cap_t as u32], 5);
@@ -2521,10 +2764,10 @@ impl Engine {
             let s_src = slot_of(src_pass, ip);
             let s_dst = slot_of(dst_pass, ip);
             let (is_swa, _) = self.slot_kind[s_src];
-            let (kb_s, _, cap_s) = self.kv_slot(s_src);
-            let (kb_d, _, cap_d) = self.kv_slot(s_dst);
+            let (kb_s, _, cap_s) = self.kv_slot_usize(s_src);
+            let (kb_d, _, cap_d) = self.kv_slot_usize(s_dst);
             assert_eq!(cap_s, cap_d);
-            let cap = cap_s as usize;
+            let cap = cap_s;
             if is_swa {
                 let bytes = 2 * NKV * cap * HD * kvb;
                 unsafe {
@@ -2619,7 +2862,7 @@ impl Engine {
         }
         true
     }
-    pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
+    pub fn token_at(&self, i: usize) -> u32 { self.seq.token_at(i) }
     pub fn logits(&self) -> std::cell::Ref<'_, [f32]> {
         std::cell::Ref::map(self.act.borrow(), |buf| unsafe {
             std::slice::from_raw_parts((buf.contents().as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab)
@@ -3093,7 +3336,7 @@ impl Engine {
         e.buf(&self.w, 0, 0);
         self.bind_pb(e, hook);
         e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs, 0, 4); e.buf(&self.toks, 0, 6);
-        e.buf(&self.ctr, 0, 7);
+        e.buf(&self.ctr, 0, 7); e.buf(&self.seq.nope_bias, 0, 13);
     }
 
     /// The parameter buffer at 1: `hook`'s (its blend patched in), its adapters' tensors at 10 and 11; or the base's.
@@ -3524,7 +3767,7 @@ impl Engine {
             }
         }
         // ---- attention (split-K) with the split combine + output gate fused into the last split per kv group
-        let (kb, vb, kcap) = self.kv_slot(slot);
+        let (kb, vb, kcap) = self.kv_bind_slot(e, slot);
         let tau = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
         let base = AttnArgs {
             pos: pos as u32, cap: kcap, k_base: kb, v_base: vb, cs_off: cs_slot,
@@ -3553,26 +3796,28 @@ impl Engine {
             }
             let e = &cx.e;
             let a = AttnArgs { nkeys: (pos + 1 - x.b) as u32, first_pos: x.b as u32, ring: 1, kps: x.kps as u32, nsplit: x.nsplit as u32, sp0: x.sp0 as u32, pad: 1, ..base };
-            self.bind_kv(e, l.swa);
+            self.kv_bind_slot(e, slot);
             self.go(e, C_ATTN, "k_attn", &a, (x.ns, NKV, 1), 128);
             let total = x.nsplit;
             nsplit = total;
         } else if let (false, Some(pr)) = (l.swa, self.prune.borrow().as_ref()) {
             // dev: far keys from the selection, recent keys from the cache
             let fi = self.slot_kind[slot].1;
-            let spl = |nk: usize| { let kps = KPS_CHUNK * nk.div_ceil(KPS_CHUNK * Self::split_target()); (kps, nk.div_ceil(kps)) };
+            let spl = |nk: usize, cap_sp: usize| { let kps = KPS_CHUNK * nk.div_ceil(KPS_CHUNK * Self::split_target().min(cap_sp)); (kps, nk.div_ceil(kps)) };
             let nb = if pr.use_sum { pr.rows } else { pr.rows - 1 };
-            let ((k1, n1), (k2, n2)) = (if nb > 0 { spl(nb) } else { (32, 0) }, spl(pos + 1 - pr.r0));
+            let (k1, n1) = if nb > 0 { spl(nb, MAX_SPLIT - 1) } else { (32, 0) };
+            let (k2, n2) = spl(pos + 1 - pr.r0, (MAX_SPLIT - n1).max(1));
             if nb > 0 {
-                let kb2 = (fi * 2 * NKV * pr.rows * HD) as u32;
-                let a = AttnArgs { nkeys: nb as u32, first_pos: 0, ring: 0, cap: pr.rows as u32, k_base: kb2, v_base: kb2 + (NKV * pr.rows * HD) as u32,
-                                   gstr: (pr.rows * HD) as u32, kps: k1 as u32, nsplit: (n1 + n2) as u32, sp0: 0, noown: 1, pad: 1,
+                assert!(2 * NKV * pr.rows * HD <= u32::MAX as usize, "prune bag rows={} overflows u32 slot offset", pr.rows);
+                let byte_off = fi * 2 * NKV * pr.rows * HD * 2;
+                let a = AttnArgs { nkeys: nb as u32, first_pos: 0, ring: 0, cap: pr.rows as u32, k_base: 0, v_base: (NKV * pr.rows * HD) as u32,
+                                   gstr: (pr.rows * HD) as u32, kps: k1 as u32, nsplit: (n1 + n2) as u32, sp0: 0, noown: 1, pad: 5,
                                    lastbias: if pr.use_sum { pr.lastbias } else { 0.0 }, ..base };
-                e.buf(&pr.bag, 0, 3);
+                e.buf(&pr.bag, byte_off, 3);
                 self.go(e, C_ATTN, "k_attn", &a, (n1, NKV, 1), 128);
             }
             let a = AttnArgs { nkeys: (pos + 1 - pr.r0) as u32, first_pos: pr.r0 as u32, ring: 0, kps: k2 as u32, nsplit: (n1 + n2) as u32, sp0: n1 as u32, pad: 1, ..base };
-            self.bind_kv(e, false);
+            self.kv_bind_slot(e, slot);
             self.go(e, C_ATTN, "k_attn", &a, (n2, NKV, 1), 128);
             nsplit = n1 + n2;
         } else {
@@ -3591,14 +3836,14 @@ impl Engine {
             } else {
                 (0u32, 0.0)
             };
-            self.bind_kv(e, l.swa);
+            self.kv_bind_slot(e, slot);
             let nkeys = if l.swa { (pos + 1).min(EXT) } else { pos + 1 };
             if !l.swa && vs_mode != 0 && nkeys > EXT + 1024 {
                 let n_loc = EXT;
                 let n_far = nkeys - n_loc;
                 let fsp = self.far_splits.get();
                 let kps_f = if fsp == 0 {
-                    Self::split_kps(n_far)
+                    KPS_CHUNK * n_far.div_ceil(KPS_CHUNK * Self::split_target().min(MAX_SPLIT - 1))
                 } else {
                     KPS_CHUNK * n_far.div_ceil(KPS_CHUNK * fsp.min(MAX_SPLIT - 1))
                 };
@@ -3617,20 +3862,25 @@ impl Engine {
                     let want_tiles = n_far / 8;
                     let fi = self.slot_kind[slot].1;
                     let mut guard = self.far_kpack.borrow_mut();
-                    if guard.is_none() || guard.as_ref().unwrap().1 < want_tiles {
+                    if guard.is_none() {
                         let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
-                        let cap_tiles = (self.max_ctx / 8).max(want_tiles);
+                        let cap_tiles = (self.full_cap.get() / 8).max(want_tiles);
                         *guard = Some((self.gpu.buffer(n_full * NKV * cap_tiles * 1056), cap_tiles, vec![0usize; n_full]));
                     }
                     let (buf, cap_t, packed) = guard.as_mut().unwrap();
+                    assert!(
+                        *cap_t >= want_tiles,
+                        "far_kpack cap_tiles ({}) < want_tiles ({want_tiles}); reserve() must grow far_kpack while GPU is idle",
+                        *cap_t
+                    );
                     if want_tiles < packed[fi] { packed[fi] = 0; }
                     let t0 = packed[fi];
                     if want_tiles > t0 {
-                        let (kb, _, cap) = self.kv_slot(slot);
+                        let (kb_p, _, cap_p) = self.kv_bind_slot(e, slot);
                         // Bind INT8 Far-K pack to dedicated slot 12 (NEVER slot 10, which holds PersonaHook AD0!).
                         e.buf(buf, fi * NKV * *cap_t * 1056, 12);
                         e.pso(&self.gpu.pso("k_pack_k_i8"));
-                        e.bytes(&[kb, cap, t0 as u32, *cap_t as u32], 5);
+                        e.bytes(&[kb_p, cap_p, t0 as u32, *cap_t as u32], 5);
                         e.dispatch((want_tiles - t0, NKV, 1), 256);
                         e.barrier();
                         packed[fi] = want_tiles;
@@ -4197,7 +4447,7 @@ impl Engine {
         // ---- K/V conv + cache write, Q/R prep
         // Sliding-window layers: the batch attends through a linear scratch [window history | batch keys] in the arena, and the
         // ring (exactly one window) only receives the last window of keys. Full layers address their cache directly.
-        let (kb, vb, kcap) = self.kv_slot(slot);
+        let (kb, vb, kcap) = self.kv_bind_slot(e, slot);
         let scap = (EXT + b.cap + 2 * KGUARD) as u32;
         let (pk, pv, cap, kpos0) = if l.swa { (b.sk * (4 / self.kvb) as u32, b.sv * (4 / self.kvb) as u32, scap, p0 as i32 - (EXT + KGUARD) as i32) } else { (kb, vb, kcap, 0) };
         let kcopy = |n: usize, pos0: usize, to_ring: u32| {
@@ -4206,7 +4456,7 @@ impl Engine {
             self.go(e, C_KVPREP, "k_kvcopy", &a, (n, NKV, 1), 32);
             e.buf(&self.act.borrow(), 0, 3);
         };
-        if l.swa { if p0 > 0 { kcopy(p0.min(EXT), p0 - p0.min(EXT), 0); } e.buf(&self.act.borrow(), 0, 3); } else { self.bind_kv(e, false); }
+        if l.swa { if p0 > 0 { kcopy(p0.min(EXT), p0 - p0.min(EXT), 0); } e.buf(&self.act.borrow(), 0, 3); }
         let ka = KvPrepArgs {
             t: tt, p0: p0 as u32, ring: 0, cap, k_base: pk, v_base: pv, cs_off: cs_slot, q_off: b.q,
             k_off: b.k, v_off: b.v, r_off: b.rel, kdyn_off: if l.swa { -1 } else { b.kdyn as i32 }, vdyn_off: if l.swa { -1 } else { b.vdyn as i32 },
@@ -4216,14 +4466,49 @@ impl Engine {
         self.go(e, C_KVPREP, "k_kvprep_b", &ka, (t, NKV, 1), 128);
         if let (false, Some((qc, ncap))) = (l.swa, self.qcap.borrow().as_ref()) {
             let qb = self.qcap_base.get();
-            assert!(hatt && ts == 0 && p0 >= qb && p0 + t <= qb + *ncap, "query capture needs the fp16 attention path, no tail trimming and room");
-            let (fi, per, r0) = (self.slot_kind[slot].1, ncap * (NH * HD / 2 + NH), p0 - qb);
-            e.buf(qc, 0, 3);
-            let a = DevCopyArgs { src: b.qp, dst: (fi * per + r0 * (NH * HD / 2)) as u32, n: (t * NH * HD / 2) as u32, pad: 0 };
-            self.go(e, C_KVPREP, "k_devcopy", &a, ((t * NH * HD / 2).div_ceil(1024), 1, 1), 1024);
-            let a = DevCopyArgs { src: b.sink, dst: (fi * per + ncap * (NH * HD / 2) + r0 * NH) as u32, n: (t * NH) as u32, pad: 0 };
-            self.go(e, C_KVPREP, "k_devcopy", &a, ((t * NH).div_ceil(1024), 1, 1), 1024);
-            self.bind_kv(e, false);
+            let fi = self.slot_kind[slot].1;
+            if self.qcap_slot0_only.get() {
+                if fi == 0 && hatt {
+                    let lo = (p0 + ts).max(qb);
+                    let hi = (p0 + t).min(qb + *ncap);
+                    if lo < hi {
+                        let cnt = hi - lo;
+                        let src_r = lo - p0;
+                        let dst_r = lo - qb;
+                        e.buf(qc, 0, 3);
+                        let a = DevCopyArgs {
+                            src: b.qp + (src_r * (NH * HD / 2)) as u32,
+                            dst: (dst_r * (NH * HD / 2)) as u32,
+                            n: (cnt * NH * HD / 2) as u32,
+                            pad: 0,
+                        };
+                        self.go(e, C_KVPREP, "k_devcopy", &a, ((cnt * NH * HD / 2).div_ceil(1024), 1, 1), 1024);
+                        let a = DevCopyArgs {
+                            src: b.sink + (src_r * NH) as u32,
+                            dst: (*ncap * (NH * HD / 2) + dst_r * NH) as u32,
+                            n: (cnt * NH) as u32,
+                            pad: 0,
+                        };
+                        self.go(e, C_KVPREP, "k_devcopy", &a, ((cnt * NH).div_ceil(1024), 1, 1), 1024);
+                        self.kv_bind_slot(e, slot);
+                        let (cur_lo, cur_hi) = self.qcap_range.get();
+                        self.qcap_range.set((cur_lo.min(dst_r), cur_hi.max(dst_r + cnt)));
+                    }
+                }
+            } else {
+                assert!(hatt && ts == 0 && p0 >= qb && p0 + t <= qb + *ncap, "query capture needs the fp16 attention path, no tail trimming and room");
+                let (per, r0) = (ncap * (NH * HD / 2 + NH), p0 - qb);
+                let base_bytes = fi * per * 4;
+                let aligned = base_bytes & !255;
+                let rem_u32 = (base_bytes - aligned) / 4;
+                assert!(rem_u32 + per <= u32::MAX as usize, "qcap per-slot offset overflows u32 (ncap={ncap})");
+                e.buf(qc, aligned, 3);
+                let a = DevCopyArgs { src: b.qp, dst: (rem_u32 + r0 * (NH * HD / 2)) as u32, n: (t * NH * HD / 2) as u32, pad: 0 };
+                self.go(e, C_KVPREP, "k_devcopy", &a, ((t * NH * HD / 2).div_ceil(1024), 1, 1), 1024);
+                let a = DevCopyArgs { src: b.sink, dst: (rem_u32 + ncap * (NH * HD / 2) + r0 * NH) as u32, n: (t * NH) as u32, pad: 0 };
+                self.go(e, C_KVPREP, "k_devcopy", &a, ((t * NH).div_ceil(1024), 1, 1), 1024);
+                self.kv_bind_slot(e, slot);
+            }
         }
         if l.swa { kcopy(t.min(EXT), p0 + t - t.min(EXT), 1); }
         let su = StateArgs { x_off: b.k, ldx: (NKV * HD) as u32, cs_off: cs_slot, nch: (NKV * HD) as u32, t: tt, pad: [0; 3] };
@@ -4407,8 +4692,12 @@ impl Engine {
     pub fn new_seq(&self) -> SeqState {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         let cap0 = KV_CAP0.min(self.max_ctx);
+        let nope_bias = self.gpu.buffer(self.max_ctx + 128);
+        unsafe { std::ptr::write_bytes(nope_bias.contents().as_ptr() as *mut u8, 0, nope_bias.length()); }
         SeqState {
             cs: self.gpu.buffer(self.n_slot * NCH * 3 * 4), toks: self.gpu.buffer((self.max_ctx + 64) * 4),
+            nope_bias,
+            nope_l2: RefCell::new(crate::nope_l2::NopeL2State::new(self.nope_l2_cfg, self.special_tok_ids)),
             kv_swa: RefCell::new(self.gpu.buffer(n_swa * 2 * NKV * cap0 * HD * self.kvb)),
             kv_full: RefCell::new(self.gpu.buffer((self.n_slot - n_swa) * 2 * NKV * cap0 * HD * self.kvb)),
             swa_cap: Cell::new(cap0), full_cap: Cell::new(cap0), verify_buf: RefCell::new(Some(self.new_verify_buf())),
@@ -4512,6 +4801,11 @@ impl Engine {
         let (start_pass, n_pass) = self.loop_pass_range();
         let last_slot_pass = Self::verify_final_pass(n_pass, self.use_pass2_slot_for_2p.get(), self.max_passes);
         assert!(!self.kv8 && !self.tier_on() && self.hgemm, "encode_verify_tokens_dense requires FP16 in-memory hgemm engine");
+        for r in rows {
+            let cap = if r.st.swa_cap.get() >= EXT { r.st.full_cap.get() } else { r.st.swa_cap.get().min(r.st.full_cap.get()) };
+            assert!(r.p0 + r.t <= cap, "dense verify out of KV capacity: p0={} t={} cap={cap}", r.p0, r.t);
+            assert!(r.p0 + r.t <= r.st.toks.length() / 4, "dense verify out of token buffer: p0={} t={} cap={}", r.p0, r.t, r.st.toks.length() / 4);
+        }
         let t: usize = rows.iter().map(|r| r.t).sum();
         // think steering: the engine's own sequence alone as the single verify always did; any other block per sequence
         let own = rows.len() == 1 && std::ptr::eq(rows[0].st, &self.seq);
@@ -4841,10 +5135,11 @@ impl Engine {
         capture_taps: bool,
     ) -> (Vec<crate::spec::TopKLogits>, f64) {
         let t = toks.len();
-        self.reserve(p0 + t + 1, true);
+        assert!(p0 + t <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
+        self.reserve((p0 + t + 1).min(self.max_ctx), true);
         self.ensure_batch(64);
         self.ensure_verify_buf();
-        self.set_tokens(p0, toks);
+        self.set_tokens_raw(p0, toks);
 
         let cb = self.gpu.cmd();
         let e = Enc::new(&cb);
@@ -5012,9 +5307,8 @@ impl Engine {
         let (is_swa, swa_idx) = self.slot_kind[slot];
         let hrow = (NH * HD / 2) as u32; // one row of q / gate / qp / agh (half), in f32 units
         self.go_rows(e, C_KVPREP, "k_kvprep_verify_dense", rows, 128, |r| {
-            let (kb, vb_kv, kcap) = self.kv_slot_of(r.st, slot);
+            let (kb, vb_kv, kcap) = self.kv_bind_slot_of(e, r.st, slot);
             if mixed { self.bind_pb(e, r.hook); } // its hook's K/V conv weights
-            self.bind_kv_of(e, r.st, is_swa);
             e.buf(&r.st.cs, 0, 4);
             e.buf(&r.vb.cs_ring, 0, 8);
             e.buf(&r.vb.swa_ver, 0, 9);
@@ -5046,8 +5340,7 @@ impl Engine {
         let ver_vskip_tau = self.vskip_tau.get();
         // Match decode precedence: an explicit positive `INK_VSKIP_CERT` suppresses relative mode 2/4.
         let use_ver_vskip = |r: &VerRow| !is_swa && ver_cert_eps <= 0.0 && ver_vskip_tau > 0.0 && r.p0 > EXT + 1024;
-        let attn_args = |r: &VerRow| {
-            let (kb, vb_kv, kcap) = self.kv_slot_of(r.st, slot);
+        let attn_args = |r: &VerRow, kb: u32, vb_kv: u32, kcap: u32| {
             let (p0, t) = (r.p0, r.t);
             let o = r.off as u32;
             if use_ver_vskip(r) {
@@ -5085,9 +5378,10 @@ impl Engine {
             // Stage 1: Exact Local-(1024+T) pre-pass -> writes (M_loc, L_loc, O_loc) into split nsplit-1
             self.go_rows(e, C_ATTN, "k_attn_verify_dense_4", rows, 128, |r| {
                 if !use_ver_vskip(r) { return None; }
-                self.bind_kv_of(e, r.st, false);
+                let (kb, vb_kv, kcap) = self.kv_bind_slot_of(e, r.st, slot);
                 e.buf(&r.vb.swa_ver, 0, 9);
-                let (mut da, _nsplit) = attn_args(r);
+                e.buf(&r.st.nope_bias, 0, 13);
+                let (mut da, _nsplit) = attn_args(r, kb, vb_kv, kcap);
                 let n_far = r.p0 - EXT;
                 let n_loc = EXT + r.t;
                 da.first_key = n_far as u32;
@@ -5098,22 +5392,24 @@ impl Engine {
             });
             // Stage 2: Far splits [0..n_far) seeded with (M_loc, L_loc) -> per-key simd_ballot V-skipping!
             self.go_rows(e, C_ATTN, "k_attn_verify_dense_4", rows, 128, |r| {
-                self.bind_kv_of(e, r.st, is_swa);
+                let (kb, vb_kv, kcap) = self.kv_bind_slot_of(e, r.st, slot);
                 e.buf(&r.vb.swa_ver, 0, 9);
-                let (da, nsplit) = attn_args(r);
+                e.buf(&r.st.nope_bias, 0, 13);
+                let (da, nsplit) = attn_args(r, kb, vb_kv, kcap);
                 let g_x = if use_ver_vskip(r) { nsplit - 1 } else { nsplit };
                 Some((da, (g_x, NH, r.t.div_ceil(4))))
             });
         } else {
             self.go_rows(e, C_ATTN, "k_attn_verify_dense_4", rows, 128, |r| {
-                self.bind_kv_of(e, r.st, is_swa);
+                let (kb, vb_kv, kcap) = self.kv_bind_slot_of(e, r.st, slot);
                 e.buf(&r.vb.swa_ver, 0, 9);
-                let (da, nsplit) = attn_args(r);
+                e.buf(&r.st.nope_bias, 0, 13);
+                let (da, nsplit) = attn_args(r, kb, vb_kv, kcap);
                 Some((da, (nsplit, NH, r.t.div_ceil(4))))
             });
         }
         self.go_rows(e, C_COMB, "k_attn_combine_verify", rows, 128, |r| {
-            let (da, nsplit) = attn_args(r);
+            let (da, nsplit) = attn_args(r, 0, 0, 0);
             if nsplit > 1 { Some((da, (r.t, NH, 1))) } else { None }
         });
 
@@ -5313,20 +5609,19 @@ impl Engine {
         for ip in LOOP_START..LOOP_END {
             let src_slot = slot_of(src_pass, ip);
             let (is_swa, _) = self.slot_kind[src_slot];
-            let (skb, svb, cap) = self.kv_slot(src_slot);
-            let cap_u = cap as usize;
+            let (skb, svb, cap_u) = self.kv_slot_usize(src_slot);
             let base_ptr = if is_swa { swa_ptr } else { full_ptr };
             // A ring ends up holding only the last `cap` positions written; a full-attention row block is no ring.
             let (from, n, ring) = if is_swa { let n = count.min(cap_u); (p0 + count - n, n, cap_u) } else { (p0, count, usize::MAX) };
             for pass in (src_pass + 1)..target_loops {
                 let dst_slot = slot_of(pass, ip);
                 if count > 0 {
-                    let (dkb, dvb, _) = self.kv_slot(dst_slot);
+                    let (dkb, dvb, _) = self.kv_slot_usize(dst_slot);
                     for g in 0..NKV {
                         for (_, row, k) in ring_runs(from, n, ring) {
                             for (s, d) in [(skb, dkb), (svb, dvb)] {
-                                let so = (s as usize + (g * cap_u + row) * HD) * self.kvb;
-                                let dof = (d as usize + (g * cap_u + row) * HD) * self.kvb;
+                                let so = (s + (g * cap_u + row) * HD) * self.kvb;
+                                let dof = (d + (g * cap_u + row) * HD) * self.kvb;
                                 unsafe { std::ptr::copy_nonoverlapping(base_ptr.add(so), base_ptr.add(dof), k * row_bytes) };
                             }
                         }
@@ -5419,5 +5714,22 @@ mod tests {
         // skip_pass0 mode: both disk-tier planner and encoder execute 1..N_PASS.
         assert_eq!(Engine::compute_loop_pass_range(true, 4, 5), (1, N_PASS));
         assert_eq!(Engine::compute_loop_pass_range(true, 1, 5), (1, N_PASS));
+    }
+
+    #[test]
+    fn per_slot_dense_kv_supports_native_1m_context() {
+        let max_safe_full = ((u32::MAX as usize) / (2 * NKV * HD) / 64) * 64;
+        assert!(max_safe_full >= 1_048_576, "max_safe_full={max_safe_full} must cover native 1M");
+        for &cap in &[64usize, 1024, 174_784, 262_144, 1_048_576, max_safe_full] {
+            assert_eq!(cap % 64, 0);
+            let v_base = NKV * cap * HD;
+            assert!(v_base + NKV * cap * HD <= u32::MAX as usize, "slot local u32 overflow at cap={cap}");
+            for slot_idx in 0..12usize {
+                for kvb in [1usize, 2] {
+                    let byte_off = slot_idx * 2 * NKV * cap * HD * kvb;
+                    assert_eq!(byte_off % 256, 0, "Metal buffer offset must be 256B-aligned");
+                }
+            }
+        }
     }
 }

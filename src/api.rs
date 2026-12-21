@@ -168,6 +168,7 @@ pub struct Snapshot {
     hb_started: usize,
     whiteboard_swaps: usize,
     graceful_finishes: usize,
+    nope_recalled: Vec<(usize, usize)>,
 }
 
 impl Snapshot {
@@ -384,8 +385,7 @@ fn read_ring(eng: &Engine, slots: &[usize], p0: usize, n: usize) -> Vec<u8> {
     let mut out = vec![0u8; slots.len() * 2 * NKV * n * row];
     let mut o = 0;
     for &slot in slots {
-        let (kb, _, cap) = eng.kv_slot(slot);
-        let (kb, cap) = (kb as usize, cap as usize);
+        let (kb, _, cap) = eng.kv_slot_usize(slot);
         for kvg in 0..2 * NKV {
             for i in 0..n {
                 let s = (kb + (kvg * cap + (p0 + i) % cap) * HD) * eng.kvb;
@@ -405,8 +405,7 @@ fn write_ring(eng: &Engine, slots: &[usize], p0: usize, n: usize, rows: &[u8]) {
     let base = buf.contents().as_ptr() as *mut u8;
     let mut o = 0;
     for &slot in slots {
-        let (kb, _, cap) = eng.kv_slot(slot);
-        let (kb, cap) = (kb as usize, cap as usize);
+        let (kb, _, cap) = eng.kv_slot_usize(slot);
         for kvg in 0..2 * NKV {
             for i in 0..n {
                 let d = (kb + (kvg * cap + (p0 + i) % cap) * HD) * eng.kvb;
@@ -430,7 +429,7 @@ fn move_full_rows(eng: &Engine, slots: &[usize], src: usize, dst: usize, n: usiz
     let blocks: Vec<usize> = slots
         .iter()
         .flat_map(|&s| {
-            let kb = eng.kv_slot(s).0 as usize;
+            let kb = eng.kv_slot_usize(s).0;
             (0..2 * NKV).map(move |kvg| (kb + kvg * cap * HD) * eng.kvb)
         })
         .collect();
@@ -493,6 +492,8 @@ fn copy_seq(eng: &Engine, src: &SeqState, dst: &SeqState, pos: usize, b: &Protoc
     };
     copy(&src.cs, 0, &dst.cs, 0, dst.cs.length());
     copy(&src.toks, 0, &dst.toks, 0, dst.toks.length());
+    copy(&src.nope_bias, 0, &dst.nope_bias, 0, dst.nope_bias.length());
+    *dst.nope_l2.borrow_mut() = src.nope_l2.borrow().clone();
     let (from, to) = (src.kv_swa.borrow(), dst.kv_swa.borrow());
     copy(&from, 0, &to, 0, to.length());
     let row = HD * eng.kvb;
@@ -570,7 +571,8 @@ fn decode_many(
     }
     let greedy = s.temp <= 0.0;
     let steered = think.is_some();
-    let depth = if greedy && !steered && json_vocab.is_none() { 2 } else { 1 };
+    let nope_bias_active = seqs.iter().any(|st| st.has_nope_think_bias());
+    let depth = if greedy && !steered && json_vocab.is_none() && !nope_bias_active { 2 } else { 1 };
     let softcap = eng.effective_decode_softcap();
     let no_draft = DraftProposal { tokens: Vec::new(), dists: None };
     let mut out: Vec<ManyOut> = starts.iter().map(|&(_, a, _)| ManyOut { toks: vec![a], fed: 0, steps: 0 }).collect();
@@ -580,7 +582,7 @@ fn decode_many(
     // the anchor is emitted first, as `generate` emits it
     let mut done: Vec<bool> = starts.iter().enumerate().map(|(b, &(_, a, m))| !keep(b, a) || m <= 1).collect();
     for (st, &(p0, a, _)) in seqs.iter().zip(starts) {
-        st.set_tokens(p0, &[a]);
+        st.set_tokens_raw(p0, &[a]);
     }
     let next_rows = |done: &[bool], queued: &[usize], pos: &[usize]| -> Vec<(usize, usize)> {
         (0..n).filter(|&b| !done[b] && queued[b] < starts[b].2).map(|b| (b, pos[b])).collect()
@@ -622,6 +624,18 @@ fn decode_many(
             if rows.is_empty() {
                 break;
             }
+            if rows.iter().any(|&(b, p)| p + 2 > seqs[b].full_cap.get()) {
+                // Drain in-flight unretained CBs before growing any sequence's KV cache.
+                ahead = None;
+                if !inflight.is_empty() {
+                    break;
+                }
+                for &(b, p) in &rows {
+                    let need = p + 2;
+                    assert!(need <= eng.max_ctx, "decode_many: sequence {b} context full at {p} of {}", eng.max_ctx);
+                    eng.reserve_seq(seqs[b], (need + 64).min(eng.max_ctx), true);
+                }
+            }
             let sc = scales(&think, &rows);
             let cb = match ahead.take() {
                 Some((r, asc, cb)) if r == rows && asc == sc => cb,
@@ -637,7 +651,7 @@ fn decode_many(
         let Some((rows, cb)) = inflight.pop_front() else { break };
         if steered {
             let next = next_rows(&done, &queued, &pos);
-            if !next.is_empty() {
+            if !next.is_empty() && next.iter().all(|&(b, p)| p + 2 <= seqs[b].full_cap.get()) {
                 let sc = scales(&think, &next);
                 let cb = encode(&next, sc);
                 ahead = Some((next, sc, cb));
@@ -647,6 +661,7 @@ fn decode_many(
         // one step in flight (sampled, steered, or json-masked), so the block's top-64 rows are still this step's
         let top = if greedy && !steered && json_vocab.is_none() { Vec::new() } else { eng.read_verify_topk(rows.len()) };
         for (a, &(b, p)) in rows.iter().enumerate() {
+            seqs[b].sync_nope_think_bias_range(p, 1);
             out[b].fed += 1;
             out[b].steps += 1;
             // a step encoded before this sequence's stop was seen: it fed the stop token, its prediction is discarded
@@ -660,7 +675,7 @@ fn decode_many(
                     let v = json_vocab.expect("checked");
                     masked_row = json_fsms[b].mask_topk(v, &top[a]);
                     let t = crate::spec::greedy_best_token(&masked_row);
-                    seqs[b].set_tokens(p + 1, &[t]);
+                    seqs[b].set_tokens_raw(p + 1, &[t]);
                     t
                 } else {
                     seqs[b].token_at(p + 1)
@@ -677,7 +692,7 @@ fn decode_many(
                 let o = verify_draft_topk_with_policy_masked(
                     rows1, &no_draft, s.temp, s.top_p, s.top_k, softcap, AcceptPolicy::exact(), 0, &mut rngs[b],
                 );
-                seqs[b].set_tokens(p + 1, &[o.next_token]);
+                seqs[b].set_tokens_raw(p + 1, &[o.next_token]);
                 o.next_token
             };
             if let Some(v) = json_vocab {
@@ -780,11 +795,31 @@ impl Inkling {
             return Err(format!("model not found: {}", cfg.model));
         }
         let ctx = cfg.ctx.max(EXT).div_ceil(64) * 64;
-        let eng = Engine::load_with_passes(&cfg.model, ctx, false, Some(5));
-        // Pin the K/V buffers at their final size: the sliding-window rings so `snapshot`/`restore` always copy the
-        // same layout, the full-attention rows so no feed ever regrows them. A regrow allocates a new buffer and
-        // copies every position before it (~48 KB each): 3.3 GB at 68K, on every paste that crosses the capacity.
-        eng.reserve(eng.max_ctx, false);
+        // Per-slot 64-bit Metal buffer binding supports up to 2,097,088 tokens (> native 1,048,576 1M context).
+        const MAX_DENSE_SLOT_CTX: usize = ((u32::MAX as usize) / (2 * NKV * HD) / 64) * 64; // 2,097,088
+        if ctx > MAX_DENSE_SLOT_CTX {
+            return Err(format!(
+                "requested ctx {ctx} exceeds per-slot 32-bit dense KV limit ({MAX_DENSE_SLOT_CTX})"
+            ));
+        }
+        let base_loops: usize = cfg
+            .policy
+            .split('+')
+            .next()
+            .unwrap_or("4L")
+            .trim()
+            .trim_end_matches('L')
+            .parse()
+            .unwrap_or(5)
+            .clamp(1, 5);
+        // For native >768K contexts, size max_passes to the requested policy depth (min 3) so 3L allocates 8 full slots
+        // (32 KiB/tok -> 32 GiB at literal 1M, fitting inside Apple Silicon Metal maxBufferLength) instead of 12 slots.
+        let max_passes = if ctx > 786_432 { base_loops.clamp(3, 5) } else { 5 };
+        let eng = Engine::load_with_passes(&cfg.model, ctx, false, Some(max_passes));
+        // Pin sliding-window rings at `EXT` so `snapshot`/`restore`/`splice` always see the same SWA ring layout,
+        // while keeping `kv_full` lazy-growing via `reserve(need, true)` so large `ctx` allocates only the
+        // positions actually consumed.
+        eng.reserve(EXT, false);
         let tk = Tokenizer::load(&eng.g);
         let json_vocab = JsonVocab::from_tokenizer(&tk).map(std::sync::Arc::new);
         let ds = match &cfg.dspark {
@@ -929,10 +964,22 @@ impl Inkling {
         }
         // Auto-enable lossless DSpark whenever a drafter is loaded unless explicitly opted out (`+no_dspark`).
         let want_ds = !explicit_no_ds && (explicit_ds || self.ds.is_some());
+        let mut spec_k_opt: Option<usize> = None;
+        for &f in flags {
+            if let Some(rest) = f.strip_prefix("spec_k:") {
+                let k: usize = rest
+                    .parse()
+                    .map_err(|_| format!("invalid spec_k value `{rest}` (expected 0..={})", dspark::DS_MAX_SPEC))?;
+                if k > dspark::DS_MAX_SPEC {
+                    return Err(format!("spec_k:{k} exceeds max {}", dspark::DS_MAX_SPEC));
+                }
+                spec_k_opt = Some(k);
+            }
+        }
         let mut unknown = Vec::new();
         for &f in flags {
             let engine_flag = matches!(f, "dnq4" | "full" | "full_safe" | "ws5p" | "ws5p_safe" | "dspark" | "no_dspark" | "loopcd" | "loopcd_adapt" | "dyn_think" | "coda" | "l17_ctrl")
-                || ["dyn_think:", "coda:", "loopcd:", "loopcd_adapt:", "l17_ctrl:"].iter().any(|p| f.starts_with(p));
+                || ["dyn_think:", "coda:", "loopcd:", "loopcd_adapt:", "l17_ctrl:", "spec_k:"].iter().any(|p| f.starts_with(p));
             if engine_flag {
                 applied(f);
             } else {
@@ -942,6 +989,9 @@ impl Inkling {
         if !unknown.is_empty() {
             return Err(format!("unknown or retired policy flag(s): {}", unknown.join(", ")));
         }
+        if !want_ds && spec_k_opt.is_some_and(|k| k > 0) {
+            return Err("contradictory policy flags: +spec_k:<N> requires an active DSpark drafter".into());
+        }
         info.ignored = Vec::new();
         info.dspark = want_ds;
         self.use_dspark = want_ds;
@@ -950,6 +1000,7 @@ impl Inkling {
         if self.l17.is_some() && !want_ds {
             return Err("l17_ctrl needs +dspark (its events come from generate_spec_dense_varloop)".into());
         }
+        self.spec_k = spec_k_opt.unwrap_or(0);
         self.eng.enable_l17_probe(self.l17.is_some());
         self.base_loops = info.loops;
         self.base_lc = self.eng.loopcd_cfg();
@@ -1076,7 +1127,7 @@ impl Inkling {
         if ctx > self.eng.max_ctx {
             return Err(format!("new_session: {ctx} positions > the engine's {}", self.eng.max_ctx));
         }
-        let seq = self.new_seq(ctx);
+        let seq = self.new_seq(EXT);
         let ds = self.ds.as_ref().map(|d| d.new_seq(&self.eng));
         let id = self.parked.len();
         self.parked.push(Some(Parked { sess: Sess::new(id, ctx, self.base_loops), seq, ds }));
@@ -1110,7 +1161,7 @@ impl Inkling {
             return Err(format!("fork_session: {ctx} positions < session {}'s {pos}", from.0));
         }
         let t0 = Instant::now();
-        let seq = self.new_seq(ctx);
+        let seq = self.new_seq(pos.max(EXT));
         let mut ds = self.ds.as_ref().map(|d| d.new_seq(&self.eng));
         let alloc_ms = t0.elapsed().as_secs_f64() * 1e3;
         let src = self.seq_of(from.0);
@@ -1134,6 +1185,7 @@ impl Inkling {
         b.endEncoding();
         cb.commit();
         crate::metal::wait_ok(&cb, "fork_session");
+        seq.truncate_nope_think_bias(pos);
         let copy_ms = t1.elapsed().as_secs_f64() * 1e3;
         let t2 = Instant::now();
         let s = self.sess(from.0).expect("checked above");
@@ -1361,6 +1413,11 @@ impl Inkling {
             return Err(format!("step_many: the multi-sequence verify does not run with {f} on"));
         }
         self.eng.ensure_batch(64);
+        // Reserve initial headroom per sequence; `decode_many` grows `kv_full` lazily while GPU is idle.
+        for (&(id, _), &(p0, _, _)) in jobs.iter().zip(&starts) {
+            let need = (p0 + 64).min(self.eng.max_ctx);
+            self.eng.reserve_seq(self.seq_of(id.0), need, true);
+        }
         let ts_cfg = self.eng.think_steer_cfg.get();
         let steered = dspark::think_steer_on(&ts_cfg);
         let mut thinks: Vec<DynThink> = jobs
@@ -1513,6 +1570,9 @@ impl Inkling {
         }
         let ts_cfg = self.eng.think_steer_cfg.get();
         let mut taken: Vec<Parked> = riders.iter().map(|r| self.parked[r.0 .0].take().expect("a parked rider")).collect();
+        for (p, &(p0, _, m)) in taken.iter().zip(&starts) {
+            self.eng.reserve_seq(&p.seq, (p0 + m + 64).min(self.eng.max_ctx), true);
+        }
         let on = std::cell::RefCell::new(on_token);
         let t0 = Instant::now();
         let (main_out, ride_out) = {
@@ -1828,7 +1888,8 @@ impl Inkling {
                     kv_share::willneed(&blk.full_kv[o..o + r.len() * HD]);
                 }
             }
-            self.eng.reserve(pos + r.len() + 64, true);
+            assert!(pos + r.len() <= self.eng.max_ctx, "context full ({} tokens)", self.eng.max_ctx);
+            self.eng.reserve((pos + r.len() + 64).min(self.eng.max_ctx), true);
             self.eng.set_tokens(pos, &blk.toks[r.clone()]);
             kv_share::paste_rows_host(&kv_share::KvHost::of(&self.eng), blk, r.start, r.end, pos, &keep, end_cs);
             if pack < loops {
@@ -1860,7 +1921,8 @@ impl Inkling {
         let end_cs = ranges.last().is_some_and(|(b, r)| !r.is_empty() && keys.tokens(*b).is_ok_and(|t| r.end == t.len()));
         let ranges: Vec<(BlockRef, Range<usize>)> = ranges.iter().filter(|(_, r)| !r.is_empty()).cloned().collect();
         // Once, before planning: the plan's offsets are in the buffers as they are now.
-        self.eng.reserve(p0 + n + 64, true);
+        assert!(p0 + n <= self.eng.max_ctx, "context full ({} tokens)", self.eng.max_ctx);
+        self.eng.reserve((p0 + n + 64).min(self.eng.max_ctx), true);
         laps.lap("reserve");
         let kv = kv_share::KvHost::of(&self.eng);
         // The block slot each engine slot takes, per pack depth 1..=loops.
@@ -1994,9 +2056,15 @@ impl Inkling {
         } else {
             let eng = &self.eng;
             let n = toks.len();
-            eng.reserve(end + 64, p0 > 0);
+            assert!(end <= eng.max_ctx, "context full ({} tokens)", eng.max_ctx);
+            eng.reserve((end + 64).min(eng.max_ctx), true);
             eng.ensure_batch(n.max(64).min(eng.chunk));
-            eng.set_tokens(p0, toks);
+            let own_qcap = eng.l2_recall_active() && !eng.kv8 && eng.hgemm && eng.qcap_buf().is_none() && end >= 4096;
+            let nq_cap = n.min(16);
+            if own_qcap {
+                eng.qcap_alloc_slot0_at(end - nq_cap, nq_cap);
+            }
+            eng.set_tokens_raw(p0, toks);
             let mut off = 0usize;
             while off < n {
                 let take = (n - off).min(eng.chunk);
@@ -2005,7 +2073,12 @@ impl Inkling {
                 eng.encode_prefill(&cb, p0 + off, take, last, last);
                 cb.commit();
                 crate::metal::wait_ok(&cb, "run_prefill_chunk");
+                eng.sync_nope_think_bias_range(p0 + off, take);
                 off += take;
+            }
+            if own_qcap {
+                eng.recall_cold_l2_from_qcap();
+                eng.qcap_free();
             }
             eng.token_at(end)
         };
@@ -2292,7 +2365,7 @@ impl Inkling {
             f
         });
         let eng = &self.eng;
-        eng.reserve(p0 + max + 16, true);
+        eng.reserve((p0 + 16).min(eng.max_ctx), true);
         let greedy = s.temp <= 0.0;
         let mut out = vec![anchor];
         let mut pos = p0;
@@ -2300,6 +2373,7 @@ impl Inkling {
         let mut steps = 0usize;
         if on_token(anchor) && out.len() < max {
             loop {
+                eng.reserve((pos + 16).min(eng.max_ctx), true);
                 eng.set_tokens(pos, &[cur]);
                 let need_full_logits = !greedy || jfsm.as_ref().is_some_and(|f| f.is_active());
                 let cb = eng.step(pos, true, !need_full_logits);
@@ -2365,6 +2439,7 @@ impl Inkling {
             hb_started: self.cur.hb_started,
             whiteboard_swaps: self.cur.whiteboard_swaps,
             graceful_finishes: self.cur.graceful_finishes,
+            nope_recalled: self.eng.nope_recalled_ranges(),
         }
     }
 
@@ -2385,6 +2460,8 @@ impl Inkling {
             return Err(format!("sliding-window ring resized since the snapshot ({} -> {swa_len})", s.state.1.len()));
         }
         self.eng.restore(&s.state);
+        self.eng.truncate_nope_think_bias(s.fed);
+        self.eng.restore_nope_recalled_ranges(&s.nope_recalled);
         if let Some(ds) = self.ds.as_mut() {
             if !s.ds_ctx.is_empty() {
                 ds.restore_ctx(&s.ds_ctx);
@@ -2522,11 +2599,13 @@ impl Inkling {
 
         // 2. Move the tail's full-attention K/V before the feed can overwrite its old rows.
         move_full_rows(&self.eng, &full_slots, plan.old(plan.moved_from), plan.moved_from, plan.moved());
+        self.eng.invalidate_far_kpack();
 
         // 3. The state at the base. Passes it had not synced are mirrored up, as `set_loops` does on a raise.
         let synced_b = match base {
             Some(s) => {
                 self.eng.restore(&s.state);
+                self.eng.truncate_nope_think_bias(b_fed);
                 if let Some(ds) = self.ds.as_mut().filter(|_| self.use_dspark) {
                     if !s.ds_ctx.is_empty() {
                         ds.restore_ctx(&s.ds_ctx);

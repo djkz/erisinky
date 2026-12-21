@@ -2424,7 +2424,7 @@ impl<'a> Ride<'a> {
         let n = seqs.len();
         assert!(n == hooks.len() && n == starts.len() && n == rngs.len(), "ride: one hook, start and RNG per rider");
         for (st, &(p0, a, _)) in seqs.iter().zip(starts) {
-            st.set_tokens(p0, &[a]);
+            st.set_tokens_raw(p0, &[a]);
         }
         let (json_vocab, mut json_fsms) = match json_mask {
             Some((v, fsms)) => {
@@ -2528,7 +2528,7 @@ impl<'a> Ride<'a> {
             if let Some(v) = self.json_vocab {
                 self.json_fsms[r].observe_token(v, tok);
             }
-            self.seqs[r].set_tokens(self.pos[r] + 1, &[tok]);
+            self.seqs[r].set_tokens_raw(self.pos[r] + 1, &[tok]);
             self.out[r].push(tok);
             if let Some((cfg, dts)) = self.think.as_mut() {
                 dts[r].observe(cfg, true, tok, low_margin(raw_row));
@@ -2545,6 +2545,7 @@ impl<'a> Ride<'a> {
     /// Commit the last block's rider rows (each its one verified row), beside main's commit.
     fn encode_commit(&mut self, eng: &Engine, e: &Enc) {
         for r in std::mem::take(&mut self.rows) {
+            self.seqs[r].sync_nope_think_bias_range(self.pos[r], 1);
             eng.encode_commit_verify_dense_seq(e, self.seqs[r], self.pos[r], 1);
             self.pos[r] += 1;
             self.fed[r] += 1;
@@ -2638,10 +2639,15 @@ pub fn prefill_dense_append_with_dspark_taps(
     }
     let total = ptoks.len();
     let end = p0 + total;
-    eng.reserve(end + 64, p0 > 0);
+    eng.reserve((end + 64).min(eng.max_ctx), true);
     let chunk_cap = eng.chunk.min(dspark.ctx_chunk_cap);
     eng.ensure_batch(chunk_cap);
-    eng.set_tokens(p0, ptoks);
+    let own_qcap = eng.l2_recall_active() && !eng.kv8 && eng.hgemm && eng.qcap_buf().is_none() && end >= 4096;
+    let nq_cap = total.min(16);
+    if own_qcap {
+        eng.qcap_alloc_slot0_at(end - nq_cap, nq_cap);
+    }
+    eng.set_tokens_raw(p0, ptoks);
     if let Some(h) = dspark.harvest.as_deref_mut() {
         h.depth(p0..end, eng.n_pass_override.get().clamp(1, eng.max_passes));
     }
@@ -2674,6 +2680,7 @@ pub fn prefill_dense_append_with_dspark_taps(
         }
         cb.commit();
         crate::metal::wait_ok(&cb, "dspark_prefill_fused");
+        eng.sync_nope_think_bias_range(p0 + cur, t);
         if let Some(h) = dspark.harvest.as_deref_mut() {
             h.taps(&taps_buf, t, 0..t, p0 + cur);
         }
@@ -2690,6 +2697,10 @@ pub fn prefill_dense_append_with_dspark_taps(
             }
         }
         cur += t;
+    }
+    if own_qcap {
+        eng.recall_cold_l2_from_qcap();
+        eng.qcap_free();
     }
     if !logits_end {
         return None;
@@ -2797,7 +2808,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
     set_ts(&dt, true);
     let mut adapt = AdaptiveK::new(false, temp <= 0.0);
     let mut batch = Vec::with_capacity(DS_MAX_SPEC + 1);
-    eng.reserve(p0 + max_new_toks + 16, true);
+    eng.reserve((p0 + DS_MAX_SPEC + 16).min(eng.max_ctx), true);
     eng.ensure_batch(64);
     eng.ensure_verify_buf();
 
@@ -2811,7 +2822,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
     };
 
     // Initial step: ONE fused command buffer for initial draft + GPU token handoff + first verify!
-    let rem0 = max_new_toks - out.len();
+    let rem0 = (max_new_toks - out.len()).min(eng.max_ctx.saturating_sub(p0).saturating_sub(1));
     let max_k0 = if auto_k { DS_MAX_SPEC } else { fixed_k };
     let (mut cur_prop, mut cur_used_sam, mut cur_top64, mut cur_ver_ms) = if let Some(prop) = try_sam(&sam, max_k0, rem0) {
         stats.sam_hits += 1;
@@ -2821,7 +2832,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
         let (top64, v_ms) = match ride.as_deref_mut() {
             None => eng.verify_tokens_dense(p0, &batch, true),
             Some(r) => {
-                eng.set_tokens(p0, &batch);
+                eng.set_tokens_raw(p0, &batch);
                 let cb = eng.gpu.cmd();
                 let e = Enc::new(&cb);
                 r.encode_verify(eng, &e, p0, batch.len());
@@ -3054,9 +3065,12 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
         let (next_sam_prop, next_gpu_k, enter_k0) = if stop {
             (None, None, false)
         } else {
-            let rem_next = max_new_toks - out.len();
+            let rem_next = (max_new_toks - out.len()).min(eng.max_ctx.saturating_sub(next_p0).saturating_sub(1));
             let max_k = if auto_k { DS_MAX_SPEC } else { fixed_k };
-            if let Some(prop) = try_sam(&sam, max_k, rem_next) {
+            if rem_next == 0 {
+                stop = true;
+                (None, None, false)
+            } else if let Some(prop) = try_sam(&sam, max_k, rem_next) {
                 stats.sam_hits += 1;
                 (Some(prop), None, false)
             } else if auto_k {
@@ -3077,15 +3091,18 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
         };
 
         // ONE SINGLE SYNC PER STEP: fuse commit_verify_dense + DSpark ingest + (next draft + GPU tok handoff) + NEXT verify!
+        let next_extra = next_sam_prop.as_ref().map(|p| p.tokens.len() + 1).or_else(|| next_gpu_k.map(|nk| nk + 1)).unwrap_or(0);
+        eng.reserve((next_p0 + next_extra + 16).min(eng.max_ctx), true);
         if let Some(ref prop) = next_sam_prop {
             batch.clear();
             batch.push(next_anchor);
             batch.extend_from_slice(&prop.tokens);
-            eng.set_tokens(next_p0, &batch);
+            eng.set_tokens_raw(next_p0, &batch);
         }
         if let Some(h) = dspark.harvest.as_deref_mut() {
             h.rows(p0, &cur_top64[..emit_count], eng.effective_decode_softcap(), eng.n_pass_override.get().clamp(1, eng.max_passes));
         }
+        eng.sync_nope_think_bias_range(p0, emit_count);
         let cb = eng.gpu.cmd();
         let e = Enc::new(&cb);
         eng.encode_commit_verify_dense(&e, p0, emit_count);
@@ -3135,8 +3152,12 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
             let eff_k = top_k.clamp(1, 64);
             let mut sam_hit: Option<DraftProposal> = None;
             let mut k0_pending_none = false;
-            let limit = K0_PROBE.min(max_new_toks - out.len());
+            let limit = K0_PROBE.min(max_new_toks - out.len()).min(eng.max_ctx.saturating_sub(k0_p0));
+            if limit > 0 {
+                eng.reserve((k0_p0 + limit + 16).min(eng.max_ctx), true);
+            }
             if temp <= 0.0 && limit > 0 {
+                let k0_pipe = !eng.has_nope_think_bias();
                 let mut inflight: std::collections::VecDeque<(usize, crate::metal::CmdBuf)> = std::collections::VecDeque::new();
                 eng.set_tokens(p0, &[anchor_tok]);
                 let cb_first = eng.gpu.cmd();
@@ -3146,7 +3167,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                 let mut submitted = 1usize;
                 let mut want_drain = false;
                 while let Some((pos_i, cbi)) = inflight.pop_front() {
-                    if !want_drain && submitted < limit {
+                    if k0_pipe && !want_drain && submitted < limit {
                         let pos_n = k0_p0 + submitted;
                         let cbn = eng.gpu.cmd();
                         eng.encode_step_with_taps(&cbn, pos_n, true, true, Some((&dspark.taps_k0, submitted, 64)));
@@ -3176,6 +3197,15 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                         want_drain = true;
                     } else if !want_drain && try_sam(&sam, DS_MAX_SPEC, max_new_toks - out.len()).is_some() {
                         want_drain = true;
+                    }
+                    if !k0_pipe && !want_drain && submitted < limit {
+                        eng.sync_nope_think_bias_range(p0, 1);
+                        let pos_n = k0_p0 + submitted;
+                        let cbn = eng.gpu.cmd();
+                        eng.encode_step_with_taps(&cbn, pos_n, true, true, Some((&dspark.taps_k0, submitted, 64)));
+                        cbn.commit();
+                        inflight.push_back((pos_n, cbn));
+                        submitted += 1;
                     }
                 }
                 if !stop {
@@ -3216,8 +3246,9 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
             }
             stats.end_pos = p0;
             stats.pending_tok = if k0_pending_none { None } else { Some(anchor_tok) };
-            let probe_k = if !stop && sam_hit.is_none() {
-                Some(1usize.min(max_new_toks - out.len()))
+            let probe_rem = (max_new_toks - out.len()).min(eng.max_ctx.saturating_sub(p0).saturating_sub(1));
+            let probe_k = if !stop && sam_hit.is_none() && probe_rem > 0 {
+                Some(1usize.min(probe_rem))
             } else {
                 None
             };
@@ -3225,7 +3256,7 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                 batch.clear();
                 batch.push(anchor_tok);
                 batch.extend_from_slice(&prop.tokens);
-                eng.set_tokens(p0, &batch);
+                eng.set_tokens_raw(p0, &batch);
             }
             if k0_len > 0 || sam_hit.is_some() || probe_k.is_some() {
                 let k0_buf = dspark.taps_k0.clone();
@@ -3270,7 +3301,10 @@ pub fn generate_spec_dense_varloop<F: FnMut(u32) -> bool>(
                     cur_used_sam = false;
                 } else {
                     stats.ingest_ms += ms_i;
+                    stop = true;
                 }
+            } else {
+                stop = true;
             }
             if stop { break; }
         } else if let Some(prop) = next_sam_prop {
@@ -4717,7 +4751,7 @@ pub fn generate_multiseq_spec(
             cand.clear();
             cand.push(next[si]);
             cand.extend_from_slice(&proposals[a].tokens[..k]);
-            seqs[si].set_tokens(pos[si], &cand);
+            seqs[si].set_tokens_raw(pos[si], &cand);
         }
         let jobs: Vec<(&crate::engine::SeqState, usize, usize)> = active.iter().map(|&si| (&seqs[si], pos[si], w)).collect();
         let cb = eng.gpu.cmd();
@@ -4762,6 +4796,7 @@ pub fn generate_multiseq_spec(
             if hit_eos || out[si].len() >= max_new { continue; }
             // rows committed: the anchor and the accepted drafts; the bonus token is the next anchor
             let n_commit = emitted;
+            seqs[si].sync_nope_think_bias_range(pos[si], n_commit);
             commits.push((si, pos[si], n_commit));
             for j in 0..n_commit { ingest.push((a * w + j, si, pos[si] + j)); }
             frnn.push((a * w + n_commit - 1, si));
@@ -4822,7 +4857,8 @@ fn generate_multiseq_plain(
     assert!(b_len == starts.len() && (1..=8).contains(&b_len), "multi-sequence dense verify holds 8 rows: {b_len}");
     eng.ensure_batch(64);
     let greedy = temp <= 0.0;
-    let depth = if greedy { 2 } else { 1 };
+    let nope_bias_active = seqs.iter().any(|st| st.has_nope_think_bias());
+    let depth = if greedy && !nope_bias_active { 2 } else { 1 };
     let softcap = eng.effective_decode_softcap();
     let mut ver_rngs: Vec<u64> = (0..b_len)
         .map(|b| seed.wrapping_add((b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ 0xA076_1D64_78BD_642F)
@@ -4833,7 +4869,7 @@ fn generate_multiseq_plain(
     let mut pos: Vec<usize> = starts.iter().map(|s| s.0).collect();
     let mut queued: Vec<usize> = vec![1; b_len];
     let mut done: Vec<bool> = (0..b_len).map(|b| max_new <= 1 || (stop_on_eos && out[b][0] == eos)).collect();
-    for b in 0..b_len { seqs[b].set_tokens(pos[b], &[out[b][0]]); }
+    for b in 0..b_len { seqs[b].set_tokens_raw(pos[b], &[out[b][0]]); }
     let mut stats = BatchSpecStats { batch_size: b_len, spec_k: 0, gen_tokens: b_len, ..Default::default() };
 
     let t_gen = Instant::now();
@@ -4863,13 +4899,14 @@ fn generate_multiseq_plain(
         // sampled: one step in flight, so the block's top-64 rows are still this step's
         let top = if greedy { Vec::new() } else { eng.read_verify_topk(rows.len()) };
         for (a, &(b, p)) in rows.iter().enumerate() {
+            seqs[b].sync_nope_think_bias_range(p, 1);
             // a step encoded before the sequence's end of stream was seen
             if done[b] { continue; }
             let tok = if greedy {
                 seqs[b].token_at(p + 1)
             } else {
                 let o = verify_draft_topk_with_policy_masked(&top[a..a + 1], &no_draft, temp, top_p, top_k, softcap, AcceptPolicy::exact(), 0, &mut ver_rngs[b]);
-                seqs[b].set_tokens(p + 1, &[o.next_token]);
+                seqs[b].set_tokens_raw(p + 1, &[o.next_token]);
                 o.next_token
             };
             out[b].push(tok);
@@ -4994,7 +5031,7 @@ mod tests {
         if ptoks.is_empty() { return None; }
         let total = ptoks.len();
         let end = p0 + total;
-        eng.reserve(end + 64, p0 > 0);
+        eng.reserve((end + 64).min(eng.max_ctx), true);
         let chunk_cap = eng.chunk.min(dspark.ctx_chunk_cap);
         eng.ensure_batch(chunk_cap);
         eng.set_tokens(p0, ptoks);

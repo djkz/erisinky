@@ -16,8 +16,8 @@ const USAGE: &str = "inkling - a hand-fused Metal inference engine for Thinking 
 usage: inkling <command> [options]
 
 commands:
-  chat              interactive multi-turn chat (--fast ON by default; use --slow for exact baseline)
-  run -p TEXT       one prompt, streamed (--fast ON by default; use --slow for exact baseline)
+  chat              interactive multi-turn chat (4L+ws5p+DSpark+LoopCD+L17-Coda+NoPE-L2 ON by default)
+  run -p TEXT       one prompt, streamed (4L+ws5p+DSpark+LoopCD+L17-Coda+NoPE-L2 ON by default)
   download          pre-download Inkling-2-Mini-Q4_K_M.gguf (16.3 GiB) & mtp.safetensors (606 MiB) into ~/.inkling/models/
   multistream       run 7-channel Multi-Stream inference with an .imsa adapter (-a PATH -p TEXT)
   serve             launch interactive 7-channel Multi-Stream WebUI (--adapter PATH --port 8765)
@@ -50,8 +50,7 @@ models (auto-downloaded on first run into ~/.inkling/models/ or $INKLING_MODELS_
 
 options:
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
-  --fast            flagship faster interp'd preset (DEFAULT ON for chat/run): DSpark + --turbo ws3p + L17-Coda 5.0
-  --slow            disable --fast and run the unmodified exact lossless reference baseline
+  --fast            flagship 4L preset (DEFAULT ON for chat/run): 4L + ws5p + DSpark + LoopCD-Hidden 0.25 + L17-Coda 5.0 + NoPE L1/L2 + MoLA L5 Recall
   --spec            enable lossless DSpark + SAM speculative decoding (default models/mtp.safetensors)
   --dspark PATH     path to DSpark mtp.safetensors drafter (implies --spec)
   --spec-k N        speculative draft tokens per step: 0 = M5 Pro cost-aware auto (default), 1..=7 = fixed
@@ -170,7 +169,6 @@ fn parse() -> (String, Opts) {
             "--kv-bits" => o.kv_bits = v().parse().expect("kv-bits"),
             "--topk-pages" => o.topk_pages = v().parse().expect("topk-pages"),
             "--fast" => { o.fast = true; o.fast_explicit = true; }
-            "--slow" => { o.fast = false; o.fast_explicit = false; }
             "--dspark" => { o.dspark = v(); o.dspark_on = true; o.dspark_set = true; o.spec_explicit = true; }
             "--spec" => { o.dspark_on = true; o.spec_explicit = true; }
             "--no-spec" => { o.dspark_on = false; o.spec_explicit = true; o.no_spec = true; }
@@ -508,9 +506,18 @@ fn apply_fast_defaults(o: &mut Opts) {
     }
     if !o.spec_explicit {
         o.dspark_on = true;
-        // Lossless default: do not silently turn on retired lossy Q4 down-proj (`ws3p`).
-        if o.turbo.is_empty() {
-            o.turbo = "ws5p".to_string();
+    }
+    if o.turbo.is_empty() && !o.ws5p {
+        o.ws5p = true;
+    }
+    if !o.n_pass_set {
+        o.n_pass = 4;
+        o.n_pass_set = true;
+    }
+    if o.loop_cd == "off" && !std::env::args().any(|a| a == "--loop-cd") {
+        o.loop_cd = "hidden".to_string();
+        if !std::env::args().any(|a| a == "--loop-cd-omega") {
+            o.loop_cd_omega = 0.25;
         }
     }
     if !o.think_compress_set {
@@ -573,8 +580,13 @@ fn ensure_dspark_if_enabled(o: &mut Opts) {
     }
 }
 
+fn load_engine(o: &Opts) -> Engine {
+    let passes = if o.ctx > 786_432 { Some(o.n_pass.clamp(3, 5)) } else { None };
+    Engine::load_with_passes(&o.model, o.ctx, engine::KV8.load(std::sync::atomic::Ordering::Relaxed), passes)
+}
+
 fn run(o: &Opts) {
-    let eng = Engine::load(&o.model, o.ctx);
+    let eng = load_engine(o);
     let mut loaded_ad: Option<persona::PersonaAdapter> = None;
     let mut force_no_dspark = false;
     if o.adapter_set {
@@ -786,14 +798,14 @@ fn chat(o: &Opts) {
 /// `--n-pass N` and `--ws5p` (bench, bench-multiseq): the loop count, and the production per-pass expert pruning
 /// (`api::preset_ws5p`; below 3 loops its safe preset, as the policy's `apply_loops` does). Returns the tag (`4L+ws5p`).
 fn apply_depth_opts(o: &Opts, eng: &Engine) -> String {
-    if std::env::args().any(|a| a == "--n-pass") { eng.set_loops(o.n_pass); }
+    if o.n_pass_set { eng.set_loops(o.n_pass); }
     let loops = eng.n_pass_override.get();
     if o.ws5p { eng.per_pass_moe.set(Some(inkling::api::preset_ws5p(loops >= 3))); }
     format!("{loops}L{}", if o.ws5p { "+ws5p" } else { "" })
 }
 
 fn bench(o: &Opts) {
-    let eng = Engine::load(&o.model, o.ctx);
+    let eng = load_engine(o);
     let lcd_tag = apply_loopcd_opts(o, &eng);
     if let Ok(v) = std::env::var("INK_SKIP") { eng.skip.set(v.parse().unwrap()); }
     let tk = Tokenizer::load(&eng.g);
@@ -1406,7 +1418,7 @@ fn main() {
             offload::run_bench_offload(&eng, &o.policy, o.max_mem);
         }
         "kv-probe" => {
-            let eng = Engine::load(&o.model, o.ctx);
+            let eng = load_engine(&o);
             let tk = Tokenizer::load(&eng.g);
             let d = if o.n_set { o.n } else { 24 };
             kv_probe::run_kv_probe(&eng, &tk, &o.prompt, d, &o.subtest);

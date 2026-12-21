@@ -441,7 +441,7 @@ pub fn verify_tree_topk_with_policy(
                 } else {
                     (q_d / p_d).min(1.0)
                 };
-                next_u01(rng_state) <= accept_prob
+                let u = next_u01(rng_state); accept_prob > 0.0 && u < accept_prob
             } else {
                 should_accept_relaxed(&q_cur, q_d, p_d, policy, rng_state)
             };
@@ -695,7 +695,7 @@ pub fn verify_draft_topk_with_policy_masked(
             } else {
                 (q_d / p_d).min(1.0)
             };
-            next_u01(rng_state) <= accept_prob
+            let u = next_u01(rng_state); accept_prob > 0.0 && u < accept_prob
         } else {
             should_accept_relaxed(&q, q_d, p_d, policy, rng_state)
         };
@@ -812,7 +812,7 @@ pub fn verify_draft_topk_with_policy_json(
             } else {
                 (q_d / p_d).min(1.0)
             };
-            next_u01(rng_state) <= accept_prob
+            let u = next_u01(rng_state); accept_prob > 0.0 && u < accept_prob
         } else {
             should_accept_relaxed(&q, q_d, p_d, policy, rng_state)
         };

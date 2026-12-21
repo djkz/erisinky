@@ -944,7 +944,7 @@ fn backup_kv_full(eng: &Engine, full_slots: &[FullSlotInfo], n: usize) -> KvFull
     let kv_buf = eng.kv_full.borrow();
     let src_base = kv_buf.contents().as_ptr() as *const u16;
     for s in full_slots {
-        let (kb, vb, cap) = eng.kv_slot(s.slot);
+        let (kb, vb, cap) = eng.kv_slot_usize(s.slot);
         let cap = cap as usize;
         for (kv, base_off) in [(0usize, kb as usize), (1usize, vb as usize)] {
             for g in 0..NKV {
@@ -967,7 +967,7 @@ fn restore_kv_full_all(eng: &Engine, full_slots: &[FullSlotInfo], bak: &KvFullBa
     let kv_buf = eng.kv_full.borrow();
     let dst_base = kv_buf.contents().as_ptr() as *mut u16;
     for s in full_slots {
-        let (kb, vb, cap) = eng.kv_slot(s.slot);
+        let (kb, vb, cap) = eng.kv_slot_usize(s.slot);
         let cap = cap as usize;
         for (kv, base_off) in [(0usize, kb as usize), (1usize, vb as usize)] {
             for g in 0..NKV {
@@ -992,7 +992,7 @@ fn restore_kv_full_head(
     g: usize,
     rows: usize,
 ) {
-    let (kb, vb, cap) = eng.kv_slot(slot_info.slot);
+    let (kb, vb, cap) = eng.kv_slot_usize(slot_info.slot);
     let cap = cap as usize;
     let kv_buf = eng.kv_full.borrow();
     let dst_base = kv_buf.contents().as_ptr() as *mut u16;
@@ -1332,7 +1332,7 @@ fn fill_head_far_const(
     k_vec: &[u16; HD],
     v_vec: &[u16; HD],
 ) {
-    let (kb, vb, cap) = eng.kv_slot(slot_info.slot);
+    let (kb, vb, cap) = eng.kv_slot_usize(slot_info.slot);
     let cap = cap as usize;
     let kv_buf = eng.kv_full.borrow();
     let base = kv_buf.contents().as_ptr() as *mut u16;
@@ -1957,7 +1957,7 @@ fn apply_full_quant_range(
     let bases: Vec<(usize, usize)> = full_slots
         .iter()
         .map(|s| {
-            let (kb, vb, _) = eng.kv_slot(s.slot);
+            let (kb, vb, _) = eng.kv_slot_usize(s.slot);
             (kb as usize, vb as usize)
         })
         .collect();
@@ -2024,7 +2024,7 @@ fn apply_swa_outer_quant(
     let slot_bases: Vec<(usize, usize, usize)> = swa_slots
         .iter()
         .map(|&s| {
-            let (kb, vb, _) = eng.kv_slot(s);
+            let (kb, vb, _) = eng.kv_slot_usize(s);
             (s, kb as usize, vb as usize)
         })
         .collect();
@@ -2462,7 +2462,7 @@ fn probe_centroid(
     let bases: Vec<(usize, usize)> = full_slots
         .iter()
         .map(|s| {
-            let (kb, vb, _) = eng.kv_slot(s.slot);
+            let (kb, vb, _) = eng.kv_slot_usize(s.slot);
             (kb as usize, vb as usize)
         })
         .collect();

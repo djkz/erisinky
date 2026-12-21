@@ -581,6 +581,7 @@ struct AttnBArgs {
 };
 kernel void k_attn_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
                      constant AttnBArgs & a [[buffer(5)]],
+                     device const char * NOPE_BIAS [[buffer(13)]],
                      uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     threadgroup half qs[AQT * 3][HD];
     threadgroup half ks[32][HD];
@@ -637,7 +638,12 @@ kernel void k_attn_b(device const uchar * PB [[buffer(1)]], device float * A [[b
                     acc += dot(float4(((threadgroup const half4 *) qs[row])[d4]), float4(((threadgroup const half4 *) ks[j])[d4]));
                 const uint dist = qp - kp;
                 if (dist < EXT) for (int r = 0; r < NREL; r++) acc += rs[row][r] * relb[dist * NREL + r];
-                s = acc - sk[row];
+                if (a.window == 0 && dist >= 1024u) {
+                    const char rnb = NOPE_BIAS[kp];
+                    s = (rnb == -128) ? -INFINITY : (acc + float(rnb) * 0.25f - sk[row]);
+                } else {
+                    s = acc - sk[row];
+                }
             }
             ss[row][j] = s;
         }
@@ -780,6 +786,7 @@ kernel void k_moe_gemm_t(device const uchar * W [[buffer(0)]], device float * A 
 #define FNSG 8
 kernel void k_attn_bt(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
                       constant AttnBArgs & a [[buffer(5)]],
+                      device const char * NOPE_BIAS [[buffer(13)]],
                       uint2 tgp [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float region0[FQ * HD];            // 16 KB: [sq half FQ*HD | ss float FQ*FCK]; reused for O at the end
     threadgroup half sp[FQ * FCK];
@@ -855,6 +862,10 @@ kernel void k_attn_bt(device const uchar * PB [[buffer(1)]], device float * A [[
                         threadgroup const float4 * r4 = (threadgroup const float4 *) rsh[j];
                         v += dot(r4[0], b4[0]) + dot(r4[1], b4[1]) + dot(r4[2], b4[2]) + dot(r4[3], b4[3]);
                     }
+                    if (a.window == 0 && dist >= 1024u) {
+                        const char rnb = NOPE_BIAS[kp];
+                        v = (rnb == -128) ? -INFINITY : (v + float(rnb) * 0.25f);
+                    }
                 }
                 s[ii] = v;
                 m = max(m, v);
@@ -907,6 +918,7 @@ kernel void k_attn_bt(device const uchar * PB [[buffer(1)]], device float * A [[
 #define AG 96
 kernel void k_attn_h(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
                      constant AttnBArgs & a [[buffer(5)]],
+                     device const char * NOPE_BIAS [[buffer(13)]],
                      uint2 tgp [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float ss[AQ * AK];
     threadgroup float G[AQ * AG];
@@ -965,6 +977,10 @@ kernel void k_attn_h(device const uchar * PB [[buffer(1)]], device float * A [[b
         const float ks0 = kv_vscale(kbase + (idx + lane) * HD), ks1 = kv_vscale(kbase + (idx + 32 + lane) * HD);
         const float vs0 = kv_vscale(vbase + (idx + lane) * HD), vs1 = kv_vscale(vbase + (idx + 32 + lane) * HD);
 #endif
+        const char rnb0 = (a.window == 0u) ? NOPE_BIAS[kc + lane] : 0;
+        const char rnb1 = (a.window == 0u) ? NOPE_BIAS[kc + 32 + lane] : 0;
+        const float nb0 = float(rnb0) * 0.25f;
+        const float nb1 = float(rnb1) * 0.25f;
         for (short jj = 0; jj < 4; jj++) {
             const uint j = jj * 8 + sg;
 #ifdef KV8
@@ -972,15 +988,17 @@ kernel void k_attn_h(device const uchar * PB [[buffer(1)]], device float * A [[b
 #else
             float s0 = ss[j * AK + lane], s1 = ss[j * AK + 32 + lane];
 #endif
+            const int d0 = D0 + int(j) - int(lane), d1 = d0 - 32;
             if (fast) {
                 if (bias) { threadgroup const float * gp = G + j * AG + j + gofs; s0 += gp[0]; s1 += gp[-32]; }
             } else {
-                const int d0 = D0 + int(j) - int(lane), d1 = d0 - 32;
                 if (bias && d0 < EXT) s0 += G[j * AG + clamp(d0 - dlo, 0, AG - 1)];
                 if (bias && d1 < EXT) s1 += G[j * AG + clamp(d1 - dlo, 0, AG - 1)];
                 if (!(j < nq && d0 >= 0 && (a.window == 0 || d0 < (int) a.window))) s0 = -INFINITY;
                 if (!(j < nq && d1 >= 0 && (a.window == 0 || d1 < (int) a.window))) s1 = -INFINITY;
             }
+            if (a.window == 0u && d0 >= 1024) s0 = (rnb0 == -128) ? -INFINITY : (s0 + nb0);
+            if (a.window == 0u && d1 >= 1024) s1 = (rnb1 == -128) ? -INFINITY : (s1 + nb1);
             const float m = simd_max(max(M[jj], max(s0, s1)));
             const float ms = exp(M[jj] - m);
             M[jj] = m;

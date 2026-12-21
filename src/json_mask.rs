@@ -13,6 +13,9 @@ use crate::spec::TopKLogits;
 use crate::tokenizer::Tokenizer;
 
 const MAX_NESTING: usize = 32;
+/// Hard ceiling on consecutive structural whitespace bytes outside JSON strings during candidate generation
+/// (supports 11+ levels of 4-space pretty-printed JSON while staying strictly below think-close's 64-byte guard).
+const MAX_STRUCTURAL_WS: u8 = 48;
 
 /// Immutable vocabulary table for fast zero-allocation JSON token validation.
 pub struct JsonVocab {
@@ -119,6 +122,7 @@ pub struct JsonObjectFsm {
     state: JsonState,
     stack: [Container; MAX_NESTING],
     depth: u8,
+    ws_run: u8,
 }
 
 impl Default for JsonObjectFsm {
@@ -134,6 +138,7 @@ impl JsonObjectFsm {
             state: JsonState::ExpectOpenBrace,
             stack: [Container::Object; MAX_NESTING],
             depth: 0,
+            ws_run: 0,
         }
     }
 
@@ -143,6 +148,7 @@ impl JsonObjectFsm {
             state: JsonState::ExpectOpenBrace,
             stack: [Container::Object; MAX_NESTING],
             depth: 0,
+            ws_run: 0,
         }
     }
 
@@ -159,10 +165,8 @@ impl JsonObjectFsm {
     /// Reconstruct active FSM state from trailing session history (e.g. when prefill/reopen opened
     /// `<|content_invoke_tool_json|>` before `generate` began).
     pub fn from_history(vocab: &JsonVocab, hist: &[u32]) -> Self {
-        let scan_start = hist.len().saturating_sub(4096);
-        let tail = &hist[scan_start..];
         let mut open_idx = None;
-        for (i, &t) in tail.iter().enumerate().rev() {
+        for (i, &t) in hist.iter().enumerate().rev() {
             if t == vocab.end_msg_id {
                 return Self::inactive();
             }
@@ -175,7 +179,7 @@ impl JsonObjectFsm {
             return Self::inactive();
         };
         let mut fsm = Self::active_start();
-        for &t in &tail[start + 1..] {
+        for &t in &hist[start + 1..] {
             fsm.observe_token(vocab, t);
             if !fsm.active {
                 break;
@@ -206,7 +210,7 @@ impl JsonObjectFsm {
             _ => return,
         };
         for &b in bytes {
-            if !self.step_byte(b) {
+            if !self.step_byte_inner(b, false) {
                 // Unexpected history/prefill byte: fail safe by deactivating rather than deadlocking.
                 self.active = false;
                 return;
@@ -396,11 +400,24 @@ impl JsonObjectFsm {
         }
     }
 
-    fn finish_value_delim(&mut self, b: u8) -> bool {
+    #[inline]
+    fn accept_structural_ws(&mut self, enforce_cap: bool) -> bool {
+        if enforce_cap && self.ws_run >= MAX_STRUCTURAL_WS {
+            return false;
+        }
+        self.ws_run = self.ws_run.saturating_add(1);
+        true
+    }
+
+    fn finish_value_delim(&mut self, b: u8, enforce_cap: bool) -> bool {
         if Self::is_ws(b) {
+            if !self.accept_structural_ws(enforce_cap) {
+                return false;
+            }
             self.state = JsonState::AfterValue;
             return true;
         }
+        self.ws_run = 0;
         match (self.top_container(), b) {
             (Some(Container::Object), b',') => {
                 self.state = JsonState::ObjectKey;
@@ -416,13 +433,18 @@ impl JsonObjectFsm {
         }
     }
 
-    /// Advance the FSM by one raw byte. Returns `false` if illegal under RFC 8259 JSON object grammar.
+    /// Advance the FSM by one raw byte with candidate structural-whitespace capping enabled.
     pub fn step_byte(&mut self, b: u8) -> bool {
+        self.step_byte_inner(b, true)
+    }
+
+    fn step_byte_inner(&mut self, b: u8, enforce_ws_cap: bool) -> bool {
         match self.state {
             JsonState::ExpectOpenBrace => {
                 if Self::is_ws(b) {
-                    true
+                    self.accept_structural_ws(enforce_ws_cap)
                 } else if b == b'{' {
+                    self.ws_run = 0;
                     if !self.push_container(Container::Object) {
                         return false;
                     }
@@ -434,11 +456,13 @@ impl JsonObjectFsm {
             }
             JsonState::ObjectKeyOrEnd => {
                 if Self::is_ws(b) {
-                    true
+                    self.accept_structural_ws(enforce_ws_cap)
                 } else if b == b'"' {
+                    self.ws_run = 0;
                     self.state = JsonState::InString { is_key: true, utf8_rem: 0 };
                     true
                 } else if b == b'}' {
+                    self.ws_run = 0;
                     self.pop_container(Container::Object)
                 } else {
                     false
@@ -446,8 +470,9 @@ impl JsonObjectFsm {
             }
             JsonState::ObjectKey => {
                 if Self::is_ws(b) {
-                    true
+                    self.accept_structural_ws(enforce_ws_cap)
                 } else if b == b'"' {
+                    self.ws_run = 0;
                     self.state = JsonState::InString { is_key: true, utf8_rem: 0 };
                     true
                 } else {
@@ -456,8 +481,9 @@ impl JsonObjectFsm {
             }
             JsonState::ExpectColon => {
                 if Self::is_ws(b) {
-                    true
+                    self.accept_structural_ws(enforce_ws_cap)
                 } else if b == b':' {
+                    self.ws_run = 0;
                     self.state = JsonState::ExpectValue;
                     true
                 } else {
@@ -466,21 +492,24 @@ impl JsonObjectFsm {
             }
             JsonState::ExpectValue => {
                 if Self::is_ws(b) {
-                    true
+                    self.accept_structural_ws(enforce_ws_cap)
                 } else {
+                    self.ws_run = 0;
                     self.start_value(b)
                 }
             }
             JsonState::ArrayValOrEnd => {
                 if Self::is_ws(b) {
-                    true
+                    self.accept_structural_ws(enforce_ws_cap)
                 } else if b == b']' {
+                    self.ws_run = 0;
                     self.pop_container(Container::Array)
                 } else {
+                    self.ws_run = 0;
                     self.start_value(b)
                 }
             }
-            JsonState::AfterValue => self.finish_value_delim(b),
+            JsonState::AfterValue => self.finish_value_delim(b, enforce_ws_cap),
             JsonState::InString { is_key, utf8_rem } => {
                 if utf8_rem > 0 {
                     if (b & 0xC0) == 0x80 {
@@ -556,7 +585,7 @@ impl JsonObjectFsm {
                     self.state = JsonState::NumExpSign;
                     true
                 }
-                _ => self.finish_value_delim(b),
+                _ => self.finish_value_delim(b, enforce_ws_cap),
             },
             JsonState::NumInt => match b {
                 b'0'..=b'9' => true,
@@ -568,7 +597,7 @@ impl JsonObjectFsm {
                     self.state = JsonState::NumExpSign;
                     true
                 }
-                _ => self.finish_value_delim(b),
+                _ => self.finish_value_delim(b, enforce_ws_cap),
             },
             JsonState::NumFracStart => {
                 if b.is_ascii_digit() {
@@ -584,7 +613,7 @@ impl JsonObjectFsm {
                     self.state = JsonState::NumExpSign;
                     true
                 }
-                _ => self.finish_value_delim(b),
+                _ => self.finish_value_delim(b, enforce_ws_cap),
             },
             JsonState::NumExpSign => match b {
                 b'+' | b'-' => {
@@ -607,7 +636,7 @@ impl JsonObjectFsm {
             }
             JsonState::NumExp => match b {
                 b'0'..=b'9' => true,
-                _ => self.finish_value_delim(b),
+                _ => self.finish_value_delim(b, enforce_ws_cap),
             },
             JsonState::Literal { rem, len, idx } => {
                 if b == rem[idx as usize] {
@@ -753,5 +782,32 @@ mod tests {
         let masked = fsm.mask_topk(&v, &row);
         assert_eq!(masked.k, 1);
         assert_eq!(masked.ids[0], v.end_msg_id, "must force <|end_message|> when top-k is only trailing whitespace");
+    }
+
+    #[test]
+    fn reconstructs_from_history_beyond_4096_tokens_and_caps_structural_ws() {
+        let v = test_vocab();
+        let mut hist = vec![v.tool_json_id, v.byte_to_id[b'{' as usize], v.byte_to_id[b'"' as usize], v.byte_to_id[b'x' as usize], v.byte_to_id[b'"' as usize], v.byte_to_id[b':' as usize], v.byte_to_id[b'"' as usize]];
+        // Simulate a 5,000-token write_file payload inside a JSON string (> 4096 tokens!).
+        hist.extend(std::iter::repeat(v.byte_to_id[b'a' as usize]).take(5000));
+        let mut fsm = JsonObjectFsm::from_history(&v, &hist);
+        assert!(fsm.is_active(), "must remain active past 4096 tokens inside open tool_json");
+        assert!(!fsm.can_accept_token(&v, v.end_msg_id));
+        assert!(fsm.step_byte(b'"'));
+        // Cap consecutive structural whitespace outside strings at MAX_STRUCTURAL_WS.
+        for _ in 0..MAX_STRUCTURAL_WS {
+            assert!(fsm.step_byte(b' '));
+        }
+        assert!(!fsm.can_accept_token(&v, v.byte_to_id[b' ' as usize]), "structural whitespace run past cap must be blocked");
+        assert!(fsm.step_byte(b'}'));
+        assert!(fsm.is_accepting());
+
+        // Committed history replay with > MAX_STRUCTURAL_WS spaces must NOT fail open.
+        let mut hist_ws = vec![v.tool_json_id, v.byte_to_id[b'{' as usize], v.byte_to_id[b'"' as usize], v.byte_to_id[b'k' as usize], v.byte_to_id[b'"' as usize], v.byte_to_id[b':' as usize]];
+        hist_ws.extend(std::iter::repeat(v.byte_to_id[b' ' as usize]).take(60));
+        let fsm_ws = JsonObjectFsm::from_history(&v, &hist_ws);
+        assert!(fsm_ws.is_active(), "committed prefill whitespace must never deactivate FSM");
+        assert!(!fsm_ws.can_accept_token(&v, v.byte_to_id[b' ' as usize]), "further generated whitespace past cap must be blocked");
+        assert!(fsm_ws.can_accept_token(&v, v.byte_to_id[b'1' as usize]), "valid JSON value after whitespace must remain legal");
     }
 }

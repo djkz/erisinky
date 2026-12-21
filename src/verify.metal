@@ -690,6 +690,7 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
                                   device const half * KV [[buffer(3)]],
                                   constant DenseVerifyAttnArgs & a [[buffer(5)]],
                                   device const half * SWA_VER [[buffer(9)]],
+                                  device const char * NOPE_BIAS [[buffer(13)]],
                                   uint3 tgp [[threadgroup_position_in_grid]],
                                   ushort tid [[thread_index_in_threadgroup]],
                                   ushort sg [[simdgroup_index_in_threadgroup]],
@@ -766,15 +767,19 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
         }
     }
 
+    const uint qp_min = a.p0 + t0;
     for (uint jb = j0 + sg * 8u; jb < j1; jb += 32u) {
         const uint j = jb + kk;
         const bool jvalid = j < j1;
         const uint p = first_pos + min(j, j1 - 1u);
+        const char raw_nb = (a.window == 0u && jvalid) ? NOPE_BIAS[p] : 0;
+        const bool l2_cold = (a.window == 0u && jvalid && raw_nb == -128 && qp_min >= 1024u && p <= qp_min - 1024u);
+        if (simd_all(!jvalid || l2_cold)) continue;
         float acc[MAX_T];
         #pragma unroll
         for (uint t = 0u; t < (uint) MAX_T; t++) acc[t] = 0.0f;
 
-        if (jvalid) {
+        if (jvalid && !l2_cold) {
             device const half4 * kr;
             if (a.window > 0u) {
                 kr = (p < a.p0)
@@ -807,6 +812,7 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
             }
         }
 
+        const float nb = (a.window == 0u && jvalid) ? float(raw_nb) * 0.25f : 0.0f;
         float pr[MAX_T];
         float l_prev[MAX_T];
         #pragma unroll
@@ -817,7 +823,10 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
                 float scv = acc[t];
                 scv += simd_shuffle_xor(scv, 1); scv += simd_shuffle_xor(scv, 2);
                 const uint qp_pos = a.p0 + t0 + t;
-                const bool vt = jvalid && (p <= qp_pos) && (a.window == 0u || (qp_pos - p) < a.window);
+                const bool in_range = jvalid && !l2_cold && (p <= qp_pos) && (a.window == 0u || (qp_pos - p) < a.window);
+                const bool row_cold = in_range && a.window == 0u && raw_nb == -128 && (qp_pos - p) >= 1024u;
+                const bool vt = in_range && !row_cold;
+                if (vt && a.window == 0u && (qp_pos - p) >= 1024u) scv += nb;
                 scv = vt ? (scv - t_sink[t]) : SPARSE_NEG_INF;
                 const float blk_mx = simd_max(scv);
                 if (blk_mx > SPARSE_NEG_THR) {
@@ -947,8 +956,8 @@ kernel void k_attn_verify_dense_t(device const uchar * PB [[buffer(1)]], device 
         }
     }
 }
-template [[host_name("k_attn_verify_dense_4")]] kernel void k_attn_verify_dense_t<4>(device const uchar *, device float *, device const half *, constant DenseVerifyAttnArgs &, device const half *, uint3, ushort, ushort, ushort);
-template [[host_name("k_attn_verify_dense_8")]] kernel void k_attn_verify_dense_t<8>(device const uchar *, device float *, device const half *, constant DenseVerifyAttnArgs &, device const half *, uint3, ushort, ushort, ushort);
+template [[host_name("k_attn_verify_dense_4")]] kernel void k_attn_verify_dense_t<4>(device const uchar *, device float *, device const half *, constant DenseVerifyAttnArgs &, device const half *, device const char *, uint3, ushort, ushort, ushort);
+template [[host_name("k_attn_verify_dense_8")]] kernel void k_attn_verify_dense_t<8>(device const uchar *, device float *, device const half *, constant DenseVerifyAttnArgs &, device const half *, device const char *, uint3, ushort, ushort, ushort);
 
 // Combine split-K partials + sink (relative logit 0.0) + sigmoid(gate) -> half agh[T][NH][HD].
 // Grid: (T, NH, 1), TG = 128.
