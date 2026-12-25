@@ -1,26 +1,17 @@
-# erisinky · Pure Rust + Metal 4 Engine for Inkling-2-Mini (`4L` VarLoop)
+# erisinky · Pure Rust + Metal 4 Engine for Inkling-2-Mini (`4L` + Reverse-Spotlight)
 
-> **Apple Silicon Metal 4 Local Engine Family:**
-> **[`djkz/erisinky`](https://github.com/djkz/erisinky)** *(Inkling-2-Mini 26.4B/3.4B VarLoop — this repo)* ·
-> **[`djkz/muse-metal`](https://github.com/djkz/muse-metal)** *(Muse-Glimmer-1.5 30B Dense — `7/9` DeepSWE @ `70–78 t/s`)* ·
-> **[`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal)** *(Qwen4-35B-A3B Hybrid GDN+QSA — `86–90 t/s` flat to `210K`)* ·
-> **[`djkz/inkarus`](https://github.com/djkz/inkarus)** *(Shared Harness, Ontology Oracle & Black-Box Sheriff/QA)*
+**1.95× @ 218K (53.3 tok/s) · 399.7K max context · 86% LiveBench-2 w/ Sheriff · 90.2% LongMemEval-S · 25 GiB**
 
-Forked from [`Eriskii/erisinky`](https://github.com/Eriskii/erisinky) ([PR #11](https://github.com/Eriskii/erisinky/pull/11)) for Thinking Machines' variable-loop **Inkling-2-Mini** ([`thinkingmachines/TML-d24-varloop-research`](https://huggingface.co/thinkingmachines/TML-d24-varloop-research), 26.4B total / 3.4B active 128-expert MoE, 24 physical layers looped `1..5×`, 5:1 SWA-1024:NoPE) on Apple M5 Max (`48–64 GB`) at full native **`1M` lazy KV** (zero `--ctx` caps).
+Hand-fused Rust + Metal 4 engine for **Inkling-2-Mini** (26.4B total / 3.4B active Looped NoPE MoE, `Q8_HYBRID` `18.3 GiB` + DSpark drafter) with native `1M` lazy KV, Reverse-Spotlight `<think>` decay, `simd_all` K+V early-skip, and MoLA Pass-0 L5 recall.
 
----
+| Engine | DeepSWE (Official Docker) | LiveBench-2 | Speed | RAM |
+|---|---|---|---:|---:|
+| **`erisinky` 4L (bare, this repo)** | 1/3 (`ofetch` 100%, `bandit`/`happydom` 100%w) | 0% / 63% bare | **95→53 t/s** (1.95× @ 218K) | 25 GiB |
+| + [Sheriff / Black-Box QA](https://github.com/djkz/inkarus) | 3/3 frozen · `cattrs` 76/76 autonomous | **86% / 83%** | 95→53 t/s | 25 GiB |
+| Inkling 3L (bare base ref) | `ofetch` 100%w, `bandit` 99%w, `happydom` 93%w | — | 48→26 t/s | 19 GiB |
+| [`muse-metal` v4](https://github.com/djkz/muse-metal) (`Q8_HYBRID`, Tree-16) | **7/9 (77.8%)** bare | pending | 70–78 t/s | 25 GiB |
 
-## 1. Cross-Engine Visual Scorecard & Performance (Apple M5 Max)
-
-> **Legend:** `🟩` Official Docker Binary Pass (`BIN=1`) · `🟨` Near-miss (`>=80%` `min(F2P%, P2P%)`; `w` = working-tree solved, missed commit) · `🟥` `<80%` or abort · `·` pending.
-> **DeepSWE (9 = Cohort 1 | Cohort 2 | Cohort 3):** `ofetch, fastapi, obsidian | textual, prom, dynamo | bandit, happydom, httpx` · **LiveBench-2 (4):** `coldchain, residue, spatial, table` · **TermBench (3):** `cython, fibsqrt, sched` · **ARC-3 (2):** `vc33, ls20`
-
-| Model / Engine | DeepSWE (9 repos) | LiveBench-2 (4) | TermBench (3) | ARC-3 (2) | Speed | RAM |
-|---|---|---:|---:|---:|---:|---:|
-| **`erisinky` 4L (bare, this repo)** | **1/3 C1**<br>C1: 🟩 🟥0 🟥0<br>C3: 🟨100w 🟨100w · | 🟥0 🟥63 · · | · · · | 🟥14 🟥0 | **95→53 t/s** | 25 GiB |
-| + [Sheriff / Black-Box QA](https://github.com/djkz/inkarus) | pending | 🟩86 🟨83 · · | · · · | · · | 95→53 t/s | 25 GiB |
-| Inkling 3L (bare base ref) | C1: 🟨100w · ·<br>C3: 🟨99w 🟨93w · | · · · · | · · · | · · | 48→26 t/s | 19 GiB |
-| [`muse-metal` v4](https://github.com/djkz/muse-metal) (`Q8_HYBRID`, Tree-16) | **7/9 (77.8%)**<br>C1: 🟩 🟨95 🟩<br>C2: 🟩 🟩 🟨92<br>C3: 🟩 🟩 🟩 | · · · · | · · · | · · | 70→78 t/s | 25 GiB |
+> **Apple Silicon Metal 4 Engine Family:** [`djkz/erisinky`](https://github.com/djkz/erisinky) *(26B/3.4B Looped NoPE — this repo)* · [`djkz/muse-metal`](https://github.com/djkz/muse-metal) *(30B Dense)* · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) *(35B-A3B Hybrid)* · [`djkz/inkarus`](https://github.com/djkz/inkarus) *(Harness, Oracle & Black-Box QA)*
 
 ### Same-Machine M5 Max Speed vs. Upstream `Eriskii/erisinky`
 
