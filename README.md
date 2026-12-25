@@ -1,4 +1,4 @@
-# erisinky · Pick this for KV memory & recall
+# erisinky · Inkling-2-Mini 4L (Rust + Metal 4)
 
 **90.2% LongMemEval-S (451/500, 0 pre-mounted tok) · 1.95× faster @ 218K (`53.3 t/s` vs. `27.3 t/s`) · 25 GiB**
 
@@ -11,7 +11,7 @@
 
 `🟩` Pass · `🟨` >=80% near-miss · `🟥` <80%/abort · `·` unrun · *DeepSWE: ofetch, fastapi, obsidian, textual, prom, dynamo, bandit, happydom, httpx · LB2: coldchain, residue*
 
-> **Which engine should I pick?** **Accuracy:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`7/9` DeepSWE, `70–78 t/s`) · **Speed @ 100K+:** [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`82–90 t/s` flat) · **KV Memory:** [`djkz/erisinky`](https://github.com/djkz/erisinky) (`90.2%` LongMemEval-S) · **Harness:** [`djkz/inkarus`](https://github.com/djkz/inkarus)
+> **Metal 4 Engines:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`7/9` DeepSWE, `70–78 t/s`) · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`82–90 t/s` @ 133K+) · [`djkz/erisinky`](https://github.com/djkz/erisinky) (`90.2%` LongMemEval-S) · [`djkz/inkarus`](https://github.com/djkz/inkarus) (harness)
 
 ### Same-Machine M5 Max Speed vs. Upstream `Eriskii/erisinky`
 
