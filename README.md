@@ -7,11 +7,15 @@
 | **`erisinky` 4L** *(bare, this repo)* | 🟩 🟥 🟥 · · · 🟨 🟨 · | 1/5 | 🟥 🟥 | **90.2%** | — | **66 / 117 t/s** | 25 GiB |
 | + [Sheriff / Black-Box QA](https://github.com/djkz/inkarus) | — | — | 🟩 🟨 | **90.2%** | — | 66 / 117 t/s | 25 GiB |
 | Inkling 3L *(bare base)* | 🟨 · · · · · 🟨 🟨 · | 0/3 | — | — | — | 26 / 48 t/s | 19 GiB |
-| [`muse-metal` v4](https://github.com/djkz/muse-metal) | 🟩 🟨 🟩 🟩 🟩 🟨 🟩 🟩 🟩 | **7/9** | — | — | **53m 00s** | 70 / 78 t/s | 25 GiB |
+| [`muse-metal` v4](https://github.com/djkz/muse-metal) | 🟩 🟨 🟩 🟩 🟩 🟨 🟩 🟩 🟩 | **7/9** *(10/13 C1–C4)* | — | — | **53m 00s** | 72 / 79 t/s | 25 GiB |
 
 `🟩` Pass · `🟨` >=80% near-miss · `🟥` <80%/abort · `·` unrun · *DeepSWE: ofetch, fastapi, obsidian, textual, prom, dynamo, bandit, happydom, httpx · LB2: coldchain, residue*
 
-> **Metal 4 Engines:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`7/9` DeepSWE, `53m` C1, `70–78 t/s`) · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`49m` C1, `87–106 t/s`) · [`djkz/erisinky`](https://github.com/djkz/erisinky) (`90.2%` LongMemEval-S, `53–117 t/s`) · [`djkz/inkarus`](https://github.com/djkz/inkarus) (harness)
+> **Why use `djkz/erisinky` instead of upstream `erisinky` / Ollama (and how it fits our lineup)?**
+> - **vs. upstream `erisinky` / Ollama:** Unlocks `4L` VarLoop + `Q8_HYBRID` (`-51.5%` fewer thinking tokens), runs **`+37.9%` faster at `16K` and `+44.3%` faster at `128K`** on identical `3L Q4` weights (`125 / 45` vs. `91 / 31 t/s`), hits **`90.2%` on LongMemEval-S** (`451/500`), and adds **native `1M` lazy KV**.
+> - **vs. [`muse-metal`](https://github.com/djkz/muse-metal) & [`qwen4-metal`](https://github.com/djkz/qwen4-metal):** Built around **instant Zero-RoPE `.zrk` KV page-in** (`4.28×` faster multi-file reads, `3.0×` faster `40–49K` memory recall in `7s` with `0.04 ms` routing), **`90 ms` GPU-blit session forks**, and **`<0.1 ms` `.ilora` hot-swap**. In a multi-role harness, `erisinky` owns the **memory & conversational spine** — recalling a needle from 7 days of conversation instantly (*"I've been chatting with you all week and know exactly what you're talking about"*), then handing heavyweight repo surgery to `muse-metal` or fast medium/long-context coding loops to `qwen4-metal`.
+
+> **Metal 4 Engines:** [`djkz/erisinky`](https://github.com/djkz/erisinky) (`90.2%` LongMemEval-S, instant `.zrk` KV) · [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`10/13` DeepSWE, `72–79 t/s`) · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`3/3` C1, `89–139 t/s`, `26.5 GiB`) · [`djkz/inkarus`](https://github.com/djkz/inkarus) (harness)
 
 ### Same-Machine M5 Max Speed vs. Upstream `Eriskii/erisinky`
 
