@@ -86,7 +86,8 @@ tools/varloop/make_hybrid_q8_gguf.py Standalone lossless Q8_HYBRID GGUF packer (
 
 ## Companion Repos & References
 
-- **[`djkz/muse-metal`](https://github.com/djkz/muse-metal)** — Pure Rust + Metal 4 engine for **Muse-Glimmer-1.5-30B** (`Q8_HYBRID`, `Tree N=16`, `70–78 t/s`, `7/9` DeepSWE)
-- **[`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal)** — Pure Rust + Metal 4 engine for **Qwen4-35B-A3B** (30 GDN + 10 QSA + CPU-mmap PLE, `86–90 t/s` flat to `210K`)
-- **[`djkz/inkarus`](https://github.com/djkz/inkarus)** — Shared Rust harness + optional Brain Plugins (`onto-oracle`, 7-Skeptic Sheriff / Black-Box QA, `.zrk` archive)
-- Extended write-ups: [dj.kz](https://dj.kz) · Built on [`Eriskii/erisinky`](https://github.com/Eriskii/erisinky) ([LICENSE](LICENSE); earlier snapshot on [`archive-monolith`](https://github.com/djkz/erisinky/tree/archive-monolith))
+- **Write-up:** [Inkling Past 120K: Why `<think>` Hijacks NoPE and How Reverse-Spotlight Fixes It](https://dj.kz/posts/inkling-120k-reverse-spotlight/)
+- **[`djkz/muse-metal`](https://github.com/djkz/muse-metal)** — Pure Rust + Metal 4 engine for Muse-Glimmer-1.5-30B (`70/78 t/s`, `7/9` DeepSWE bare)
+- **[`djkz/inkarus`](https://github.com/djkz/inkarus)** — Shared Rust harness, `onto-oracle`, and Black-Box QA
+
+Built on [`Eriskii/erisinky`](https://github.com/Eriskii/erisinky) ([LICENSE](LICENSE); earlier snapshot on [`archive-monolith`](https://github.com/djkz/erisinky/tree/archive-monolith)).
