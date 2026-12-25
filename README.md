@@ -2,21 +2,21 @@
 
 **90.2% LongMemEval-S (451/500) · `66 t/s` long-ctx avg · `117 t/s` short-ctx peak · `53 t/s` (`1.95×`) @ 210K · 25 GiB**
 
-| Engine | DeepSWE (9 repos) | Score | LiveBench-2 | LongMemEval-S | C1 Clock | Avg / Peak Speed | RAM |
+| Engine | DeepSWE (13 repos · C1–C4) | Score | LiveBench-2 | LongMemEval-S | C1 Clock | Avg / Peak Speed | RAM |
 |---|---|---:|---|---:|---:|---:|---:|
-| **`erisinky` 4L** *(bare, this repo)* | 🟩 🟥 🟥 · · · 🟨 🟨 · | 1/5 | 🟥 🟥 | **90.2%** | — | **66 / 117 t/s** | 25 GiB |
+| **`erisinky` 4L** *(bare, this repo)* | 🟩🟥🟥 \| ··· \| 🟨🟨· \| 🟥··· | 1/6 | 🟥 🟥 | **90.2%** | — | **66 / 117 t/s** | 25 GiB |
 | + [Sheriff / Black-Box QA](https://github.com/djkz/inkarus) | — | — | 🟩 🟨 | — | — | 66 / 117 t/s | 25 GiB |
-| Inkling 3L *(bare base)* | 🟨 · · · · · 🟨 🟨 · | 0/3 | — | — | — | 26 / 48 t/s | 19 GiB |
-| [`muse-metal` v4](https://github.com/djkz/muse-metal) | 🟩 🟨 🟩 🟩 🟩 🟨 🟩 🟩 🟩 | **7/9** *(10/13 C1–C4)* | — | — | **53m 00s** | 73 / 79 t/s *(1.92×)* | 25 GiB |
-| [`qwen4-metal` v5](https://github.com/djkz/qwen4-metal) | 🟩 🟩 🟩 · · · · · · | **3/3** *(C2–C3 next)* | — | — | 57m 20s | 89–96 t/s live *(139 greedy)* | 26.5 GiB |
+| Inkling 3L *(bare base)* | 🟨·· \| ··· \| 🟨🟨· \| ···· | 0/3 | — | — | — | 26 / 48 t/s | 19 GiB |
+| [`muse-metal` v4](https://github.com/djkz/muse-metal) | 🟩🟨🟩 \| 🟩🟩🟨 \| 🟩🟩🟩 \| 🟩🟩🟩🟨 | **10/13** *(7/9 C1–C3)* | — | — | **53m 00s** | 73 / 79 t/s *(1.92×)* | 25 GiB |
+| [`qwen4-metal` v5/v6](https://github.com/djkz/qwen4-metal) | 🟩🟩🟩 \| 🟩🟨🟩 \| 🟨🟩🟨 \| 🟨🟩🟨🟨 | **7/13** *(6/9 C1–C3)* | — | — | 57m 20s | **92 / 101 t/s** *(flat to 314K)* | 26.5 GiB |
 
-`🟩` Pass · `🟨` >=80% near-miss · `🟥` <80%/abort · `·` unrun · *DeepSWE: ofetch, fastapi, obsidian, textual, prom, dynamo, bandit, happydom, httpx · LB2: coldchain, residue*
+`🟩` Pass · `🟨` >=80% near-miss · `🟥` <80%/abort · `·` unrun · *C1: ofetch, fastapi, obsidian · C2: textual, prom, dynamo · C3: bandit, happydom, httpx · C4: ipython, etree, mnamer, superjson · LB2: coldchain, residue*
 
 > **Why use `djkz/erisinky` instead of upstream `erisinky` / Ollama (and how it fits our lineup)?**
 > - **vs. upstream `erisinky` / Ollama:** Unlocks `4L` VarLoop + `Q8_HYBRID` (`-51.5%` fewer thinking tokens), runs **`+37.9%` faster at `16K` and `+44.3%` faster at `128K`** on identical `3L Q4` weights (`125 / 45` vs. `91 / 31 t/s`), hits **`90.2%` on LongMemEval-S** (`451/500`), and adds **native `1M` lazy KV**.
 > - **vs. [`muse-metal`](https://github.com/djkz/muse-metal) & [`qwen4-metal`](https://github.com/djkz/qwen4-metal):** Built around **instant Zero-RoPE `.zrk` KV page-in** (`4.28×` faster multi-file reads, `3.0×` faster `40–49K` memory recall in `7s` with `0.04 ms` routing), **`90 ms` GPU-blit session forks**, and **`<0.1 ms` `.ilora` hot-swap**. In a multi-role harness, `erisinky` owns the **memory & conversational spine** — recalling a needle from 7 days of conversation instantly (*"I've been chatting with you all week and know exactly what you're talking about"*), then handing heavyweight repo surgery to `muse-metal` or fast medium/long-context coding loops to `qwen4-metal`.
 
-> **Metal 4 Engines:** [`djkz/erisinky`](https://github.com/djkz/erisinky) (`90.2%` LongMemEval-S, instant `.zrk` KV) · [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`10/13` DeepSWE, `73–79 t/s`) · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`3/3` C1, `89–96 t/s` live, `26.5 GiB`) · [`djkz/inkarus`](https://github.com/djkz/inkarus) (harness)
+> **Metal 4 Engines:** [`djkz/erisinky`](https://github.com/djkz/erisinky) (`90.2%` LongMemEval-S, instant `.zrk` KV) · [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`10/13` DeepSWE, `73–79 t/s`) · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`7/13` DeepSWE, `92–101 t/s`, flat to `314K`) · [`djkz/inkarus`](https://github.com/djkz/inkarus) (harness)
 
 ### Same-Machine M5 Max Speed vs. Upstream `Eriskii/erisinky`
 
@@ -29,7 +29,7 @@
 | **Multi-file read (`16.7K`)** | `137.6 s` (`6/8` raw 4L) | — | — | **`32.1 s` (`8/8` strict, `1L .zrk → 4L`, `4.28×`)** |
 | **Memory recall (`40K–49K`)** | `21.34 s` (3–5 turns) | — | — | **`7.03 s` (`0` turns, `0.04 ms` route, `3.0×`)** |
 
-> **Where `erisinky` shines:** Hard `<95K` reasoning/math (`86.7%` bare / `100%` AIME 2025 w/ tools, `79.0%` bare GPQA, `4/4` scoped `<95K` SWE). For `>150K` monolithic multi-file repos, see [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`10/13` = `76.9%` DeepSWE bare) or [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`85–96 t/s` live flat to `180K`).
+> **Where `erisinky` shines:** Hard `<95K` reasoning/math (`86.7%` bare / `100%` AIME 2025 w/ tools, `79.0%` bare GPQA, `4/4` scoped `<95K` SWE). For `>150K` monolithic multi-file repos, see [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`10/13` = `76.9%` DeepSWE bare) or [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`7/13` bare, `92–101 t/s` live, flat `80–85 t/s` to `314K`).
 
 ---
 
@@ -94,7 +94,7 @@ tools/varloop/make_hybrid_q8_gguf.py Standalone lossless Q8_HYBRID GGUF packer (
 
 - **Write-up:** [Inkling Past 120K: Why `<think>` Hijacks NoPE and How Reverse-Spotlight Fixes It](https://dj.kz/posts/inkling-120k-reverse-spotlight/)
 - **[`djkz/muse-metal`](https://github.com/djkz/muse-metal)** — Pure Rust + Metal 4 engine for Muse-Glimmer-1.5-30B (`73/79 t/s`, `10/13` DeepSWE bare)
-- **[`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal)** — Pure Rust + Metal 4 engine for Qwen4-35B-A3B (`3/3` C1, `89–96 t/s` live, `26.5 GiB`)
+- **[`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal)** — Pure Rust + Metal 4 engine for Qwen4-35B-A3B (`7/13` DeepSWE bare, `92–101 t/s` live, flat to `314K` ctx, `26.5 GiB`)
 - **[`djkz/inkarus`](https://github.com/djkz/inkarus)** — Shared Rust harness, `onto-oracle`, and Black-Box QA
 
 Built on [`Eriskii/erisinky`](https://github.com/Eriskii/erisinky) ([LICENSE](LICENSE); earlier snapshot on [`archive-monolith`](https://github.com/djkz/erisinky/tree/archive-monolith)).
