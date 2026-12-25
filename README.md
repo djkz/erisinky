@@ -1,17 +1,17 @@
-# erisinky · Pure Rust + Metal 4 Engine for Inkling-2-Mini (`4L` + Reverse-Spotlight)
+# erisinky · Inkling-2-Mini (`4L`, Rust + Metal 4)
 
-**1.95× @ 218K (53.3 tok/s) · 399.7K max context · 86% LiveBench-2 w/ Sheriff · 90.2% LongMemEval-S · 25 GiB**
+**1.95× @ 218K (53.3 tok/s) · 399.7K max ctx · 90.2% LongMemEval-S · 25 GiB**
 
-Hand-fused Rust + Metal 4 engine for **Inkling-2-Mini** (26.4B total / 3.4B active Looped NoPE MoE, `Q8_HYBRID` `18.3 GiB` + DSpark drafter) with native `1M` lazy KV, Reverse-Spotlight `<think>` decay, `simd_all` K+V early-skip, and MoLA Pass-0 L5 recall.
-
-| Engine | DeepSWE (Official Docker) | LiveBench-2 | Speed | RAM |
+| Engine | DeepSWE (9 repos) | LiveBench-2 | Speed | RAM |
 |---|---|---|---:|---:|
-| **`erisinky` 4L (bare, this repo)** | 1/3 (`ofetch` 100%, `bandit`/`happydom` 100%w) | 0% / 63% bare | **95→53 t/s** (1.95× @ 218K) | 25 GiB |
-| + [Sheriff / Black-Box QA](https://github.com/djkz/inkarus) | 3/3 frozen · `cattrs` 76/76 autonomous | **86% / 83%** | 95→53 t/s | 25 GiB |
-| Inkling 3L (bare base ref) | `ofetch` 100%w, `bandit` 99%w, `happydom` 93%w | — | 48→26 t/s | 19 GiB |
-| [`muse-metal` v4](https://github.com/djkz/muse-metal) (`Q8_HYBRID`, Tree-16) | **7/9 (77.8%)** bare | pending | 70–78 t/s | 25 GiB |
+| **`erisinky` 4L** *(bare, this repo)* | 🟩 🟥 🟥 · · · 🟨 🟨 · | 🟥 🟥 | **95→53 t/s** | 25 GiB |
+| + [Sheriff / Black-Box QA](https://github.com/djkz/inkarus) | · · · · · · · · · | 🟩 🟨 | 95→53 t/s | 25 GiB |
+| Inkling 3L *(bare base)* | 🟨 · · · · · 🟨 🟨 · | · · | 48→26 t/s | 19 GiB |
+| [`muse-metal` v4](https://github.com/djkz/muse-metal) | 🟩 🟨 🟩 🟩 🟩 🟨 🟩 🟩 🟩 | · · | 70–78 t/s | 25 GiB |
 
-> **Apple Silicon Metal 4 Engine Family:** [`djkz/erisinky`](https://github.com/djkz/erisinky) *(26B/3.4B Looped NoPE — this repo)* · [`djkz/muse-metal`](https://github.com/djkz/muse-metal) *(30B Dense)* · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) *(35B-A3B Hybrid)* · [`djkz/inkarus`](https://github.com/djkz/inkarus) *(Harness, Oracle & Black-Box QA)*
+`🟩` BIN=1 pass · `🟨` >=80% near-miss · `🟥` <80%/abort · `·` unrun · *DeepSWE: ofetch, fastapi, obsidian, textual, prom, dynamo, bandit, happydom, httpx · LB2: coldchain, residue*
+
+> **Metal 4 Engine Family:** [`djkz/erisinky`](https://github.com/djkz/erisinky) · [`djkz/muse-metal`](https://github.com/djkz/muse-metal) · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) · [`djkz/inkarus`](https://github.com/djkz/inkarus)
 
 ### Same-Machine M5 Max Speed vs. Upstream `Eriskii/erisinky`
 
