@@ -1,17 +1,17 @@
 # erisinky · Inkling-2-Mini 4L (Rust + Metal 4)
 
-**90.2% LongMemEval-S (451/500, 0 pre-mounted tok) · 1.95× faster @ 218K (`53.3 t/s` vs. `27.3 t/s`) · 25 GiB**
+**90.2% LongMemEval-S (451/500) · `66 t/s` long-ctx avg · `117 t/s` peak (`1.95×` @ 218K) · 25 GiB**
 
-| Engine | DeepSWE (9 repos) | LiveBench-2 | LongMemEval-S | Speed | RAM |
-|---|---|---|---:|---:|---:|
-| **`erisinky` 4L** *(bare, this repo)* | 🟩 🟥 🟥 · · · 🟨 🟨 · | 🟥 🟥 | **90.2%** | **95→53 t/s** | 25 GiB |
-| + [Sheriff / Black-Box QA](https://github.com/djkz/inkarus) | · · · · · · · · · | 🟩 🟨 | **90.2%** | 95→53 t/s | 25 GiB |
-| Inkling 3L *(bare base)* | 🟨 · · · · · 🟨 🟨 · | · · | — | 48→26 t/s | 19 GiB |
-| [`muse-metal` v4](https://github.com/djkz/muse-metal) | 🟩 🟨 🟩 🟩 🟩 🟨 🟩 🟩 🟩 | · · | — | 70–78 t/s | 25 GiB |
+| Engine | DeepSWE (9 repos) | Score | LiveBench-2 | LongMemEval-S | Avg / Peak Speed | RAM |
+|---|---|---:|---|---:|---:|---:|
+| **`erisinky` 4L** *(bare, this repo)* | 🟩 🟥 🟥 · · · 🟨 🟨 · | 1/5 | 🟥 🟥 | **90.2%** | **66 / 117 t/s** | 25 GiB |
+| + [Sheriff / Black-Box QA](https://github.com/djkz/inkarus) | · · · · · · · · · | — | 🟩 🟨 | **90.2%** | 66 / 117 t/s | 25 GiB |
+| Inkling 3L *(bare base)* | 🟨 · · · · · 🟨 🟨 · | 0/3 | · · | — | 26 / 48 t/s | 19 GiB |
+| [`muse-metal` v4](https://github.com/djkz/muse-metal) | 🟩 🟨 🟩 🟩 🟩 🟨 🟩 🟩 🟩 | **7/9** | · · | — | 70 / 78 t/s | 25 GiB |
 
 `🟩` Pass · `🟨` >=80% near-miss · `🟥` <80%/abort · `·` unrun · *DeepSWE: ofetch, fastapi, obsidian, textual, prom, dynamo, bandit, happydom, httpx · LB2: coldchain, residue*
 
-> **Metal 4 Engines:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`7/9` DeepSWE, `70–78 t/s`) · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`82–90 t/s` @ 133K+) · [`djkz/erisinky`](https://github.com/djkz/erisinky) (`90.2%` LongMemEval-S) · [`djkz/inkarus`](https://github.com/djkz/inkarus) (harness)
+> **Metal 4 Engines:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`7/9` DeepSWE, `70–78 t/s`) · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`82–106 t/s`) · [`djkz/erisinky`](https://github.com/djkz/erisinky) (`90.2%` LongMemEval-S, `53–117 t/s`) · [`djkz/inkarus`](https://github.com/djkz/inkarus) (harness)
 
 ### Same-Machine M5 Max Speed vs. Upstream `Eriskii/erisinky`
 
