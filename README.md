@@ -2,15 +2,15 @@
 
 **90.2% LongMemEval-S (451/500) · `66 t/s` long-ctx avg · `117 t/s` short-ctx peak · `53 t/s` (`1.95×`) @ 210K · 25 GiB**
 
-| Engine | DeepSWE (13 repos · C1–C4) | Score | LiveBench-2 | LongMemEval-S | C1 Clock | Avg / Peak Speed | RAM |
-|---|---|---:|---|---:|---:|---:|---:|
-| **`erisinky` 4L** *(bare, this repo)* | 🟩🟥🟥 \| ··· \| 🟨🟨· \| 🟥··· | 1/6 | 🟥 🟥 | **90.2%** | — | **66 / 117 t/s** | 25 GiB |
-| + [Sheriff / Black-Box QA](https://github.com/djkz/inkarus) | — | — | 🟩 🟨 | — | — | 66 / 117 t/s | 25 GiB |
-| Inkling 3L *(bare base)* | 🟨·· \| ··· \| 🟨🟨· \| ···· | 0/3 | — | — | — | 26 / 48 t/s | 19 GiB |
-| [`muse-metal` v4](https://github.com/djkz/muse-metal) | 🟩🟨🟩 \| 🟩🟩🟨 \| 🟩🟩🟩 \| 🟩🟩🟩🟨 | **10/13** *(7/9 C1–C3)* | — | — | **53m 00s** | 73 / 79 t/s *(1.92×)* | 25 GiB |
-| [`qwen4-metal` v5/v6](https://github.com/djkz/qwen4-metal) | 🟩🟩🟩 \| 🟩🟨🟩 \| 🟨🟩🟨 \| 🟨🟩🟨🟨 | **7/13** *(6/9 C1–C3)* | — | — | 57m 20s | **92 / 101 t/s** *(flat to 314K)* | 26.5 GiB |
+| Engine | DeepSWE (13 · C1–C4) | Score | LB2 | TB2.1 (3) | LongMemEval-S | C1 Clock | Avg / Peak Speed | RAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`erisinky` 4L** *(bare, this repo)* | 🟩🟥🟥 \| ··· \| 🟨🟨· \| 🟥··· | 1/6 | `0/2`* | — | **90.2%** | — | **66 / 117 t/s** | 25 GiB |
+| + [Sheriff / Black-Box QA](https://github.com/djkz/inkarus) | — | — | `1/2`* (`86%`/`83%`) | — | — | — | 66 / 117 t/s | 25 GiB |
+| Inkling 3L *(bare base)* | 🟨·· \| ··· \| 🟨🟨· \| ···· | 0/3 | — | — | — | — | 26 / 48 t/s | 19 GiB |
+| [`muse-metal` v4/v5](https://github.com/djkz/muse-metal) | 🟩🟨🟩 \| 🟩🟩🟨 \| 🟩🟩🟩 \| 🟩🟩🟩🟨 | **10/13** *(7/9 C1–C3)* | `6/8` (`82.8%`) | **`2/3`** | — | **53m 00s** | 73 / 79 t/s *(1.92×)* | 25 GiB |
+| [`qwen4-metal` v5/v6](https://github.com/djkz/qwen4-metal) | 🟩🟩🟩 \| 🟩🟨🟩 \| 🟨🟩🟨 \| 🟨🟩🟨🟨 | **7/13** *(6/9 C1–C3)* | **`6/8` (`84.9%`)** | **`2/3`** | — | 57m 20s | **92 / 101 t/s** *(flat to 314K)* | 26.5 GiB |
 
-`🟩` Pass · `🟨` >=80% near-miss · `🟥` <80%/abort · `·` unrun · *C1: ofetch, fastapi, obsidian · C2: textual, prom, dynamo · C3: bandit, happydom, httpx · C4: ipython, etree, mnamer, superjson · LB2: coldchain, residue*
+`🟩` Pass · `🟨` >=80% near-miss · `🟥` <80%/abort · `·` unrun · *DeepSWE C1–C4: ofetch, fastapi, obsidian · textual, prom, dynamo · bandit, happydom, httpx · ipython, etree, mnamer, superjson · LB2: 8 native tasks on Muse/Qwen4 (`*erisinky` ran `coldchain` & `residue_limit_v3` only) · TB2.1: `cython`, `fibsqrt`, `sched` · ARC-3 bare: Muse `2/14`, Qwen4 `1/14`, `erisinky` `1/14`.*
 
 > **Why use `djkz/erisinky` instead of upstream `erisinky` / Ollama (and how it fits our lineup)?**
 > - **vs. upstream `erisinky` / Ollama:** Unlocks `4L` VarLoop + `Q8_HYBRID` (`-51.5%` fewer thinking tokens), runs **`+37.9%` faster at `16K` and `+44.3%` faster at `128K`** on identical `3L Q4` weights (`125 / 45` vs. `91 / 31 t/s`), hits **`90.2%` on LongMemEval-S** (`451/500`), and adds **native `1M` lazy KV**.
